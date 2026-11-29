@@ -121,6 +121,13 @@ Update branch**. That fast-forwards your fork to our latest `main`, which trigge
 your Workers Build to redeploy. Your Cloudflare **secrets live on the Worker, not
 in the repo**, so a sync never touches them. Re-run **Check my setup** afterwards.
 
+A Worker connected to this repo directly (no fork) redeploys on every merge to
+`main`. If the repo moves or is renamed, Workers Builds can lose the connection.
+Then reconnect it in the Cloudflare dashboard (**Workers & Pages** → the Worker →
+**Settings** → **Build**), and check that the Cloudflare GitHub App can access the
+repo in its new owner. After a redeploy, open the Worker's root URL and press
+**Check my setup**.
+
 ## Onboarding flow
 
 The onboarding wizard in the app drives this end to end. Under the hood the
