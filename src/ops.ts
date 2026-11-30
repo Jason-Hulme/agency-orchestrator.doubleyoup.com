@@ -96,6 +96,12 @@
 // "already-absent"; `host-vm-snapshot` reports an existing snapshot of that name; `host-vm-set-boot-script` answers
 // changed:false when the VM already holds the values. `host-vm-restart` is NOT: every run reboots the node, so it
 // runs exactly once under F1, like gcp-instance-restart.
+// The six hub#622 self-hosted session ops (actuate-host-session.ts, planning/62 §9.1) are all idempotent:
+// `host-container-get` is a read; `host-container-upsert` is idempotent by name (the host-agent compares the
+// specLabel and image, and only starts a stopped container); `host-container-delete` treats an absent container as
+// "already-absent"; `host-session-gate-deploy` leaves a matching gate unchanged; `host-session-route-upsert` creates
+// an absent route and leaves a correct one alone; `host-session-route-delete` treats an absent route as
+// "already-absent".
 
 import type { Env } from "./env.js";
 import type { DispatchOp } from "./dispatch-verify.js";
@@ -343,11 +349,34 @@ import {
   actuateHostVmSetBootScript,
   actuateHostVmSnapshot,
 } from "./actuate-host.js";
+import {
+  type HostContainerDeleteParams,
+  type HostContainerGetParams,
+  type HostContainerUpsertParams,
+  type HostSessionGateDeployParams,
+  type HostSessionRouteDeleteParams,
+  type HostSessionRouteUpsertParams,
+  validateHostContainerDeleteParams,
+  validateHostContainerGetParams,
+  validateHostContainerUpsertParams,
+  validateHostSessionGateDeployParams,
+  validateHostSessionRouteDeleteParams,
+  validateHostSessionRouteUpsertParams,
+} from "./dispatch-params-host-session.js";
+import {
+  type HostSessionOpResult,
+  actuateHostContainerDelete,
+  actuateHostContainerGet,
+  actuateHostContainerUpsert,
+  actuateHostSessionGateDeploy,
+  actuateHostSessionRouteDelete,
+  actuateHostSessionRouteUpsert,
+} from "./actuate-host-session.js";
 
 /** A fully-typed op definition: validate/actuate agree on the params type P. */
 interface OpDefinition<P> {
   validateParams(raw: unknown): ParamsVerdict<P>;
-  actuate(params: P, env: Env): Promise<ActuateResult | HostOpResult>;
+  actuate(params: P, env: Env): Promise<ActuateResult | HostOpResult | HostSessionOpResult>;
 }
 
 /**
@@ -357,7 +386,7 @@ interface OpDefinition<P> {
  */
 export interface RegisteredOp {
   validateParams(raw: unknown): ParamsVerdict<unknown>;
-  actuate(params: unknown, env: Env): Promise<ActuateResult | HostOpResult>;
+  actuate(params: unknown, env: Env): Promise<ActuateResult | HostOpResult | HostSessionOpResult>;
 }
 
 function defineOp<P>(definition: OpDefinition<P>): RegisteredOp {
@@ -682,6 +711,31 @@ export const DISPATCH_OP_REGISTRY: Record<DispatchOp, RegisteredOp> = {
   "host-vm-set-boot-script": defineOp<HostVmSetBootScriptParams>({
     validateParams: validateHostVmSetBootScriptParams,
     actuate: (params, env) => actuateHostVmSetBootScript(params, env),
+  }),
+  // hub#622 / planning/62 §9 (actuate-host-session.ts, params in dispatch-params-host-session.ts): the session tier.
+  "host-container-upsert": defineOp<HostContainerUpsertParams>({
+    validateParams: validateHostContainerUpsertParams,
+    actuate: (params, env) => actuateHostContainerUpsert(params, env),
+  }),
+  "host-container-get": defineOp<HostContainerGetParams>({
+    validateParams: validateHostContainerGetParams,
+    actuate: (params, env) => actuateHostContainerGet(params, env),
+  }),
+  "host-container-delete": defineOp<HostContainerDeleteParams>({
+    validateParams: validateHostContainerDeleteParams,
+    actuate: (params, env) => actuateHostContainerDelete(params, env),
+  }),
+  "host-session-gate-deploy": defineOp<HostSessionGateDeployParams>({
+    validateParams: validateHostSessionGateDeployParams,
+    actuate: (params, env) => actuateHostSessionGateDeploy(params, env),
+  }),
+  "host-session-route-upsert": defineOp<HostSessionRouteUpsertParams>({
+    validateParams: validateHostSessionRouteUpsertParams,
+    actuate: (params, env) => actuateHostSessionRouteUpsert(params, env),
+  }),
+  "host-session-route-delete": defineOp<HostSessionRouteDeleteParams>({
+    validateParams: validateHostSessionRouteDeleteParams,
+    actuate: (params, env) => actuateHostSessionRouteDelete(params, env),
   }),
 };
 

@@ -40,9 +40,12 @@ export interface SessionGateEnv {
   DY_SESSION_KEY_VERSION?: string;
   DY_SESSION_KEY_FINGERPRINT?: string;
   DY_MINTER_CALLER_FINGERPRINT?: string;
+  /** v4 host mode (planning/62 §10): "https://cell-<label>-sess" + DY_ZONE_SUFFIX. Present = host mode. */
+  DY_SESSION_ORIGIN?: string;
 }
 
 export function configurationProblem(env: SessionGateEnv): string | null;
+export function isHostMode(env: SessionGateEnv): boolean;
 export function resolveHostTarget(hostname: string, zoneSuffix: string): SessionHostTarget | null;
 export function deriveHostKey(sessionSecret: string, hostname: string): Promise<Uint8Array>;
 export function verifyToken(

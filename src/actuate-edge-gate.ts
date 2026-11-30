@@ -110,12 +110,12 @@ export const SESSION_GATE_LOGGING_METADATA = {
   streaming_tail_consumers: [],
 } as const;
 
-const BINDING_SESSION_SECRET = "DY_SESSION_SECRET";
-const BINDING_ZONE_SUFFIX = "DY_ZONE_SUFFIX";
+export const BINDING_SESSION_SECRET = "DY_SESSION_SECRET";
+export const BINDING_ZONE_SUFFIX = "DY_ZONE_SUFFIX";
 const BINDING_RUN_URL_SUFFIX = "DY_RUN_URL_SUFFIX";
 const BINDING_MINTER = "DY_MINTER";
-const BINDING_KEY_VERSION = "DY_SESSION_KEY_VERSION";
-const BINDING_KEY_FINGERPRINT = "DY_SESSION_KEY_FINGERPRINT";
+export const BINDING_KEY_VERSION = "DY_SESSION_KEY_VERSION";
+export const BINDING_KEY_FINGERPRINT = "DY_SESSION_KEY_FINGERPRINT";
 
 const SESSION_GATE_VERSION_RE = /^\/\/ dy-session-gate v([1-9][0-9]{0,5})(?:\r?\n|$)/;
 
@@ -174,7 +174,7 @@ export async function sessionKeyFingerprint(sessionSecret: string): Promise<stri
 }
 
 /** `text` with every occurrence of each secret value replaced, so no failure detail can carry one. */
-function withoutSecrets(text: string, secretValues: string[]): string {
+export function withoutSecrets(text: string, secretValues: string[]): string {
   let redacted = text;
   for (const secretValue of secretValues) {
     redacted = redacted.split(secretValue).join("[redacted]");
@@ -183,7 +183,7 @@ function withoutSecrets(text: string, secretValues: string[]): string {
 }
 
 /** One binding in the script upload metadata. */
-type GateBinding =
+export type GateBinding =
   | { type: "secret_text"; name: string; text: string }
   | { type: "plain_text"; name: string; text: string }
   | { type: "service"; name: string; service: string; entrypoint: string };
@@ -264,7 +264,7 @@ function bindingsMatch(actual: unknown[], wanted: GateBinding[]): boolean {
 }
 
 /** The parts of a script's settings read that the gate's state depends on. */
-interface ScriptSettings {
+export interface ScriptSettings {
   bindings: unknown[];
   compatibilityDate: unknown;
   compatibilityFlags: unknown;
@@ -320,7 +320,7 @@ function loggingIsOff(settings: ScriptSettings): boolean {
 }
 
 /** True when the settings are exactly what an upload of the embedded gate with `wanted` gives. */
-function settingsMatch(settings: ScriptSettings, wanted: GateBinding[]): boolean {
+export function settingsMatch(settings: ScriptSettings, wanted: GateBinding[]): boolean {
   if (settings.compatibilityDate !== SESSION_GATE_COMPATIBILITY_DATE) {
     return false;
   }
@@ -346,14 +346,14 @@ function hasCloudflareErrorCode(body: CloudflareEnvelope | null, code: number): 
   return body.errors.some((error) => error?.code === code);
 }
 
-type ScriptSettingsRead = { kind: "absent" } | { kind: "present"; settings: ScriptSettings } | { kind: "failed"; detail: string };
+export type ScriptSettingsRead = { kind: "absent" } | { kind: "present"; settings: ScriptSettings } | { kind: "failed"; detail: string };
 
 /**
  * GET a script's settings. A 404 is "absent" ONLY when it carries Cloudflare's "Worker not found" code: any
  * other 404 (a wrong path, an account the token cannot see, a proxy in the way) is a refusal, so a gate is
  * never created over a script that merely failed to answer. Never throws.
  */
-async function readScriptSettings(token: string, accountId: string, scriptName: string): Promise<ScriptSettingsRead> {
+export async function readScriptSettings(token: string, accountId: string, scriptName: string): Promise<ScriptSettingsRead> {
   let response: Response;
   try {
     response = await fetch(`${workerScriptUrl(accountId, scriptName)}/settings`, {
@@ -397,7 +397,7 @@ async function readScriptSettings(token: string, accountId: string, scriptName: 
 }
 
 /** A deployed script's main module, and how it is packaged. */
-interface DeployedScriptSource {
+export interface DeployedScriptSource {
   source: string;
   /** "module" for an ES-module Worker (multipart answer), "service-worker" for a plain-text script. */
   format: "module" | "service-worker";
@@ -411,7 +411,7 @@ interface DeployedScriptSource {
  * same); a service-worker script answers its plain text. Anything unreadable is a failure, so the caller
  * never takes a script over on a guess.
  */
-async function readScriptMainModule(
+export async function readScriptMainModule(
   token: string,
   accountId: string,
   scriptName: string,
@@ -474,7 +474,7 @@ async function readScriptMainModule(
  * SESSION_GATE_SOURCE byte for byte. The marker alone proves nothing (anyone with Scripts:Edit can write
  * it), so only the full text counts.
  */
-function isEmbeddedGate(script: DeployedScriptSource): boolean {
+export function isEmbeddedGate(script: DeployedScriptSource): boolean {
   return script.format === "module" && script.moduleCount === 1 && script.source === SESSION_GATE_SOURCE;
 }
 
@@ -482,7 +482,7 @@ function isEmbeddedGate(script: DeployedScriptSource): boolean {
  * ONE multipart PUT of the gate: the module and its metadata (main_module, compatibility date, bindings and
  * the logging settings, all off).
  */
-async function uploadGateScript(token: string, accountId: string, scriptName: string, bindings: GateBinding[]): Promise<{ ok: true } | { ok: false; detail: string }> {
+export async function uploadGateScript(token: string, accountId: string, scriptName: string, bindings: GateBinding[]): Promise<{ ok: true } | { ok: false; detail: string }> {
   const metadata = {
     main_module: SESSION_GATE_MAIN_MODULE,
     compatibility_date: SESSION_GATE_COMPATIBILITY_DATE,
