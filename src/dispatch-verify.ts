@@ -158,6 +158,14 @@ export const DISPATCH_OPS = [
   "host-vm-restart",
   "host-vm-snapshot",
   "host-vm-set-boot-script",
+  // hub#622 / planning/62 §9 — the self-hosted session tier. Three host-agent ops sealed like the ones above
+  // (host-container-*), and three Cloudflare ops for the cell's host-mode gate and its routes (host-session-*).
+  "host-container-upsert",
+  "host-container-get",
+  "host-container-delete",
+  "host-session-gate-deploy",
+  "host-session-route-upsert",
+  "host-session-route-delete",
 ] as const;
 export type DispatchOp = (typeof DISPATCH_OPS)[number];
 

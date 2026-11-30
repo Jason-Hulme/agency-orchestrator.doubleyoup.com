@@ -7,7 +7,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 // Vite's `?raw` suffix: gate.js as text, to compare with the generated module and pin its sha256.
 import GATE_SOURCE_ON_DISK from "../src/session-gate/gate.js?raw";
-import gate, { configurationProblem, deriveHostKey, resolveHostTarget, verifyToken } from "../src/session-gate/gate.js";
+import gate, { configurationProblem, deriveHostKey, isHostMode, resolveHostTarget, verifyToken } from "../src/session-gate/gate.js";
 import type { SessionGateEnv } from "../src/session-gate/gate.js";
 import { SESSION_GATE_SOURCE } from "../src/session-gate/gate-source.js";
 import { SESSION_GATE_COMPATIBILITY_DATE } from "../src/actuate-edge-gate.js";
@@ -26,11 +26,13 @@ import { minterCallerProofMac, verifyMinterCallerProof } from "../src/session-ga
 // v1 is released (planning/49 Phase 3 I6 deployed it on 2026-10-27), so from v1 on the rule above holds
 // without exception. v2 (planning/49 Phase 4 I3) adds the minter caller proof with its version-skew retry,
 // X-DY-Session-Token, the ?token= fallback to the cookie, and the staging token-strip page. v3 (hub#473)
-// adds the dev-branch preview hosts dev1-, dev2- and dev3- with the "staging" purpose.
+// adds the dev-branch preview hosts dev1-, dev2- and dev3- with the "staging" purpose. v4 (hub#622, planning/62
+// §10) adds host mode for the self-hosted session tier; GCP mode keeps the v3 behaviour.
 const GATE_VERSIONS: Record<number, { sha256: string; compatibilityDate: string }> = {
   1: { sha256: "cd5b6e3a661747e5fb4b40713a1fa4b2206cbb6b40ccf35016b54cb04623b5f7", compatibilityDate: "2026-01-01" },
   2: { sha256: "6308b989d3a7814f207e393a21b672a8b7a6b3fec7eaef59ef05f2d34b2f30f7", compatibilityDate: "2026-01-01" },
   3: { sha256: "a1ce2784b437f6114278a2c9c239235a8415c56636cc5d3ef8ef195d98ac9934", compatibilityDate: "2026-01-01" },
+  4: { sha256: "d368f93828caf79ad28037115829bcce60ca3312f58d07795c1df889e606e170", compatibilityDate: "2026-01-01" },
 };
 
 // ── I2 vectors (orchestrator src/session-token.test.ts; the same recipe as app and the container) ──
@@ -1438,5 +1440,253 @@ describe("session gate v2: version skew (review M1)", () => {
     expect(response.status).toBe(503);
     expect(minter.mintIdToken).toHaveBeenCalledTimes(2);
     expect(sent).toHaveLength(0);
+  });
+});
+
+// ── gate v4: host mode (hub#622, planning/62 §10) ──────────────────────────────────────────────────
+// Host mode is on exactly when DY_SESSION_ORIGIN is bound. The gate then forwards to the cell's session proxy
+// with X-DY-Session-Label and X-DY-Session-Token on every purpose and makes no minter call. Every test above runs
+// in GCP mode (no DY_SESSION_ORIGIN) and is unchanged from v3.
+
+const SESSION_ORIGIN = `https://cell-office-sess${ZONE_SUFFIX}`;
+
+/** The bindings host-session-gate-deploy sets (planning/62 §10.2): no minter, no caller key, no run.app suffix. */
+function hostGateEnv(overrides: Partial<SessionGateEnv> = {}): SessionGateEnv {
+  return {
+    DY_SESSION_SECRET: CELL_A_V1_SECRET,
+    DY_ZONE_SUFFIX: ZONE_SUFFIX,
+    DY_SESSION_ORIGIN: SESSION_ORIGIN,
+    DY_SESSION_KEY_VERSION: "1",
+    DY_SESSION_KEY_FINGERPRINT: "0123456789abcdef",
+    ...overrides,
+  };
+}
+
+describe("session gate v4: host mode configuration", () => {
+  it("host mode needs no DY_RUN_URL_SUFFIX, DY_MINTER or DY_MINTER_CALLER_KEY; GCP mode still needs all three", () => {
+    expect(isHostMode(hostGateEnv())).toBe(true);
+    expect(configurationProblem(hostGateEnv())).toBeNull();
+    const minter = okMinter();
+    expect(isHostMode(gateEnv(minter))).toBe(false);
+    expect(configurationProblem(gateEnv(minter, { DY_RUN_URL_SUFFIX: undefined }))).toMatch(/^DY_RUN_URL_SUFFIX/);
+    expect(configurationProblem(gateEnv(minter, { DY_MINTER: undefined }))).toMatch(/^DY_MINTER/);
+  });
+
+  it("accepts a DY_SESSION_ORIGIN of exactly https://cell-<server label>-sess + DY_ZONE_SUFFIX", () => {
+    for (const label of ["office", "ab", "a1", "office-2", `a${"b".repeat(30)}c`]) {
+      expect(configurationProblem(hostGateEnv({ DY_SESSION_ORIGIN: `https://cell-${label}-sess${ZONE_SUFFIX}` })), label).toBeNull();
+    }
+  });
+
+  const BAD_ORIGINS: Array<[string, string]> = [
+    ["outside the zone", "https://cell-office-sess.evil.example"],
+    ["a zone that only ends like this one", "https://cell-office-sess.notsbmstudio.com.au"],
+    ["a sub-zone in front of the zone", "https://cell-office-sess.x.sbmstudio.com.au"],
+    ["a label with an upper-case letter", `https://cell-Office-sess${ZONE_SUFFIX}`],
+    ["a label that starts with a digit", `https://cell-1office-sess${ZONE_SUFFIX}`],
+    ["a label that ends with a hyphen", `https://cell-office--sess${ZONE_SUFFIX}`],
+    ["a one-character label", `https://cell-a-sess${ZONE_SUFFIX}`],
+    ["a 33-character label", `https://cell-a${"b".repeat(31)}c-sess${ZONE_SUFFIX}`],
+    ["a label with a dot", `https://cell-of.fice-sess${ZONE_SUFFIX}`],
+    ["an empty label", `https://cell--sess${ZONE_SUFFIX}`],
+    ["a path", `${SESSION_ORIGIN}/x`],
+    ["a trailing slash", `${SESSION_ORIGIN}/`],
+    ["a port", `${SESSION_ORIGIN}:8443`],
+    ["a query", `${SESSION_ORIGIN}?a=1`],
+    ["a user part", `https://user@cell-office-sess${ZONE_SUFFIX}`],
+    ["plain http", `http://cell-office-sess${ZONE_SUFFIX}`],
+    ["another host shape", `https://cell-office-host${ZONE_SUFFIX}`],
+    ["an empty string", ""],
+  ];
+
+  it("names DY_SESSION_ORIGIN, never its value, for every bad origin", () => {
+    for (const [name, origin] of BAD_ORIGINS) {
+      expect(configurationProblem(hostGateEnv({ DY_SESSION_ORIGIN: origin })), name).toBe(
+        'DY_SESSION_ORIGIN is not set to "https://cell-<label>-sess" + DY_ZONE_SUFFIX',
+      );
+    }
+  });
+
+  it("answers 500 for a bad DY_SESSION_ORIGIN, with no fetch and no minter call, even with a valid token", async () => {
+    const minter = okMinter();
+    const host = "term-x.sbmstudio.com.au";
+    const token = await signSessionToken(CELL_A_V1_SECRET, host, terminalClaims("x"));
+    for (const [name, origin] of BAD_ORIGINS) {
+      const sent = mockOrigin();
+      const response = await gate.fetch(
+        new Request(`https://${host}/?token=${token}`),
+        hostGateEnv({ DY_SESSION_ORIGIN: origin, DY_MINTER: minter as unknown as SessionGateEnv["DY_MINTER"] }),
+      );
+      expect(response.status, name).toBe(500);
+      const body = await response.text();
+      expect(body, name).toMatch(/^edge gate misconfigured: DY_SESSION_ORIGIN/);
+      if (origin !== "") {
+        expect(body, name).not.toContain(origin);
+      }
+      expect(sent, name).toHaveLength(0);
+      vi.unstubAllGlobals();
+    }
+    expect(minter.mintIdToken).not.toHaveBeenCalled();
+  });
+
+  it("a host-mode gate still checks DY_SESSION_SECRET and DY_ZONE_SUFFIX first", () => {
+    expect(configurationProblem(hostGateEnv({ DY_SESSION_SECRET: undefined }))).toMatch(/^DY_SESSION_SECRET/);
+    expect(configurationProblem(hostGateEnv({ DY_ZONE_SUFFIX: "sbmstudio.com.au" }))).toMatch(/^DY_ZONE_SUFFIX/);
+  });
+});
+
+describe("session gate v4: host mode request flow", () => {
+  it("term-, pma- and staging-: forwards to DY_SESSION_ORIGIN with both headers, deletes client copies, makes no minter call", async () => {
+    const minter = okMinter();
+    const sent = mockOrigin();
+    const cases: Array<{ label: string; purpose: string; slug: string }> = [
+      { label: "term-host-a", purpose: "terminal", slug: "host-a" },
+      { label: "pma-host-a", purpose: "pma", slug: "host-a" },
+      { label: "staging-host-a", purpose: "staging", slug: "host-a" },
+    ];
+    const tokens: string[] = [];
+    for (const testCase of cases) {
+      const host = `${testCase.label}.sbmstudio.com.au`;
+      const token = await signSessionToken(CELL_A_V1_SECRET, host, terminalClaims(testCase.slug, { purpose: testCase.purpose }));
+      tokens.push(token);
+      // A POST with ?token=: every purpose reaches the origin (a GET on pma-/staging- gets the token-strip page).
+      const response = await gate.fetch(
+        new Request(`https://${host}/path/x?token=${token}&a=1`, {
+          method: "POST",
+          body: "body",
+          headers: {
+            "x-dy-session-label": "pma-someone-else",
+            "x-dy-session-token": "forged-by-the-client",
+            "x-serverless-authorization": "Bearer client-supplied",
+            authorization: "Bearer client-auth",
+          },
+        }),
+        // The minter binding is present, but host mode must not use it.
+        hostGateEnv({ DY_MINTER: minter as unknown as SessionGateEnv["DY_MINTER"] }),
+      );
+      expect(response.status, testCase.label).toBe(200);
+    }
+    expect(minter.mintIdToken).not.toHaveBeenCalled();
+    expect(sent).toHaveLength(3);
+    for (let index = 0; index < cases.length; index += 1) {
+      const testCase = cases[index] as { label: string; purpose: string };
+      const forwarded = sent[index] as Request;
+      expect(forwarded.headers.get("x-dy-session-label"), testCase.label).toBe(testCase.label);
+      expect(forwarded.headers.get("x-dy-session-token"), testCase.label).toBe(tokens[index]);
+      expect(forwarded.headers.get("x-serverless-authorization"), testCase.label).toBeNull();
+      expect(forwarded.headers.get("authorization"), testCase.label).toBe("Bearer client-auth");
+      expect(forwarded.method, testCase.label).toBe("POST");
+      expect(await forwarded.text(), testCase.label).toBe("body");
+    }
+    // The v3 query rules: a term- host keeps ?token=, pma- and staging- drop it.
+    expect((sent[0] as Request).url).toBe(`${SESSION_ORIGIN}/path/x?token=${tokens[0]}&a=1`);
+    expect((sent[1] as Request).url).toBe(`${SESSION_ORIGIN}/path/x?a=1`);
+    expect((sent[2] as Request).url).toBe(`${SESSION_ORIGIN}/path/x?a=1`);
+    expect(originRedirectModes).toEqual(["manual", "manual", "manual"]);
+  });
+
+  it("a cookie-only request gets the verified cookie token in the header; the cookie rules of v3 hold", async () => {
+    const sent = mockOrigin();
+    const termHost = "term-host-b.sbmstudio.com.au";
+    const termToken = await signSessionToken(CELL_A_V1_SECRET, termHost, terminalClaims("host-b"));
+    const pmaHost = "pma-host-b.sbmstudio.com.au";
+    const pmaToken = await signSessionToken(CELL_A_V1_SECRET, pmaHost, terminalClaims("host-b", { purpose: "pma" }));
+    const termResponse = await gate.fetch(
+      new Request(`https://${termHost}/`, { headers: { cookie: `__Host-dy_egt=${termToken}; theme=dark`, "sec-fetch-site": "same-origin", "x-dy-session-token": "forged" } }),
+      hostGateEnv(),
+    );
+    const pmaResponse = await gate.fetch(
+      new Request(`https://${pmaHost}/sql.php`, { headers: { cookie: `__Host-dy_egt=${pmaToken}; pma_lang=en`, "sec-fetch-site": "same-origin" } }),
+      hostGateEnv(),
+    );
+    expect(termResponse.status).toBe(200);
+    expect(pmaResponse.status).toBe(200);
+    expect(termResponse.headers.get("set-cookie")).toBeNull();
+    const termForwarded = sent[0] as Request;
+    expect(termForwarded.headers.get("x-dy-session-token")).toBe(termToken);
+    expect(termForwarded.headers.get("x-dy-session-label")).toBe("term-host-b");
+    expect(termForwarded.headers.get("cookie")).toBeNull();
+    const pmaForwarded = sent[1] as Request;
+    expect(pmaForwarded.headers.get("x-dy-session-token")).toBe(pmaToken);
+    expect(pmaForwarded.headers.get("cookie")).toBe("pma_lang=en");
+    expect(pmaForwarded.url).toBe(`${SESSION_ORIGIN}/sql.php`);
+  });
+
+  it("sets the gate cookie from a verified ?token=, and serves the token-strip page with no fetch on a pma- GET", async () => {
+    const sent = mockOrigin();
+    const termHost = "term-host-c.sbmstudio.com.au";
+    const termToken = await signSessionToken(CELL_A_V1_SECRET, termHost, terminalClaims("host-c"));
+    const termResponse = await gate.fetch(new Request(`https://${termHost}/?token=${termToken}`), hostGateEnv());
+    expect(termResponse.status).toBe(200);
+    expect(termResponse.headers.get("set-cookie")).toContain(`__Host-dy_egt=${termToken};`);
+    const pmaHost = "pma-host-c.sbmstudio.com.au";
+    const pmaToken = await signSessionToken(CELL_A_V1_SECRET, pmaHost, terminalClaims("host-c", { purpose: "pma" }));
+    const pmaResponse = await gate.fetch(new Request(`https://${pmaHost}/?token=${pmaToken}`), hostGateEnv());
+    expect(pmaResponse.status).toBe(200);
+    expect(await pmaResponse.text()).toContain("Opening the session");
+    expect(sent).toHaveLength(1);
+  });
+
+  it("401s an absent, invalid or cross-site request at the edge, with no fetch", async () => {
+    const sent = mockOrigin();
+    const host = "term-host-d.sbmstudio.com.au";
+    const otherHostToken = await signSessionToken(CELL_A_V1_SECRET, "term-other.sbmstudio.com.au", terminalClaims("other"));
+    const token = await signSessionToken(CELL_A_V1_SECRET, host, terminalClaims("host-d"));
+    for (const request of [
+      new Request(`https://${host}/`),
+      new Request(`https://${host}/`, { headers: { "x-dy-session-token": token, "x-dy-session-label": "term-host-d" } }),
+      new Request(`https://${host}/?token=${otherHostToken}`),
+      new Request(`https://${host}/`, { headers: { cookie: `__Host-dy_egt=${token}`, "sec-fetch-site": "cross-site" } }),
+      new Request(`https://${host}/ws?token=${token}`, { headers: { upgrade: "websocket", origin: "https://evil.example" } }),
+    ]) {
+      const response = await gate.fetch(request, hostGateEnv());
+      expect(response.status).toBe(401);
+    }
+    expect(sent).toHaveLength(0);
+  });
+
+  it("passes a WebSocket upgrade through to the session origin with both headers", async () => {
+    const sent = mockOrigin(() => new Response(null, { status: 200 }));
+    const host = "term-host-e.sbmstudio.com.au";
+    const token = await signSessionToken(CELL_A_V1_SECRET, host, terminalClaims("host-e"));
+    await gate.fetch(
+      new Request(`https://${host}/ws?token=${token}`, { headers: { upgrade: "websocket", connection: "Upgrade", origin: `https://${host}` } }),
+      hostGateEnv(),
+    );
+    expect(sent).toHaveLength(1);
+    const forwarded = sent[0] as Request;
+    expect(forwarded.url).toBe(`${SESSION_ORIGIN}/ws?token=${token}`);
+    expect(forwarded.headers.get("upgrade")).toBe("websocket");
+    expect(forwarded.headers.get("x-dy-session-label")).toBe("term-host-e");
+    expect(forwarded.headers.get("x-dy-session-token")).toBe(token);
+  });
+
+  it("404s a host outside the cell's session hosts, with no fetch", async () => {
+    const sent = mockOrigin();
+    for (const url of ["https://sbmstudio.com.au/", "https://cell-office-sess.sbmstudio.com.au/", "https://x.sbmstudio.com.au/"]) {
+      const response = await gate.fetch(new Request(url), hostGateEnv());
+      expect(response.status).toBe(404);
+    }
+    expect(sent).toHaveLength(0);
+  });
+});
+
+describe("session gate v4: GCP mode keeps the v3 behaviour", () => {
+  it("without DY_SESSION_ORIGIN a pma- request still mints an ID token and gets no X-DY-Session-Label", async () => {
+    const minter = okMinter();
+    const sent = mockOrigin();
+    const host = "pma-gcp-a.sbmstudio.com.au";
+    const token = await signSessionToken(CELL_A_V1_SECRET, host, terminalClaims("gcp-a", { purpose: "pma" }));
+    const response = await gate.fetch(
+      new Request(`https://${host}/x`, { method: "POST", headers: { cookie: `__Host-dy_egt=${token}`, "sec-fetch-site": "same-origin", "x-dy-session-label": "forged" } }),
+      gateEnv(minter),
+    );
+    expect(response.status).toBe(200);
+    expect(minter.mintIdToken).toHaveBeenCalledTimes(1);
+    const forwarded = sent[0] as Request;
+    expect(forwarded.url).toBe(`https://pma-gcp-a${RUN_URL_SUFFIX}/x`);
+    expect(forwarded.headers.get("x-serverless-authorization")).toBe(`Bearer id-token-for:https://pma-gcp-a${RUN_URL_SUFFIX}`);
+    // GCP mode is v3 byte for byte: it neither sets nor strips the host-mode label header.
+    expect(forwarded.headers.get("x-dy-session-label")).toBe("forged");
   });
 });

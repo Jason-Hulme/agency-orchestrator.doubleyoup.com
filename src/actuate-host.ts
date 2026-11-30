@@ -53,6 +53,10 @@ import {
 } from "./dispatch-params-host.js";
 import { SshError, parseOpenSshEd25519PrivateKey, sshExec, type SshExecResult, type SshPrivateKey } from "./ssh-client.js";
 import { base64Decode, base64Encode, concatBytes, hexEncode, utf8Bytes, utf8Text } from "./ssh-wire.js";
+import type { HostSessionOp } from "./dispatch-params-host-session.js";
+
+/** The ops the Worker sends sealed to a host-agent: planning/58 §6.3 and the three host-container-* of planning/62 §9. */
+export type SealedHostAgentOp = HostAgentOp | Extract<HostSessionOp, "host-container-upsert" | "host-container-get" | "host-container-delete">;
 
 // ── result types ──────────────────────────────────────────────────────────────────────────────────
 
@@ -80,7 +84,7 @@ export type HostOpFailureCode =
 
 export interface HostOpFailure {
   ok: false;
-  op: HostSshOp | HostAgentOp;
+  op: HostSshOp | SealedHostAgentOp;
   code: HostOpFailureCode | string;
   detail: string;
 }
@@ -118,7 +122,7 @@ export type HostBootstrapResult =
   | (HostOpFailure & { op: "host-bootstrap" | "host-repair" });
 
 /** A host-agent answer, as the host-agent sealed it. Its fields are the §6.3 result shape of the op. */
-export type HostAgentResult = { ok: boolean; op: HostAgentOp; [field: string]: unknown } | (HostOpFailure & { op: HostAgentOp });
+export type HostAgentResult = { ok: boolean; op: SealedHostAgentOp; [field: string]: unknown } | (HostOpFailure & { op: SealedHostAgentOp });
 
 export type HostOpResult = HostSshCheckResult | HostBootstrapResult | HostAgentResult;
 
@@ -716,7 +720,7 @@ export async function openHostAgentBody(key: CryptoKey, body: string, additional
  * Send one sealed request to the cell's host-agent and open its sealed answer. `body` is the op's params without
  * hostAgentUrl (the host-agent never needs to know where it was reached).
  */
-export async function callHostAgent(op: HostAgentOp, cellId: string, hostAgentUrl: string, body: Record<string, unknown>, env: Env): Promise<HostAgentResult> {
+export async function callHostAgent(op: SealedHostAgentOp, cellId: string, hostAgentUrl: string, body: Record<string, unknown>, env: Env): Promise<HostAgentResult> {
   const targetText = `${hostAgentUrl} (cell ${cellId})`;
   const failure = (code: HostOpFailureCode, detail: string): HostAgentResult => {
     logHostOpFailure(op, code, targetText);
@@ -780,7 +784,7 @@ function renderScript(value: string, env: Env, what: string): { ok: true; value:
   return { ok: true, value: rendered.value };
 }
 
-function withoutUrl<P extends { hostAgentUrl: string }>(params: P): Record<string, unknown> {
+export function withoutUrl<P extends { hostAgentUrl: string }>(params: P): Record<string, unknown> {
   const body: Record<string, unknown> = { ...params };
   delete body.hostAgentUrl;
   return body;

@@ -1,4 +1,4 @@
-// dy-session-gate v3
+// dy-session-gate v4
 // The FIRST LINE above is the gate's marker and version. edge-gate-deploy (src/actuate-edge-gate.ts)
 // reads it back from the deployed script: a script whose source does not start with "// dy-session-gate v"
 // was not made by this platform, so it is never replaced. Raise the version whenever this file changes
@@ -101,6 +101,27 @@
 // WebSocket upgrade, goes to the origin with the token removed from the query. term- and sterm- hosts never
 // get the page: the terminal container reads the token from the query of GET / and of /ws, so it stays in
 // the URL there.
+//
+// HOST MODE (v4, planning/62 §10: the self-hosted session tier). One source serves two modes, so
+// edge-gate-deploy and host-session-gate-deploy upload the same file and the sha pin covers both.
+//   - Host mode is on EXACTLY when the binding DY_SESSION_ORIGIN is present. host-session-gate-deploy sets it to
+//     "https://cell-<label>-sess" + DY_ZONE_SUFFIX, the cell's session origin: a tunnel host that reaches the
+//     session proxy on the agency's server. Any other value is a 500 config error, never a proxy.
+//   - In host mode DY_RUN_URL_SUFFIX, DY_MINTER and DY_MINTER_CALLER_KEY are not required, the gate makes NO
+//     minter call and sends no X-Serverless-Authorization.
+//   - It forwards to DY_SESSION_ORIGIN + the path + the query the rules above choose, with
+//     X-DY-Session-Label: <the session label of this host> and X-DY-Session-Token: <the token this gate just
+//     verified> on EVERY purpose (the proxy verifies the token again with the container's host key). Any client
+//     copy of either header is deleted first.
+//   - Everything else is the GCP mode's: the host-to-purpose mapping, the key, the cookie, the token-strip page,
+//     the query rules, the Sec-Fetch-Site and Origin rules, the 401 with no fetch, redirect "manual" and the
+//     WebSocket pass-through.
+// GCP MODE is the v3 behaviour, byte for byte: edge-gate-deploy never sets DY_SESSION_ORIGIN.
+//
+// HOST-MODE BINDINGS (set by host-session-gate-deploy):
+//   DY_SESSION_SECRET, DY_ZONE_SUFFIX  as above.
+//   DY_SESSION_ORIGIN   plain_text   "https://cell-<label>-sess." + the zone.
+//   DY_SESSION_KEY_VERSION, DY_SESSION_KEY_FINGERPRINT  plain_text, read by host-session-gate-deploy only.
 
 // The gate's httpOnly session cookie (set below, read only by this gate). The __Host- prefix makes the
 // browser accept it only with Secure, Path=/ and no Domain, so it is bound to this exact host and no
@@ -115,6 +136,8 @@ const MINTER_CALLER_PROOF_VERSION = "v1";
 // The header that carries the verified session token to a pma-, spma- or staging- container (see
 // X-DY-Session-Token).
 const SESSION_TOKEN_HEADER = "x-dy-session-token";
+// Host mode: the header that tells the session proxy which session of the cell a request is for.
+const SESSION_LABEL_HEADER = "x-dy-session-label";
 // The query parameter that carries the session token in the URL the app opens.
 const TOKEN_QUERY_PARAMETER = "token";
 // The purposes whose container reads the session token from X-DY-Session-Token: "pma" (pma-, spma-) and
@@ -132,6 +155,10 @@ const SESSION_SECRET_RE = /^[0-9a-f]{64}$/;
 const MINTER_CALLER_KEY_RE = /^[0-9a-f]{64}$/;
 const ZONE_SUFFIX_RE = /^(?:\.(?!-)[a-z0-9_-]{1,63}(?<!-)){2,}$/;
 const RUN_URL_SUFFIX_RE = /^-[1-9][0-9]{0,19}\.[a-z]+-[a-z0-9]+\.run\.app$/;
+// Host mode: the server label inside "https://cell-<label>-sess" + DY_ZONE_SUFFIX (planning/62 §9.5).
+const SESSION_ORIGIN_SCHEME_AND_HEAD = "https://cell-";
+const SESSION_ORIGIN_LABEL_TAIL = "-sess";
+const SERVER_LABEL_RE = /^[a-z][a-z0-9-]{0,30}[a-z0-9]$/;
 
 // The session service name grammar of the twin (agency Worker src/dispatch-params.ts,
 // splitCloudRunSessionServiceName): a Cloud Run service name (at most 49 characters) that is one session
@@ -161,6 +188,30 @@ const SESSION_PREFIXES = [
 // a valid session token for that host, so nothing unauthenticated can grow it.
 const idTokenCache = new Map();
 
+// True when the gate runs in host mode (see HOST MODE above): the DY_SESSION_ORIGIN binding is present.
+export function isHostMode(env) {
+  return env.DY_SESSION_ORIGIN !== undefined;
+}
+
+// True when `origin` is exactly "https://cell-<label>-sess" + zoneSuffix with a server label. zoneSuffix is
+// already checked against ZONE_SUFFIX_RE and the label holds no "." or ":", so no path, port, query, user part
+// or host outside the zone can pass.
+function isSessionOriginForZone(origin, zoneSuffix) {
+  if (typeof origin !== "string") {
+    return false;
+  }
+  const tail = SESSION_ORIGIN_LABEL_TAIL + zoneSuffix;
+  if (!origin.startsWith(SESSION_ORIGIN_SCHEME_AND_HEAD) || !origin.endsWith(tail)) {
+    return false;
+  }
+  const labelEnd = origin.length - tail.length;
+  if (labelEnd <= SESSION_ORIGIN_SCHEME_AND_HEAD.length) {
+    return false;
+  }
+  const label = origin.slice(SESSION_ORIGIN_SCHEME_AND_HEAD.length, labelEnd);
+  return SERVER_LABEL_RE.test(label);
+}
+
 // The reason the bindings cannot serve a request, or null. Names a binding, never a value.
 export function configurationProblem(env) {
   if (typeof env.DY_SESSION_SECRET !== "string" || !SESSION_SECRET_RE.test(env.DY_SESSION_SECRET)) {
@@ -168,6 +219,13 @@ export function configurationProblem(env) {
   }
   if (typeof env.DY_ZONE_SUFFIX !== "string" || !ZONE_SUFFIX_RE.test(env.DY_ZONE_SUFFIX)) {
     return "DY_ZONE_SUFFIX is not set to \".<zone>\"";
+  }
+  if (isHostMode(env)) {
+    // Host mode needs no Cloud Run suffix and no minter: the origin is the cell's session proxy.
+    if (!isSessionOriginForZone(env.DY_SESSION_ORIGIN, env.DY_ZONE_SUFFIX)) {
+      return "DY_SESSION_ORIGIN is not set to \"https://cell-<label>-sess\" + DY_ZONE_SUFFIX";
+    }
+    return null;
   }
   if (typeof env.DY_RUN_URL_SUFFIX !== "string" || !RUN_URL_SUFFIX_RE.test(env.DY_RUN_URL_SUFFIX)) {
     return "DY_RUN_URL_SUFFIX is not set to \"-<projectNumber>.<region>.run.app\"";
@@ -479,9 +537,16 @@ function originRequestFor(request, originUrl, idToken, target, verifiedToken) {
   if (HEADER_TOKEN_PURPOSES.includes(target.expectedPurpose)) {
     originRequest.headers.set(SESSION_TOKEN_HEADER, verifiedToken);
   }
+  forwardCookiesFor(originRequest, target);
+  return originRequest;
+}
+
+// The cookie rule of both modes: a terminal host forwards no Cookie header (the terminal reads none); another
+// session host forwards its cookies minus the gate's own.
+function forwardCookiesFor(originRequest, target) {
   if (target.expectedPurpose === "terminal") {
     originRequest.headers.delete("cookie");
-    return originRequest;
+    return;
   }
   const cookieHeader = originRequest.headers.get("cookie");
   if (cookieHeader !== null) {
@@ -492,6 +557,21 @@ function originRequestFor(request, originUrl, idToken, target, verifiedToken) {
       originRequest.headers.set("cookie", keptCookies);
     }
   }
+}
+
+// Host mode: the request to the cell's session proxy, `originUrl` = DY_SESSION_ORIGIN + the path + the chosen
+// query. Host is dropped so the runtime sets it from DY_SESSION_ORIGIN (the tunnel routes by Host). Both
+// session headers are deleted first and then set by this gate, on EVERY purpose, so the proxy only ever sees
+// values this gate wrote. No ID token: a client's X-Serverless-Authorization is deleted, never forwarded.
+function hostOriginRequestFor(request, originUrl, target, verifiedToken) {
+  const originRequest = new Request(originUrl, request);
+  originRequest.headers.delete("host");
+  originRequest.headers.delete("x-serverless-authorization");
+  originRequest.headers.delete(SESSION_LABEL_HEADER);
+  originRequest.headers.delete(SESSION_TOKEN_HEADER);
+  originRequest.headers.set(SESSION_LABEL_HEADER, target.label);
+  originRequest.headers.set(SESSION_TOKEN_HEADER, verifiedToken);
+  forwardCookiesFor(originRequest, target);
   return originRequest;
 }
 
@@ -656,13 +736,20 @@ export default {
       return tokenStripPage("https://" + target.host + url.pathname + originSearch, session);
     }
 
-    const audience = "https://" + target.label + env.DY_RUN_URL_SUFFIX;
-    const idToken = await idTokenFor(env, audience, target.expectedPurpose);
-    if (idToken === null) {
-      return plainResponse(503, "session gateway unavailable");
+    let originRequest;
+    if (isHostMode(env)) {
+      // Host mode: no minter call. The session proxy checks the token again with the container's host key.
+      const hostOriginUrl = env.DY_SESSION_ORIGIN + url.pathname + originSearch;
+      originRequest = hostOriginRequestFor(request, hostOriginUrl, target, session.token);
+    } else {
+      const audience = "https://" + target.label + env.DY_RUN_URL_SUFFIX;
+      const idToken = await idTokenFor(env, audience, target.expectedPurpose);
+      if (idToken === null) {
+        return plainResponse(503, "session gateway unavailable");
+      }
+      const originUrl = audience + url.pathname + originSearch;
+      originRequest = originRequestFor(request, originUrl, idToken, target, session.token);
     }
-    const originUrl = audience + url.pathname + originSearch;
-    const originRequest = originRequestFor(request, originUrl, idToken, target, session.token);
 
     // Both origin fetches say redirect: "manual" EXPLICITLY: a redirect from the origin goes back to the
     // browser as it is and is never followed here, so this gate never fetches a URL the origin chose, with
