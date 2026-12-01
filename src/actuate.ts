@@ -158,6 +158,7 @@ import type { EdgeGateDeployResult } from "./actuate-edge-gate.js";
 import type { GcpInstanceStartupScriptPinResult } from "./actuate-startup-script-pin.js";
 import type {
   MediaBucketProtectResult,
+  MediaBackupReadCredentialResult,
   MediaBulkCredentialResult,
   MediaRestoreResult,
   MediaSiteCredentialInstallResult,
@@ -891,7 +892,8 @@ export type ActuateResult =
   | MediaSiteKeyRevokeResult
   | MediaTrashListResult
   | MediaRestoreResult
-  | MediaBulkCredentialResult;
+  | MediaBulkCredentialResult
+  | MediaBackupReadCredentialResult;
 
 export interface CloudflareEnvelope {
   success?: boolean;

@@ -21,6 +21,10 @@
 //                                  R2_PROVISION_API_TOKEN. It is the ONE op whose answer carries a credential: it is
 //                                  meant for a bulk offload engine and expires on its own. Not idempotent (each run
 //                                  mints a new credential), but harmless to repeat.
+//   media-backup-read-credential   MINT an R2 temporary access credential, object-read-only, for ONE bucket and the
+//                                  fixed allowlist of its live prefix and/or trash/, at most 1 hour
+//                                  (agency-orchestrator#67). For the platform backup runner (infra#132): it can read
+//                                  and list, never write or delete. Not idempotent, like media-bulk-credential.
 //
 // All on the agency's OWN R2_PROVISION_API_TOKEN (it needs Workers R2 Storage: Edit, which covers bucket lifecycle and
 // lock configuration) and the agency's own file-node cell-agent. FAIL CLOSED: an answer this code does not fully
@@ -32,6 +36,8 @@ import { actuateR2SiteKeyRevoke } from "./actuate-r2-media.js";
 import {
   MEDIA_TRASH_PREFIX,
   mediaBucketSitePrefix,
+  mediaBackupReadAllowedPrefixes,
+  type MediaBackupReadCredentialParams,
   type MediaBucketProtectParams,
   type MediaBulkCredentialParams,
   type MediaRestoreParams,
@@ -588,5 +594,103 @@ export async function actuateMediaBulkCredential(params: MediaBulkCredentialPara
     secretAccessKey: result.secretAccessKey as string,
     sessionToken: result.sessionToken as string,
     expiresAt: new Date(Date.now() + params.ttlSeconds * 1000).toISOString(),
+  };
+}
+
+// ── media-backup-read-credential (agency-orchestrator#67) ────────────────────────────────────────────
+
+/**
+ * The answer of media-backup-read-credential. accessKeyId, secretAccessKey and sessionToken are the credential; every
+ * other field is a non-secret fact about what it is bound to. A failure carries no credential and no token: its
+ * detail names only the HTTP status and Cloudflare's error message.
+ */
+export type MediaBackupReadCredentialResult =
+  | {
+      ok: true;
+      op: "media-backup-read-credential";
+      accountId: string;
+      bucket: string;
+      prefixes: string[];
+      permission: "object-read-only";
+      endpoint: string;
+      region: "auto";
+      ttlSeconds: number;
+      accessKeyId: string;
+      secretAccessKey: string;
+      sessionToken: string;
+      expiresAt: string;
+    }
+  | { ok: false; op: "media-backup-read-credential"; bucket: string; detail: string };
+
+export async function actuateMediaBackupReadCredential(
+  params: MediaBackupReadCredentialParams,
+  env: Env,
+): Promise<MediaBackupReadCredentialResult> {
+  const failure = (detail: string): MediaBackupReadCredentialResult => ({
+    ok: false,
+    op: "media-backup-read-credential",
+    bucket: params.bucket,
+    detail,
+  });
+  // The validator already pins the prefixes to the bucket's allowlist; check once more before minting, so a caller
+  // that skips the validator can still not widen the credential.
+  const allowedPrefixes = mediaBackupReadAllowedPrefixes(params.bucket);
+  if (params.prefixes.length === 0) {
+    return failure("no prefix named: refusing.");
+  }
+  for (const prefix of params.prefixes) {
+    if (!allowedPrefixes.includes(prefix)) {
+      return failure("a prefix is outside the backup allowlist: refusing.");
+    }
+  }
+  const identity = await mediaStoreIdentity(env);
+  if ("error" in identity) {
+    return failure(identity.error);
+  }
+  // Remember when the request left, so the reported expiry is never later than the one Cloudflare sets.
+  const requestedAtMs = Date.now();
+  const reply = await cfJson("POST", `/accounts/${encodeURIComponent(identity.accountId)}/r2/temp-access-credentials`, identity.apiToken, {
+    bucket: params.bucket,
+    parentAccessKeyId: identity.accessKeyId,
+    permission: "object-read-only",
+    ttlSeconds: params.ttlSeconds,
+    prefixes: params.prefixes,
+  });
+  if ("error" in reply) {
+    return failure(reply.error);
+  }
+  if (reply.status === 401 || reply.status === 403) {
+    return failure("Cloudflare denied the temporary credential: R2_PROVISION_API_TOKEN needs Workers R2 Storage: Edit.");
+  }
+  const result = (reply.envelope?.result ?? null) as { accessKeyId?: unknown; secretAccessKey?: unknown; sessionToken?: unknown } | null;
+  if (reply.status !== 200 || !reply.envelope?.success || result === null) {
+    return failure(`minting the temporary credential failed with HTTP ${reply.status}${cloudflareErrorMessage(reply.envelope)}`);
+  }
+  const accessKeyId = result.accessKeyId;
+  const secretAccessKey = result.secretAccessKey;
+  const sessionToken = result.sessionToken;
+  if (typeof accessKeyId !== "string" || accessKeyId === "") {
+    return failure("Cloudflare's answer had no accessKeyId: refusing an incomplete credential.");
+  }
+  if (typeof secretAccessKey !== "string" || secretAccessKey === "") {
+    return failure("Cloudflare's answer had no secretAccessKey: refusing an incomplete credential.");
+  }
+  if (typeof sessionToken !== "string" || sessionToken === "") {
+    return failure("Cloudflare's answer had no sessionToken: refusing an incomplete credential.");
+  }
+  return {
+    ok: true,
+    op: "media-backup-read-credential",
+    accountId: identity.accountId,
+    bucket: params.bucket,
+    prefixes: [...params.prefixes],
+    permission: "object-read-only",
+    endpoint: identity.endpoint,
+    region: "auto",
+    ttlSeconds: params.ttlSeconds,
+    accessKeyId,
+    secretAccessKey,
+    sessionToken,
+    expiresAt: new Date(requestedAtMs + params.ttlSeconds * 1000).toISOString(),
   };
 }

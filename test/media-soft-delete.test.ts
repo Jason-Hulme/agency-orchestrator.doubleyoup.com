@@ -12,6 +12,8 @@
 //   - media-site-credential-install posts the derived credential to the file node only, never in the answer;
 //   - media-restore is create-once (409 on a target with other bytes) and idempotent on a retry;
 //   - media-bulk-credential asks Cloudflare for one bucket, one prefix, object-read-write, the requested TTL;
+//   - media-backup-read-credential (agency-orchestrator#67) asks for object-read-only, only the live prefix and/or
+//     trash/, at most 1 hour, and refuses any other prefix, permission field or TTL;
 //   - no answer or error carries MEDIA_SITE_SECRET, the R2 token or its derived S3 secret.
 
 import { describe, it, expect, vi, afterEach, beforeEach } from "vitest";
@@ -23,6 +25,7 @@ import worker from "../src/index.js";
 import { DISPATCH_OP_REGISTRY } from "../src/ops.js";
 import {
   mediaLiveKeyViolation,
+  validateMediaBackupReadCredentialParams,
   validateMediaBucketProtectParams,
   validateMediaBulkCredentialParams,
   validateMediaRestoreParams,
@@ -42,6 +45,7 @@ import { resetMediaStoreIdentityCache } from "../src/media-store.js";
 import {
   MEDIA_TRASH_EXPIRE_SECONDS,
   MEDIA_TRASH_LOCK_SECONDS,
+  actuateMediaBackupReadCredential,
   actuateMediaBucketProtect,
   actuateMediaBulkCredential,
   actuateMediaRestore,
@@ -53,7 +57,7 @@ import { presignS3Put } from "../src/sigv4.js";
 
 const mediaParamsSource: string = rawMediaParamsSource as string;
 // The app's copy of src/dispatch-params-media.ts pins the SAME value. Change both twins and both pins together.
-const MEDIA_PARAMS_SHA256 = "ee158d053e90657e5d10545ac84b73137c64402dff66d020edcc99ff18e12999";
+const MEDIA_PARAMS_SHA256 = "12ea94e28c5785c19238496cacaa28e2a7f367709b6846b03f7fe9c78ee4c832";
 
 const ACCOUNT_ID = "043e3bdaf4a6849a2d745269084c0e5f";
 const R2_TOKEN = "r2-provision-token-must-not-be-echoed";
@@ -456,7 +460,7 @@ afterEach(() => {
 // ── registry + twin ────────────────────────────────────────────────────────────────────────────────────
 
 describe("hub#222 registry and twin", () => {
-  it("all six ops are allowlisted and registered", () => {
+  it("all seven ops are allowlisted and registered", () => {
     const ops = [
       "media-bucket-protect",
       "media-site-credential-install",
@@ -464,6 +468,7 @@ describe("hub#222 registry and twin", () => {
       "media-trash-list",
       "media-restore",
       "media-bulk-credential",
+      "media-backup-read-credential",
     ] as const;
     for (const op of ops) {
       expect(DISPATCH_OPS).toContain(op);
@@ -1596,5 +1601,135 @@ describe("hub#222 media-bulk-credential", () => {
     const fake = new FakeCloud().install();
     fake.tempCredentialReply = { status: 200, body: { success: true, result: { accessKeyId: "a" } } };
     expect((await actuateMediaBulkCredential({ bucket: BUCKET, prefix: "acme/", ttlSeconds: 3600 }, env())).ok).toBe(false);
+  });
+});
+
+describe("agency-orchestrator#67 media-backup-read-credential", () => {
+  const params = { bucket: BUCKET, prefixes: ["acme/", "trash/"], ttlSeconds: 3600 };
+
+  it("the validator accepts the live prefix and/or trash/, and returns only the known keys", () => {
+    expect(validateMediaBackupReadCredentialParams(params)).toEqual({ ok: true, params });
+    expect(validateMediaBackupReadCredentialParams({ ...params, prefixes: ["acme/"] })).toEqual({
+      ok: true,
+      params: { ...params, prefixes: ["acme/"] },
+    });
+    expect(validateMediaBackupReadCredentialParams({ ...params, prefixes: ["trash/"] }).ok).toBe(true);
+    expect(validateMediaBackupReadCredentialParams({ ...params, ttlSeconds: 60 }).ok).toBe(true);
+  });
+
+  it("the validator refuses any other prefix: a sub-folder, another site, the bucket root, a duplicate, none", () => {
+    const refused = [
+      [],
+      ["acme/2024/"],
+      ["acme"],
+      [""],
+      ["other/"],
+      ["trash/2026-11-04/"],
+      ["acme/trash/"],
+      ["acme/", "acme/"],
+      ["acme/", "trash/", "other/"],
+      "acme/",
+      [7],
+    ];
+    for (const prefixes of refused) {
+      expect(validateMediaBackupReadCredentialParams({ ...params, prefixes }).ok).toBe(false);
+    }
+  });
+
+  it("the validator refuses an excessive or malformed TTL", () => {
+    expect(validateMediaBackupReadCredentialParams({ ...params, ttlSeconds: 3601 }).ok).toBe(false);
+    expect(validateMediaBackupReadCredentialParams({ ...params, ttlSeconds: 43200 }).ok).toBe(false);
+    expect(validateMediaBackupReadCredentialParams({ ...params, ttlSeconds: 59 }).ok).toBe(false);
+    expect(validateMediaBackupReadCredentialParams({ ...params, ttlSeconds: 600.5 }).ok).toBe(false);
+    expect(validateMediaBackupReadCredentialParams({ ...params, ttlSeconds: "600" }).ok).toBe(false);
+    expect(validateMediaBackupReadCredentialParams({ bucket: BUCKET, prefixes: ["acme/"] }).ok).toBe(false);
+  });
+
+  it("the validator refuses a caller-chosen permission, a single prefix field, or a bucket that is not a media bucket", () => {
+    expect(validateMediaBackupReadCredentialParams({ ...params, permission: "object-read-write" }).ok).toBe(false);
+    expect(validateMediaBackupReadCredentialParams({ ...params, prefix: "acme/" }).ok).toBe(false);
+    expect(validateMediaBackupReadCredentialParams({ ...params, bucket: "some-other-bucket" }).ok).toBe(false);
+    expect(validateMediaBackupReadCredentialParams({ ...params, bucket: "doubleyoup-media-trash", prefixes: ["trash/"] }).ok).toBe(false);
+    expect(validateMediaBackupReadCredentialParams({ ...params, bucket: OTHER_BUCKET }).ok).toBe(false);
+    expect(validateMediaBackupReadCredentialParams({ ...params, bucket: OTHER_BUCKET, prefixes: ["other/", "trash/"] }).ok).toBe(true);
+    expect(validateMediaBackupReadCredentialParams(null).ok).toBe(false);
+  });
+
+  it("asks Cloudflare for object-read-only on one bucket and the allowlisted prefixes, and returns the binding facts", async () => {
+    const fake = new FakeCloud().install();
+    const result = await actuateMediaBackupReadCredential(params, env());
+    expect(result).toEqual({
+      ok: true,
+      op: "media-backup-read-credential",
+      accountId: ACCOUNT_ID,
+      bucket: BUCKET,
+      prefixes: ["acme/", "trash/"],
+      permission: "object-read-only",
+      endpoint: S3_ENDPOINT,
+      region: "auto",
+      ttlSeconds: 3600,
+      accessKeyId: "tmp-akid",
+      secretAccessKey: "tmp-secret",
+      sessionToken: "tmp-session",
+      expiresAt: new Date(NOW + 3600 * 1000).toISOString(),
+    });
+    const call = fake.calls.find((entry) => entry.url.endsWith("/r2/temp-access-credentials"));
+    expect(call?.method).toBe("POST");
+    expect(JSON.parse(call?.body ?? "{}")).toEqual({
+      bucket: BUCKET,
+      parentAccessKeyId: R2_TOKEN_ID,
+      permission: "object-read-only",
+      ttlSeconds: 3600,
+      prefixes: ["acme/", "trash/"],
+    });
+    await expectNoSecrets(result);
+  });
+
+  it("the actuator refuses a prefix outside the allowlist even when the validator was skipped, and mints nothing", async () => {
+    const fake = new FakeCloud().install();
+    const result = await actuateMediaBackupReadCredential({ ...params, prefixes: ["acme/2024/"] }, env());
+    expect(result).toMatchObject({ ok: false, op: "media-backup-read-credential", bucket: BUCKET });
+    expect(fake.calls.some((entry) => entry.url.endsWith("/r2/temp-access-credentials"))).toBe(false);
+  });
+
+  it("fails closed on an incomplete answer, without the partial credential in the detail", async () => {
+    const fake = new FakeCloud().install();
+    fake.tempCredentialReply = { status: 200, body: { success: true, result: { accessKeyId: "partial-akid", secretAccessKey: "partial-secret" } } };
+    const result = await actuateMediaBackupReadCredential(params, env());
+    expect(result.ok).toBe(false);
+    expect(JSON.stringify(result)).not.toContain("partial-secret");
+    expect(JSON.stringify(result)).not.toContain("partial-akid");
+    await expectNoSecrets(result);
+  });
+
+  it("a Cloudflare refusal is a redacted failure: the status and Cloudflare's message, no token", async () => {
+    const fake = new FakeCloud().install();
+    fake.tempCredentialReply = { status: 400, body: { success: false, errors: [{ code: 10000, message: "bad prefix" }] } };
+    const refused = await actuateMediaBackupReadCredential(params, env());
+    expect(refused).toMatchObject({ ok: false });
+    if (!refused.ok) {
+      expect(refused.detail).toContain("HTTP 400");
+    }
+    await expectNoSecrets(refused);
+
+    fake.tempCredentialReply = { status: 403, body: { success: false, errors: [] } };
+    const denied = await actuateMediaBackupReadCredential(params, env());
+    expect(denied).toMatchObject({ ok: false });
+    await expectNoSecrets(denied);
+  });
+
+  it("refuses without R2_PROVISION_API_TOKEN, and calls nothing", async () => {
+    const fake = new FakeCloud().install();
+    const result = await actuateMediaBackupReadCredential(params, env({ R2_PROVISION_API_TOKEN: undefined }));
+    expect(result).toMatchObject({ ok: false, detail: expect.stringContaining("R2_PROVISION_API_TOKEN") });
+    expect(fake.calls.length).toBe(0);
+  });
+
+  it("media-bulk-credential is unchanged: still object-read-write, one prefix, up to 12 hours", async () => {
+    const fake = new FakeCloud().install();
+    const result = await actuateMediaBulkCredential({ bucket: BUCKET, prefix: "acme/", ttlSeconds: 43200 }, env());
+    expect(result).toMatchObject({ ok: true, op: "media-bulk-credential", prefix: "acme/" });
+    const call = fake.calls.find((entry) => entry.url.endsWith("/r2/temp-access-credentials"));
+    expect(JSON.parse(call?.body ?? "{}")).toMatchObject({ permission: "object-read-write", prefixes: ["acme/"], ttlSeconds: 43200 });
   });
 });

@@ -144,6 +144,9 @@ export const DISPATCH_OPS = [
   "media-trash-list",
   "media-restore",
   "media-bulk-credential",
+  // agency-orchestrator#67: a short-lived object-read-only R2 credential for one media bucket's live prefix and/or
+  // trash/, for the platform backup runner (infra#132).
+  "media-backup-read-credential",
   // hub#476 / planning/58 §6 — self-hosted servers. Three SSH ops that log in with the agency's own key
   // (SELF_HOSTED_<N>_SSH_KEY) to a host key the agency pinned (SELF_HOSTED_<N>_HOST_KEY), and eight host-agent ops
   // that reach the server's host-agent over the cell's tunnel with sealed requests (HOST_AGENT_MASTER_KEY).
@@ -213,9 +216,10 @@ const ED25519_SPKI_PREFIX_HEX = "302a300506032b6570032100";
 
 /**
  * Parse an SPKI-PEM ed25519 public key into the raw 32 bytes, or return null if it is not
- * a well-formed ed25519 SPKI (fail closed — never guess).
+ * a well-formed ed25519 SPKI (fail closed — never guess). Exported for the drive broker
+ * (src/drive-broker.ts, agency-orchestrator#67), which verifies the platform's signature the same way.
  */
-function ed25519RawPublicKeyFromSpkiPem(pem: string): Uint8Array | null {
+export function ed25519RawPublicKeyFromSpkiPem(pem: string): Uint8Array | null {
   const base64Body = pem
     .replace(/-----BEGIN [^-]+-----/, "")
     .replace(/-----END [^-]+-----/, "")
