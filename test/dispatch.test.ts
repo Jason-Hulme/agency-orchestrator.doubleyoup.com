@@ -1277,6 +1277,7 @@ describe("per-op params validation (Worker side — twin of the app's rules)", (
       "host-vm-restart",
       "host-vm-set-boot-script",
       "host-vm-snapshot",
+      "media-backup-read-credential",
       "media-bucket-protect",
       "media-bulk-credential",
       "media-hostmap-delete",
