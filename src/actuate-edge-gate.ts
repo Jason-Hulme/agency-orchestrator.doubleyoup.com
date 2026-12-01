@@ -78,6 +78,7 @@ import {
   minterCallerKeyHex,
 } from "./session-gate/caller-key.js";
 import { errorMessage, isWorkerScriptName } from "./util.js";
+import { attemptsNote, fetchCloudflareWithRetry } from "./cloudflare-retry.js";
 
 /** The first line of every gate this platform made starts with this, followed by the gate version. */
 export const SESSION_GATE_MARKER_PREFIX = "// dy-session-gate v";
@@ -354,14 +355,17 @@ export type ScriptSettingsRead = { kind: "absent" } | { kind: "present"; setting
  * never created over a script that merely failed to answer. Never throws.
  */
 export async function readScriptSettings(token: string, accountId: string, scriptName: string): Promise<ScriptSettingsRead> {
-  let response: Response;
-  try {
-    response = await fetch(`${workerScriptUrl(accountId, scriptName)}/settings`, {
-      headers: { authorization: `Bearer ${token}`, accept: "application/json" },
-    });
-  } catch (err) {
-    return { kind: "failed", detail: `could not reach Cloudflare to read the settings of Worker "${scriptName}": ${errorMessage(err)}` };
+  // A read: retried on a network error, 5xx and 429 (hub#686).
+  const outcome = await fetchCloudflareWithRetry(`${workerScriptUrl(accountId, scriptName)}/settings`, {
+    headers: { authorization: `Bearer ${token}`, accept: "application/json" },
+  });
+  if (outcome.kind === "network-error") {
+    return {
+      kind: "failed",
+      detail: `could not reach Cloudflare to read the settings of Worker "${scriptName}": ${errorMessage(outcome.error)}${attemptsNote(outcome)}`,
+    };
   }
+  const response = outcome.response;
   if (response.status === 401 || response.status === 403) {
     await response.text().catch(() => "");
     return { kind: "failed", detail: WORKERS_SCRIPTS_UNAUTHORIZED_HINT };
@@ -380,7 +384,7 @@ export async function readScriptSettings(token: string, accountId: string, scrip
   }
   const result = body?.success ? (body.result as Record<string, unknown> | null | undefined) : undefined;
   if (!result || !Array.isArray(result.bindings)) {
-    return { kind: "failed", detail: `reading the settings of Worker "${scriptName}" failed with HTTP ${response.status}${cloudflareErrorMessage(body)}.` };
+    return { kind: "failed", detail: `reading the settings of Worker "${scriptName}" failed with HTTP ${response.status}${cloudflareErrorMessage(body)}${attemptsNote(outcome)}.` };
   }
   return {
     kind: "present",
@@ -420,21 +424,21 @@ export async function readScriptMainModule(
     ok: false as const,
     detail: `the source of the existing Worker "${scriptName}" could not be read (${why}), so it is not replaced`,
   });
-  let response: Response;
-  try {
-    response = await fetch(`${workerScriptUrl(accountId, scriptName)}/content/v2`, {
-      headers: { authorization: `Bearer ${token}` },
-    });
-  } catch (err) {
-    return unreadable(`Cloudflare could not be reached: ${errorMessage(err)}`);
+  // A read: retried on a network error, 5xx and 429 (hub#686).
+  const outcome = await fetchCloudflareWithRetry(`${workerScriptUrl(accountId, scriptName)}/content/v2`, {
+    headers: { authorization: `Bearer ${token}` },
+  });
+  if (outcome.kind === "network-error") {
+    return unreadable(`Cloudflare could not be reached: ${errorMessage(outcome.error)}${attemptsNote(outcome)}`);
   }
+  const response = outcome.response;
   if (response.status === 401 || response.status === 403) {
     await response.text().catch(() => "");
     return { ok: false, detail: WORKERS_SCRIPTS_UNAUTHORIZED_HINT };
   }
   if (response.status !== 200) {
     await response.text().catch(() => "");
-    return unreadable(`HTTP ${response.status}`);
+    return unreadable(`HTTP ${response.status}${attemptsNote(outcome)}`);
   }
 
   const contentType = response.headers.get("content-type") ?? "";
@@ -493,24 +497,24 @@ export async function uploadGateScript(token: string, accountId: string, scriptN
   form.append("metadata", new Blob([JSON.stringify(metadata)], { type: "application/json" }));
   form.append(SESSION_GATE_MAIN_MODULE, new Blob([SESSION_GATE_SOURCE], { type: "application/javascript+module" }), SESSION_GATE_MAIN_MODULE);
 
-  let response: Response;
-  try {
-    // No content-type header: FormData sets the multipart boundary itself.
-    response = await fetch(workerScriptUrl(accountId, scriptName), {
-      method: "PUT",
-      headers: { authorization: `Bearer ${token}`, accept: "application/json" },
-      body: form,
-    });
-  } catch (err) {
-    return { ok: false, detail: `could not reach Cloudflare to upload the gate script: ${errorMessage(err)}` };
+  // The full-script PUT is idempotent (the same script and settings every time), so it is retried on a network
+  // error, 5xx and 429 (hub#686). No content-type header: FormData sets the multipart boundary itself.
+  const outcome = await fetchCloudflareWithRetry(workerScriptUrl(accountId, scriptName), {
+    method: "PUT",
+    headers: { authorization: `Bearer ${token}`, accept: "application/json" },
+    body: form,
+  });
+  if (outcome.kind === "network-error") {
+    return { ok: false, detail: `could not reach Cloudflare to upload the gate script: ${errorMessage(outcome.error)}${attemptsNote(outcome)}` };
   }
+  const response = outcome.response;
   if (response.status === 401 || response.status === 403) {
     await response.text().catch(() => "");
     return { ok: false, detail: WORKERS_SCRIPTS_UNAUTHORIZED_HINT };
   }
   const body = (await response.json().catch(() => null)) as CloudflareEnvelope | null;
   if (!body?.success) {
-    return { ok: false, detail: `the gate script upload failed with HTTP ${response.status}${cloudflareErrorMessage(body)}.` };
+    return { ok: false, detail: `the gate script upload failed with HTTP ${response.status}${cloudflareErrorMessage(body)}${attemptsNote(outcome)}.` };
   }
   return { ok: true };
 }
