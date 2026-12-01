@@ -421,10 +421,19 @@ interface RecordedCall {
 }
 
 /** A fake Cloudflare account: zone lookup, Worker scripts (settings, content, PUT) and Workers routes. */
-function fakeCloudflare(options: { scripts?: Record<string, FakeScript>; routes?: FakeRoute[]; deleteStatus?: number } = {}) {
+function fakeCloudflare(
+  options: {
+    scripts?: Record<string, FakeScript>;
+    routes?: FakeRoute[];
+    deleteStatus?: number;
+    /** hub#686: the route creates answer these statuses in turn before the fake creates the route. */
+    failedPostStatuses?: number[];
+  } = {},
+) {
   const scripts = new Map<string, FakeScript>(Object.entries(options.scripts ?? {}));
   const routes: FakeRoute[] = [...(options.routes ?? [])];
   const calls: RecordedCall[] = [];
+  const failedPostStatuses = [...(options.failedPostStatuses ?? [])];
   vi.stubGlobal(
     "fetch",
     vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -446,6 +455,10 @@ function fakeCloudflare(options: { scripts?: Record<string, FakeScript>; routes?
         if (method === "POST") {
           const body = JSON.parse(String(init?.body)) as { pattern: string; script: string };
           call.body = body;
+          const failedStatus = failedPostStatuses.shift();
+          if (failedStatus !== undefined) {
+            return Response.json({ success: false, errors: [{ code: 10000, message: "upstream unavailable" }] }, { status: failedStatus });
+          }
           const created = { id: `route-${routes.length + 1}`, pattern: body.pattern, script: body.script };
           routes.push(created);
           return Response.json({ success: true, result: created });
@@ -596,6 +609,32 @@ describe("host-session-route-upsert / -delete", () => {
     expect(calls.find((call) => call.method === "POST")?.body).toEqual({ pattern: PATTERN, script: GATE_SCRIPT });
     const again = await actuateHostSessionRouteUpsert(ROUTE_PARAMS, env());
     expect(again).toEqual({ ok: true, op: "host-session-route-upsert", pattern: PATTERN, script: GATE_SCRIPT, routeId: "route-1", status: "unchanged" });
+    expect(calls.filter((call) => call.method === "POST")).toHaveLength(1);
+  });
+
+  it("upsert retries a 503 on the route create and creates the route (hub#686)", async () => {
+    vi.useFakeTimers();
+    try {
+      const { calls } = fakeCloudflare({ failedPostStatuses: [503] });
+      const pending = actuateHostSessionRouteUpsert(ROUTE_PARAMS, env());
+      let settled = false;
+      const tracked = pending.finally(() => {
+        settled = true;
+      });
+      while (!settled) {
+        await vi.advanceTimersByTimeAsync(500);
+      }
+      expect(await tracked).toEqual({ ok: true, op: "host-session-route-upsert", pattern: PATTERN, script: GATE_SCRIPT, routeId: "route-1", status: "created" });
+      expect(calls.filter((call) => call.method === "POST")).toHaveLength(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("upsert does not retry a 403 on the route create (hub#686)", async () => {
+    const { calls } = fakeCloudflare({ failedPostStatuses: [403] });
+    const result = await actuateHostSessionRouteUpsert(ROUTE_PARAMS, env());
+    expect(result).toMatchObject({ ok: false, op: "host-session-route-upsert" });
     expect(calls.filter((call) => call.method === "POST")).toHaveLength(1);
   });
 

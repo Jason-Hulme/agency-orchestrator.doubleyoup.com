@@ -70,6 +70,7 @@ beforeAll(async () => {
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.unstubAllGlobals();
 });
 
@@ -125,6 +126,24 @@ interface FakeScript {
   extraModule?: boolean;
 }
 
+/**
+ * Waits for `promise` while moving fake time forward. A deploy does real async work (crypto, the fake fetch) between
+ * two backoff waits, so one runAllTimersAsync call can finish before the next wait is scheduled. This advances time
+ * in steps until the promise settles.
+ */
+async function settleWithFakeTimers<T>(promise: Promise<T>): Promise<T> {
+  let settled = false;
+  const tracked = promise.finally(() => {
+    settled = true;
+  });
+  tracked.catch(() => undefined);
+  while (!settled) {
+    // The async variant yields to the real event loop on each call, so the real work between two waits can run.
+    await vi.advanceTimersByTimeAsync(500);
+  }
+  return tracked;
+}
+
 interface FakeCloudflareOptions {
   scripts?: Record<string, FakeScript>;
   zoneAccountId?: string | null;
@@ -137,6 +156,11 @@ interface FakeCloudflareOptions {
   dropAfterPut?: string;
   /** Report these settings after a PUT, over what the PUT sent. */
   reportAfterPut?: Record<string, unknown>;
+  /**
+   * hub#686: the first `times` calls of this kind answer `status` (0 = the fetch rejects), then the fake answers
+   * normally. `settings` fails every settings read, so use it with a script that the test wants to read.
+   */
+  transientFailure?: { call: "settings" | "content" | "put"; status: number; times: number };
 }
 
 interface RecordedCall {
@@ -169,6 +193,7 @@ function settingsReportedFor(metadata: Record<string, unknown>): Record<string, 
 function fakeCloudflare(options: FakeCloudflareOptions = {}) {
   const scripts = new Map<string, FakeScript>(Object.entries(options.scripts ?? {}));
   const calls: RecordedCall[] = [];
+  let transientFailuresSent = 0;
   vi.stubGlobal(
     "fetch",
     vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -186,6 +211,30 @@ function fakeCloudflare(options: FakeCloudflareOptions = {}) {
       const call: RecordedCall = { method, url, auth };
       calls.push(call);
       const parsed = new URL(url);
+
+      const transient = options.transientFailure;
+      if (transient !== undefined && transientFailuresSent < transient.times) {
+        const isSettingsRead = parsed.pathname.endsWith("/settings") && method === "GET";
+        const isContentRead = parsed.pathname.endsWith("/content/v2") && method === "GET";
+        const isUpload = parsed.pathname.includes("/workers/scripts/") && method === "PUT";
+        const matches =
+          (transient.call === "settings" && isSettingsRead) ||
+          (transient.call === "content" && isContentRead) ||
+          (transient.call === "put" && isUpload);
+        if (matches) {
+          transientFailuresSent += 1;
+          if (isUpload) {
+            // Record what the failed upload sent, so a test can compare it with the repeat.
+            const form = init?.body as FormData;
+            call.metadata = JSON.parse(await (form.get("metadata") as Blob).text()) as Record<string, unknown>;
+            call.moduleSource = await (form.get(SESSION_GATE_MAIN_MODULE) as Blob).text();
+          }
+          if (transient.status === 0) {
+            throw new TypeError("network connection lost");
+          }
+          return Response.json({ success: false, errors: [] }, { status: transient.status });
+        }
+      }
 
       if (parsed.pathname === "/client/v4/zones") {
         const zone: Record<string, unknown> = { id: "zone-sbm", name: ZONE };
@@ -470,15 +519,21 @@ describe("actuateEdgeGateDeploy", () => {
   });
 
   it("refuses when the existing script's source cannot be read", async () => {
+    vi.useFakeTimers();
     for (const contentStatus of [500, 404]) {
       const { calls } = fakeCloudflare({
         scripts: { [WORKER_NAME]: minterWorkerScript(), [GATE_SCRIPT]: await convergedGateScript() },
         contentStatus,
       });
-      const result = await actuateEdgeGateDeploy(PARAMS, envWith());
+      const result = await settleWithFakeTimers(actuateEdgeGateDeploy(PARAMS, envWith()));
       expect(result).toMatchObject({ ok: false, script: GATE_SCRIPT });
+      // A 500 is retried until the attempts run out and says so; a 404 is final at once.
+      let attemptsText = "";
+      if (contentStatus === 500) {
+        attemptsText = ", after 3 attempts";
+      }
       expect((result as { detail: string }).detail).toBe(
-        `the source of the existing Worker "${GATE_SCRIPT}" could not be read (HTTP ${contentStatus}), so it is not replaced`,
+        `the source of the existing Worker "${GATE_SCRIPT}" could not be read (HTTP ${contentStatus}${attemptsText}), so it is not replaced`,
       );
       expect(calls.filter((call) => call.method === "PUT")).toHaveLength(0);
       vi.unstubAllGlobals();
@@ -680,5 +735,123 @@ describe("actuateEdgeGateDeploy", () => {
       "the gate script upload failed with HTTP 400: binding DY_MINTER_CALLER_KEY value [redacted] is invalid.",
     );
     expectNoSecretIn(result);
+  });
+
+  // ── hub#686 part 2: the Cloudflare calls of a gate deploy are retried on a network error, 5xx and 429 ──
+
+  /** Runs one deploy with fake timers, so the backoff waits do not slow the test. */
+  async function deployWithFakeTimers(): Promise<Awaited<ReturnType<typeof actuateEdgeGateDeploy>>> {
+    vi.useFakeTimers();
+    return settleWithFakeTimers(actuateEdgeGateDeploy(PARAMS, envWith()));
+  }
+
+  function callsTo(calls: RecordedCall[], method: string, suffix: string): RecordedCall[] {
+    return calls.filter((call) => call.method === method && new URL(call.url).pathname.endsWith(suffix));
+  }
+
+  it("a 503 and then a 200 on the settings read gives a successful deploy", async () => {
+    const { calls } = fakeCloudflare({ scripts: { [WORKER_NAME]: minterWorkerScript() }, transientFailure: { call: "settings", status: 503, times: 1 } });
+    const result = await deployWithFakeTimers();
+    expect(result).toMatchObject({ ok: true, status: "created", script: GATE_SCRIPT });
+    // The failed first read of the gate script was repeated once; nothing else changed.
+    expect(callsTo(calls, "GET", `/scripts/${GATE_SCRIPT}/settings`).length).toBeGreaterThanOrEqual(2);
+    expect(callsTo(calls, "PUT", `/scripts/${GATE_SCRIPT}`)).toHaveLength(1);
+  });
+
+  it("a network error and then a 200 on the settings read gives a successful deploy", async () => {
+    fakeCloudflare({ scripts: { [WORKER_NAME]: minterWorkerScript() }, transientFailure: { call: "settings", status: 0, times: 1 } });
+    const result = await deployWithFakeTimers();
+    expect(result).toMatchObject({ ok: true, status: "created" });
+  });
+
+  it("a 429 and then a 200 on the main module read gives a successful deploy", async () => {
+    const { calls } = fakeCloudflare({
+      scripts: { [WORKER_NAME]: minterWorkerScript(), [GATE_SCRIPT]: await convergedGateScript() },
+      transientFailure: { call: "content", status: 429, times: 1 },
+    });
+    const result = await deployWithFakeTimers();
+    expect(result).toMatchObject({ ok: true, status: "unchanged" });
+    expect(callsTo(calls, "GET", "/content/v2")).toHaveLength(2);
+  });
+
+  it("a 503 and then a 200 on the upload gives a successful deploy with the same script sent twice", async () => {
+    const { calls } = fakeCloudflare({ scripts: { [WORKER_NAME]: minterWorkerScript() }, transientFailure: { call: "put", status: 503, times: 1 } });
+    const result = await deployWithFakeTimers();
+    expect(result).toMatchObject({ ok: true, status: "created" });
+    const puts = callsTo(calls, "PUT", `/scripts/${GATE_SCRIPT}`);
+    expect(puts).toHaveLength(2);
+    expect(puts[0]?.moduleSource).toBe(SESSION_GATE_SOURCE);
+    expect(puts[1]?.moduleSource).toBe(SESSION_GATE_SOURCE);
+    expect(puts[1]?.metadata).toEqual(puts[0]?.metadata);
+  });
+
+  it("a 503 on every attempt of the settings read fails after 3 attempts, with the attempt count in the detail", async () => {
+    const { calls } = fakeCloudflare({ scripts: { [WORKER_NAME]: minterWorkerScript() }, settingsStatus: 503 });
+    const result = await deployWithFakeTimers();
+    expect(result).toEqual({
+      ok: false,
+      op: "edge-gate-deploy",
+      script: GATE_SCRIPT,
+      detail: `reading the settings of Worker "${GATE_SCRIPT}" failed with HTTP 503: Authentication error, after 3 attempts.`,
+    });
+    expect(callsTo(calls, "GET", `/scripts/${GATE_SCRIPT}/settings`)).toHaveLength(3);
+    expectNoSecretIn(result);
+  });
+
+  it("a 503 on every attempt of the upload fails after 3 attempts, with the attempt count and no secret in the detail", async () => {
+    const { calls } = fakeCloudflare({
+      scripts: { [WORKER_NAME]: minterWorkerScript() },
+      putReply: { status: 503, body: { success: false, errors: [{ code: 1, message: `unavailable ${CALLER_KEY_HEX}` }] } },
+    });
+    const result = await deployWithFakeTimers();
+    expect(result).toEqual({
+      ok: false,
+      op: "edge-gate-deploy",
+      script: GATE_SCRIPT,
+      detail: "the gate script upload failed with HTTP 503: unavailable [redacted], after 3 attempts.",
+    });
+    expect(callsTo(calls, "PUT", `/scripts/${GATE_SCRIPT}`)).toHaveLength(3);
+    expectNoSecretIn(result);
+  });
+
+  it("a network error on every attempt fails after 3 attempts, with the attempt count in the detail", async () => {
+    fakeCloudflare({ scripts: { [WORKER_NAME]: minterWorkerScript() }, transientFailure: { call: "settings", status: 0, times: 3 } });
+    const result = await deployWithFakeTimers();
+    expect((result as { detail: string }).detail).toBe(
+      `could not reach Cloudflare to read the settings of Worker "${GATE_SCRIPT}": network connection lost, after 3 attempts`,
+    );
+  });
+
+  it("401, 403 and 404 are not retried", async () => {
+    for (const settingsStatus of [401, 403]) {
+      const { calls } = fakeCloudflare({ scripts: { [WORKER_NAME]: minterWorkerScript() }, settingsStatus });
+      const denied = await deployWithFakeTimers();
+      expect(denied.ok).toBe(false);
+      expect(callsTo(calls, "GET", `/scripts/${GATE_SCRIPT}/settings`)).toHaveLength(1);
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    }
+    const missing = fakeCloudflare({ scripts: { [WORKER_NAME]: minterWorkerScript() }, notFoundBody: { success: false } });
+    const refused = await deployWithFakeTimers();
+    expect(refused.ok).toBe(false);
+    expect(callsTo(missing.calls, "GET", `/scripts/${GATE_SCRIPT}/settings`)).toHaveLength(1);
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+
+    const contentMissing = fakeCloudflare({
+      scripts: { [WORKER_NAME]: minterWorkerScript(), [GATE_SCRIPT]: await convergedGateScript() },
+      contentStatus: 404,
+    });
+    await deployWithFakeTimers();
+    expect(callsTo(contentMissing.calls, "GET", "/content/v2")).toHaveLength(1);
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+
+    const uploadDenied = fakeCloudflare({
+      scripts: { [WORKER_NAME]: minterWorkerScript() },
+      putReply: { status: 403, body: { success: false, errors: [] } },
+    });
+    await deployWithFakeTimers();
+    expect(callsTo(uploadDenied.calls, "PUT", `/scripts/${GATE_SCRIPT}`)).toHaveLength(1);
   });
 });

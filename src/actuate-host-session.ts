@@ -51,6 +51,7 @@ import {
 } from "./actuate-edge-gate.js";
 import { SESSION_GATE_SOURCE } from "./session-gate/gate-source.js";
 import { errorMessage } from "./util.js";
+import { attemptsNote, fetchCloudflareWithRetry } from "./cloudflare-retry.js";
 
 /** The binding that switches the gate to host mode (planning/62 §10.1). */
 const BINDING_SESSION_ORIGIN = "DY_SESSION_ORIGIN";
@@ -296,16 +297,17 @@ export async function actuateHostSessionRouteUpsert(params: HostSessionRouteUpse
     return failure(`a Workers route for "${pattern}" already points at "${otherScript}", not "${script}". It was left unchanged.`, true);
   }
 
-  let response: Response;
-  try {
-    response = await fetch(`${CF_API}/zones/${encodeURIComponent(zone.id)}/workers/routes`, {
-      method: "POST",
-      headers: cloudflareHeaders(token),
-      body: JSON.stringify({ pattern, script }),
-    });
-  } catch (err) {
-    return failure(`could not reach Cloudflare to create the Workers route: ${errorMessage(err)}`);
+  // Retried on a network error, 5xx and 429 (hub#686). A create that was applied but answered 5xx is refused by
+  // Cloudflare as a duplicate route on the repeat, so it ends in a failure, never in a second route.
+  const outcome = await fetchCloudflareWithRetry(`${CF_API}/zones/${encodeURIComponent(zone.id)}/workers/routes`, {
+    method: "POST",
+    headers: cloudflareHeaders(token),
+    body: JSON.stringify({ pattern, script }),
+  });
+  if (outcome.kind === "network-error") {
+    return failure(`could not reach Cloudflare to create the Workers route: ${errorMessage(outcome.error)}${attemptsNote(outcome)}`);
   }
+  const response = outcome.response;
   const body = (await response.json().catch(() => null)) as CloudflareEnvelope | null;
   if (response.status === 401 || response.status === 403) {
     return failure(WORKERS_ROUTE_UNAUTHORIZED_HINT);
@@ -316,7 +318,7 @@ export async function actuateHostSessionRouteUpsert(params: HostSessionRouteUpse
     createdId = created?.id;
   }
   if (!createdId) {
-    return failure(`Workers route create failed with HTTP ${response.status}${cloudflareErrorMessage(body)}.`);
+    return failure(`Workers route create failed with HTTP ${response.status}${cloudflareErrorMessage(body)}${attemptsNote(outcome)}.`);
   }
   return { ok: true, op, pattern, script, routeId: createdId, status: "created" };
 }

@@ -9948,6 +9948,218 @@ describe("POST /actuate route", () => {
     }
   });
 
+  // ── hub#686 part 2: the Cloudflare calls of workers-route-upsert and dns-record-upsert are retried ──
+
+  /**
+   * Waits for `promise` while moving fake time forward, so the retry backoff (0.5 s, then 1.5 s) does not slow the
+   * test. The actuation does real async work (signature check, the fake fetch) between two waits, so time moves in
+   * small steps until the promise settles.
+   */
+  async function settleWithFakeTimers<T>(promise: Promise<T>): Promise<T> {
+    let settled = false;
+    const tracked = promise.finally(() => {
+      settled = true;
+    });
+    tracked.catch(() => undefined);
+    while (!settled) {
+      await vi.advanceTimersByTimeAsync(500);
+    }
+    return tracked;
+  }
+
+  /** A routed Cloudflare mock whose write call answers each status of `writeStatuses` in turn (0 = the fetch rejects). */
+  function mockWorkersRoutesWithFlakyWrite(writeStatuses: number[]) {
+    const calls: Array<{ method: string; url: string }> = [];
+    let writesSeen = 0;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(urlOf(input));
+      const method = init?.method ?? "GET";
+      calls.push({ method, url: url.toString() });
+      if (url.pathname === "/client/v4/zones") {
+        return jsonResponse({ success: true, result: [{ id: "zone-sbm", name: "sbmstudio.com.au" }] });
+      }
+      if (url.pathname === "/client/v4/zones/zone-sbm/workers/routes" && method === "GET") {
+        return jsonResponse({ success: true, result: [] });
+      }
+      const status = writeStatuses[writesSeen] ?? 200;
+      writesSeen += 1;
+      if (status === 0) {
+        throw new TypeError("network connection lost");
+      }
+      if (status !== 200) {
+        return jsonResponse({ success: false, errors: [{ code: 10000, message: "upstream unavailable" }] }, status);
+      }
+      return jsonResponse({ success: true, result: { id: "r-new" } });
+    });
+    return calls;
+  }
+
+  it("workers-route-upsert: a 503 and then a 200 on the route create gives a created route", async () => {
+    vi.useFakeTimers({ now: FREEZE_MS });
+    const calls = mockWorkersRoutesWithFlakyWrite([503]);
+    const result = await settleWithFakeTimers(actuateRoute("workers-route-upsert", "fa1afa1afa1afa1afa1afa1afa1afa1a"));
+    expect(result).toMatchObject({ ok: true, op: "workers-route-upsert", routeId: "r-new", status: "created" });
+    expect(calls.filter((call) => call.method === "POST")).toHaveLength(2);
+  });
+
+  it("workers-route-upsert: a network error and then a 200 on the route list gives a created route", async () => {
+    vi.useFakeTimers({ now: FREEZE_MS });
+    const calls: Array<{ method: string }> = [];
+    let listsSeen = 0;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = new URL(urlOf(input));
+      const method = init?.method ?? "GET";
+      calls.push({ method });
+      if (url.pathname === "/client/v4/zones") {
+        return jsonResponse({ success: true, result: [{ id: "zone-sbm", name: "sbmstudio.com.au" }] });
+      }
+      if (method === "GET") {
+        listsSeen += 1;
+        if (listsSeen === 1) {
+          throw new TypeError("network connection lost");
+        }
+        return jsonResponse({ success: true, result: [] });
+      }
+      return jsonResponse({ success: true, result: { id: "r-new" } });
+    });
+    const result = await settleWithFakeTimers(actuateRoute("workers-route-upsert", "fa2afa2afa2afa2afa2afa2afa2afa2a"));
+    expect(result).toMatchObject({ ok: true, status: "created" });
+    expect(listsSeen).toBe(2);
+    expect(calls.filter((call) => call.method === "POST")).toHaveLength(1);
+  });
+
+  it("workers-route-upsert: a 503 on every attempt of the create fails after 3 attempts, with the count in the detail", async () => {
+    vi.useFakeTimers({ now: FREEZE_MS });
+    const calls = mockWorkersRoutesWithFlakyWrite([503, 503, 503]);
+    const result = await settleWithFakeTimers(actuateRoute("workers-route-upsert", "fa3afa3afa3afa3afa3afa3afa3afa3a"));
+    expect(result).toEqual({
+      ok: false,
+      op: "workers-route-upsert",
+      pattern: ROUTE_PATTERN,
+      script: ROUTE_SCRIPT,
+      detail: "Workers route create failed with HTTP 503: upstream unavailable, after 3 attempts.",
+    });
+    expect(calls.filter((call) => call.method === "POST")).toHaveLength(3);
+    expect(JSON.stringify(result)).not.toContain("cf-dns-token-abc");
+  });
+
+  it("workers-route-upsert: 401, 403, 404 and 400 on the create are not retried", async () => {
+    for (const status of [401, 403, 404, 400]) {
+      vi.useFakeTimers({ now: FREEZE_MS });
+      const calls = mockWorkersRoutesWithFlakyWrite([status]);
+      const result = await settleWithFakeTimers(actuateRoute("workers-route-upsert", "fa4afa4afa4afa4afa4afa4afa4afa4a"));
+      expect(result.ok).toBe(false);
+      expect(String(result.detail)).not.toContain("attempts");
+      expect(calls.filter((call) => call.method === "POST")).toHaveLength(1);
+      vi.restoreAllMocks();
+      vi.useRealTimers();
+    }
+  });
+
+  /** A routed Cloudflare DNS mock (no record yet) whose create answers each status of `writeStatuses` in turn. */
+  function mockDnsApiWithFlakyWrite(writeStatuses: number[]) {
+    const calls: Array<{ method: string; url: string }> = [];
+    let writesSeen = 0;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = urlOf(input);
+      const method = init?.method ?? "GET";
+      calls.push({ method, url });
+      const parsed = new URL(url);
+      if (parsed.pathname === "/client/v4/zones") {
+        return jsonResponse({ success: true, result: [{ id: "zone-1", name: "jasonhulme.com" }] });
+      }
+      if (method === "GET") {
+        return jsonResponse({ success: true, result: [] });
+      }
+      const status = writeStatuses[writesSeen] ?? 200;
+      writesSeen += 1;
+      if (status === 0) {
+        throw new TypeError("network connection lost");
+      }
+      if (status !== 200) {
+        return jsonResponse({ success: false, errors: [{ code: 10000, message: "upstream unavailable" }] }, status);
+      }
+      return jsonResponse({ success: true, result: { id: "rec-new", name: "_dy-dirb-proof.jasonhulme.com" } });
+    });
+    return calls;
+  }
+
+  async function actuateDnsJob(job: DispatchJob): Promise<Record<string, unknown>> {
+    const signature = await signAsApp(job, privateKey);
+    const response = await worker.fetch(actuateRequest({ job, signature }), envWith());
+    expect(response.status).toBe(200);
+    return (await response.json()) as Record<string, unknown>;
+  }
+
+  it("dns-record-upsert: a 503 and then a 200 on the create gives a created record", async () => {
+    vi.useFakeTimers({ now: FREEZE_MS });
+    const calls = mockDnsApiWithFlakyWrite([503]);
+    const result = await settleWithFakeTimers(actuateDnsJob(dnsJob()));
+    expect(result).toEqual({ ok: true, op: "dns-record-upsert", action: "created", recordId: "rec-new", name: "_dy-dirb-proof.jasonhulme.com" });
+    expect(calls.filter((call) => call.method === "POST")).toHaveLength(2);
+  });
+
+  it("dns-record-upsert: a 429 and then a 200 on the zone lookup gives a created record", async () => {
+    vi.useFakeTimers({ now: FREEZE_MS });
+    let zoneLookups = 0;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const parsed = new URL(urlOf(input));
+      const method = init?.method ?? "GET";
+      if (parsed.pathname === "/client/v4/zones") {
+        zoneLookups += 1;
+        if (zoneLookups === 1) {
+          return jsonResponse({ success: false, errors: [] }, 429);
+        }
+        return jsonResponse({ success: true, result: [{ id: "zone-1", name: "jasonhulme.com" }] });
+      }
+      if (method === "GET") {
+        return jsonResponse({ success: true, result: [] });
+      }
+      return jsonResponse({ success: true, result: { id: "rec-new", name: "_dy-dirb-proof.jasonhulme.com" } });
+    });
+    const result = await settleWithFakeTimers(actuateDnsJob(dnsJob()));
+    expect(result).toMatchObject({ ok: true, action: "created" });
+    expect(zoneLookups).toBe(2);
+  });
+
+  it("dns-record-upsert: a 503 on every attempt of the create fails after 3 attempts, with the count in the detail", async () => {
+    vi.useFakeTimers({ now: FREEZE_MS });
+    const calls = mockDnsApiWithFlakyWrite([503, 503, 503]);
+    const result = await settleWithFakeTimers(actuateDnsJob(dnsJob()));
+    expect(result).toEqual({
+      ok: false,
+      op: "dns-record-upsert",
+      name: "_dy-dirb-proof.jasonhulme.com",
+      detail: "DNS record create failed with HTTP 503: upstream unavailable, after 3 attempts.",
+    });
+    expect(calls.filter((call) => call.method === "POST")).toHaveLength(3);
+    expect(JSON.stringify(result)).not.toContain("cf-dns-token-abc");
+  });
+
+  it("dns-record-upsert: 401, 403, 404 and 400 on the create are not retried", async () => {
+    for (const status of [401, 403, 404, 400]) {
+      vi.useFakeTimers({ now: FREEZE_MS });
+      const calls = mockDnsApiWithFlakyWrite([status]);
+      const result = await settleWithFakeTimers(actuateDnsJob(dnsJob()));
+      expect(result.ok).toBe(false);
+      expect(String(result.detail)).not.toContain("attempts");
+      expect(calls.filter((call) => call.method === "POST")).toHaveLength(1);
+      vi.restoreAllMocks();
+      vi.useRealTimers();
+    }
+  });
+
+  it("dns-record-upsert with an expect guard: the guarded write is sent once, its lease rules need one call", async () => {
+    vi.useFakeTimers({ now: FREEZE_MS });
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const calls = mockDnsApiWithFlakyWrite([503]);
+    const job = dnsJob({ params: JSON.stringify({ ...DNS_PARAMS, expect: { absent: true } }) });
+    const result = await settleWithFakeTimers(actuateDnsJob(job));
+    expect(result).toMatchObject({ ok: false, op: "dns-record-upsert" });
+    expect(String(result.detail)).not.toContain("attempts");
+    expect(calls.filter((call) => call.method === "POST")).toHaveLength(1);
+  });
+
   // ── planning/49 Phase 3 (I4): edge-gate-deploy through POST /actuate ────────────────────────────
   const EDGE_GATE_SECRET = "603807493e9f841f3f587631aad45bc075fa1cc8ec73adba4872405dc05ba367";
   const EDGE_GATE_JOB_PARAMS = { project: "dy-agency-proof", region: "australia-southeast2", zone: "sbmstudio.com.au", sessionSecret: EDGE_GATE_SECRET, keyVersion: 1 };

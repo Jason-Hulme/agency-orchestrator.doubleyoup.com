@@ -144,6 +144,7 @@ import {
 import type { CustomHostnameDeleteResult, CustomHostnameGetResult, CustomHostnameUpsertResult } from "./actuate-custom-hostname.js";
 import { type ServiceAccountKey, GOOGLE_SCOPE_CLOUD_PLATFORM, mintGoogleAccessToken, mintGoogleIdToken } from "./validators.js";
 import { errorMessage, stripTrailingSlash } from "./util.js";
+import { attemptsNote, fetchCloudflareWithRetry } from "./cloudflare-retry.js";
 import type { CfTunnelGetResult, GcpDiskSnapshotCreateResult, GcpInstanceRemoveServiceAccountResult } from "./actuate-hub58.js";
 import type { R2MediaBucketsResult, R2MediaStateResult, R2SiteKeyInstallResult, R2SiteKeyRevokeResult } from "./actuate-r2-media.js";
 import type {
@@ -1095,15 +1096,15 @@ export async function resolveZoneId(
   { id: string; planLegacyId: string | null; accountId: string | null } | { error: string; zoneNotVisible?: true }
 > {
   const query = new URLSearchParams({ name: zoneName, per_page: "2" });
-  let response: Response;
-  try {
-    response = await fetch(
-      `${CF_API}/zones?${query.toString()}`,
-      withOptionalSignal({ headers: { authorization: `Bearer ${token}`, accept: "application/json" } }, signal),
-    );
-  } catch (err) {
-    return { error: `could not reach Cloudflare to resolve zone "${zoneName}": ${errorMessage(err)}` };
+  // A read: retried on a network error, 5xx and 429 (hub#686). Every session-open op resolves its zone here.
+  const outcome = await fetchCloudflareWithRetry(
+    `${CF_API}/zones?${query.toString()}`,
+    withOptionalSignal({ headers: { authorization: `Bearer ${token}`, accept: "application/json" } }, signal),
+  );
+  if (outcome.kind === "network-error") {
+    return { error: `could not reach Cloudflare to resolve zone "${zoneName}": ${errorMessage(outcome.error)}${attemptsNote(outcome)}` };
   }
+  const response = outcome.response;
 
   if (response.status === 401 || response.status === 403) {
     await response.text().catch(() => "");
@@ -1115,7 +1116,7 @@ export async function resolveZoneId(
 
   const body = (await response.json().catch(() => null)) as CloudflareEnvelope | null;
   if (!body?.success || !Array.isArray(body.result)) {
-    return { error: `zone lookup failed with HTTP ${response.status}${cloudflareErrorMessage(body)}.` };
+    return { error: `zone lookup failed with HTTP ${response.status}${cloudflareErrorMessage(body)}${attemptsNote(outcome)}.` };
   }
   // Cloudflare's `name` filter is an exact match, but re-check the name defensively so a
   // looser server-side match can never pick a different zone.
@@ -1160,22 +1161,22 @@ async function findExistingRecords(
   signal?: AbortSignal,
 ): Promise<{ records: CloudflareDnsRecordSummary[] } | { error: string }> {
   const query = new URLSearchParams({ type, name, per_page: "5" });
-  let response: Response;
-  try {
-    response = await fetch(
-      `${CF_API}/zones/${encodeURIComponent(zoneId)}/dns_records?${query.toString()}`,
-      withOptionalSignal({ headers: { authorization: `Bearer ${token}`, accept: "application/json" } }, signal),
-    );
-  } catch (err) {
-    return { error: `could not reach Cloudflare to list DNS records: ${errorMessage(err)}` };
+  // A read: retried on a network error, 5xx and 429 (hub#686).
+  const outcome = await fetchCloudflareWithRetry(
+    `${CF_API}/zones/${encodeURIComponent(zoneId)}/dns_records?${query.toString()}`,
+    withOptionalSignal({ headers: { authorization: `Bearer ${token}`, accept: "application/json" } }, signal),
+  );
+  if (outcome.kind === "network-error") {
+    return { error: `could not reach Cloudflare to list DNS records: ${errorMessage(outcome.error)}${attemptsNote(outcome)}` };
   }
+  const response = outcome.response;
 
   const body = (await response.json().catch(() => null)) as CloudflareEnvelope | null;
   if (response.status === 401 || response.status === 403) {
     return { error: "Cloudflare denied listing DNS records — CF_DNS_API_TOKEN needs Zone:DNS:Edit on this zone." };
   }
   if (!body?.success || !Array.isArray(body.result)) {
-    return { error: `DNS record lookup failed with HTTP ${response.status}${cloudflareErrorMessage(body)}.` };
+    return { error: `DNS record lookup failed with HTTP ${response.status}${cloudflareErrorMessage(body)}${attemptsNote(outcome)}.` };
   }
   // Re-check type + name on each row (defensive, as with the zone lookup).
   const records = (body.result as CloudflareDnsRecordSummary[]).filter(
@@ -1378,21 +1379,24 @@ async function upsertDnsRecord(
     ? `${CF_API}/zones/${encodeURIComponent(zone.id)}/dns_records/${encodeURIComponent(existingRecord.id as string)}`
     : `${CF_API}/zones/${encodeURIComponent(zone.id)}/dns_records`;
 
-  let response: Response;
-  try {
-    response = await fetch(
-      url,
-      withOptionalSignal(
-        { method: existingRecord ? "PUT" : "POST", headers: cloudflareHeaders(token), body: recordBody },
-        guardedRun?.signal(),
-      ),
-    );
-  } catch (err) {
+  // An unguarded write is retried on a network error, 5xx and 429 (hub#686). The PUT of an update is idempotent.
+  // A create (POST) that was applied but answered 5xx is refused by Cloudflare as a duplicate on the repeat, so
+  // it ends in a failure, never in a second record. A GUARDED write carries a timeout signal, so the helper
+  // sends it once: its "unknown write" and lease rules (doubleyoup#277) depend on one call.
+  const outcome = await fetchCloudflareWithRetry(
+    url,
+    withOptionalSignal(
+      { method: existingRecord ? "PUT" : "POST", headers: cloudflareHeaders(token), body: recordBody },
+      guardedRun?.signal(),
+    ),
+  );
+  if (outcome.kind === "network-error") {
     if (guardedRun !== undefined) {
       guardedRun.unknownWrite = true;
     }
-    return dnsFailure(params.name, `could not reach Cloudflare to write the DNS record: ${errorMessage(err)}`);
+    return dnsFailure(params.name, `could not reach Cloudflare to write the DNS record: ${errorMessage(outcome.error)}${attemptsNote(outcome)}`);
   }
+  const response = outcome.response;
 
   // A body that cannot be read (the timeout fired mid-body, a broken stream, not JSON) becomes null.
   const body = (await response.json().catch(() => null)) as CloudflareEnvelope | null;
@@ -1414,7 +1418,7 @@ async function upsertDnsRecord(
   if (!written?.id) {
     return dnsFailure(
       params.name,
-      `DNS record ${action === "created" ? "create" : "update"} failed with HTTP ${response.status}${cloudflareErrorMessage(body)}.`,
+      `DNS record ${action === "created" ? "create" : "update"} failed with HTTP ${response.status}${cloudflareErrorMessage(body)}${attemptsNote(outcome)}.`,
     );
   }
 
@@ -9303,20 +9307,20 @@ export async function findWorkerRoutesByPattern(
   zoneId: string,
   pattern: string,
 ): Promise<{ routes: CloudflareWorkerRoute[] } | { error: string }> {
-  let response: Response;
-  try {
-    response = await fetch(`${CF_API}/zones/${encodeURIComponent(zoneId)}/workers/routes`, {
-      headers: { authorization: `Bearer ${token}`, accept: "application/json" },
-    });
-  } catch (err) {
-    return { error: `could not reach Cloudflare to list Workers routes: ${errorMessage(err)}` };
+  // A read: retried on a network error, 5xx and 429 (hub#686).
+  const outcome = await fetchCloudflareWithRetry(`${CF_API}/zones/${encodeURIComponent(zoneId)}/workers/routes`, {
+    headers: { authorization: `Bearer ${token}`, accept: "application/json" },
+  });
+  if (outcome.kind === "network-error") {
+    return { error: `could not reach Cloudflare to list Workers routes: ${errorMessage(outcome.error)}${attemptsNote(outcome)}` };
   }
+  const response = outcome.response;
   const body = (await response.json().catch(() => null)) as CloudflareEnvelope | null;
   if (response.status === 401 || response.status === 403) {
     return { error: WORKERS_ROUTE_UNAUTHORIZED_HINT };
   }
   if (!body?.success || !Array.isArray(body.result)) {
-    return { error: `Workers route lookup failed with HTTP ${response.status}${cloudflareErrorMessage(body)}.` };
+    return { error: `Workers route lookup failed with HTTP ${response.status}${cloudflareErrorMessage(body)}${attemptsNote(outcome)}.` };
   }
   // Exact pattern only: a route like `*.<zone>/*` or `<host>/admin*` is a DIFFERENT route.
   const routes = (body.result as CloudflareWorkerRoute[]).filter((route) => route.id && route.pattern === pattern);
@@ -9364,23 +9368,24 @@ export async function actuateWorkersRouteUpsert(params: WorkersRouteUpsertParams
     };
   }
 
-  let response: Response;
-  try {
-    response = await fetch(`${CF_API}/zones/${encodeURIComponent(zone.id)}/workers/routes`, {
-      method: "POST",
-      headers: cloudflareHeaders(token),
-      body: JSON.stringify({ pattern, script }),
-    });
-  } catch (err) {
-    return failure(`could not reach Cloudflare to create the Workers route: ${errorMessage(err)}`);
+  // Retried on a network error, 5xx and 429 (hub#686). A create that was applied but answered 5xx is refused by
+  // Cloudflare as a duplicate route on the repeat, so it ends in a failure, never in a second route.
+  const outcome = await fetchCloudflareWithRetry(`${CF_API}/zones/${encodeURIComponent(zone.id)}/workers/routes`, {
+    method: "POST",
+    headers: cloudflareHeaders(token),
+    body: JSON.stringify({ pattern, script }),
+  });
+  if (outcome.kind === "network-error") {
+    return failure(`could not reach Cloudflare to create the Workers route: ${errorMessage(outcome.error)}${attemptsNote(outcome)}`);
   }
+  const response = outcome.response;
   const body = (await response.json().catch(() => null)) as CloudflareEnvelope | null;
   if (response.status === 401 || response.status === 403) {
     return failure(WORKERS_ROUTE_UNAUTHORIZED_HINT);
   }
   const created = body?.success ? (body.result as CloudflareWorkerRoute | undefined) : undefined;
   if (!created?.id) {
-    return failure(`Workers route create failed with HTTP ${response.status}${cloudflareErrorMessage(body)}.`);
+    return failure(`Workers route create failed with HTTP ${response.status}${cloudflareErrorMessage(body)}${attemptsNote(outcome)}.`);
   }
   return { ok: true, op: "workers-route-upsert", pattern, script, routeId: created.id, status: "created" };
 }
