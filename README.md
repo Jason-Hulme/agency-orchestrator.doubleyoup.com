@@ -277,10 +277,156 @@ and nothing is deleted.
 | `media-site-key-revoke` | `{slug, bucket, tokenId}` | Deletes the site's old R2 key, only when its name shows `r2-site-key-install` minted it for this bucket. Missing: `already-absent` |
 | `media-trash-list` | `{bucket, prefix?, cursor?}` | One page (up to 1000) of `trash/<prefix>` objects: `entries` and `cursor` (null on the last page) |
 | `media-restore` | `{bucket, trashKey, targetKey?}` | Copies a trash object back (default target: the key without `trash/<day>/`). A target with other bytes is refused (`code: 409`); with the same bytes it is `already-restored` |
-| `media-bulk-credential` | `{bucket, prefix, ttlSeconds}` | An R2 temporary credential (object-read-write) for one bucket and one prefix under `<prefix>/`, 60 to 43200 seconds, for a bulk offload engine. The one op whose answer carries a credential |
+| `media-bulk-credential` | `{bucket, prefix, ttlSeconds}` | An R2 temporary credential (object-read-write) for one bucket and one prefix under `<prefix>/`, 60 to 43200 seconds, for a bulk offload engine. An answer that carries a credential |
+| `media-backup-read-credential` | `{bucket, prefixes, ttlSeconds}` | agency-orchestrator#67: an R2 temporary credential (**object-read-only**) for one media bucket and a subset of exactly `[<prefix>/, trash/]`, 60 to 3600 seconds, for the platform's media backup. Any other prefix, a permission field or a longer TTL is refused. An answer that carries a credential (see below) |
+
+**Backup read credential (v1).** `media-backup-read-credential` is the read
+side of the platform's media backups (infra#132). It never widens
+`media-bulk-credential`, which stays read-write with one prefix.
+
+- Params: `bucket` is a `doubleyoup-media-<prefix>` bucket. `prefixes` is a
+  non-empty list without duplicates, taken only from `<prefix>/` (the live
+  media) and `trash/` (the soft-deleted media). A sub-folder, another site's
+  prefix, the bucket root or any other value is refused. `ttlSeconds` is an
+  integer from 60 to 3600. No other field is accepted, so a caller can not ask
+  for another permission.
+- The Worker checks the allowlist again, then asks Cloudflare for one
+  temporary credential: `permission: "object-read-only"`, the bucket, the
+  prefixes and the TTL, under the parent key of `R2_PROVISION_API_TOKEN`.
+- Success: `{ok: true, op, accountId, bucket, prefixes, permission:
+  "object-read-only", endpoint, region: "auto", ttlSeconds, accessKeyId,
+  secretAccessKey, sessionToken, expiresAt}`. `expiresAt` counts from the
+  moment the request left, so it is never later than Cloudflare's own expiry.
+  Send `sessionToken` as `x-amz-security-token` with every S3 request.
+- Failure: `{ok: false, op, bucket, detail}` with the HTTP status and
+  Cloudflare's message only. An answer without all three credential parts is a
+  failure, and no part of it is returned.
+- Refresh: there is none. The credential can not be extended; a backup that
+  runs longer than the TTL asks for a new one with a new signed dispatch. The
+  nonce of a dispatch works once, so a retry is a new dispatch too.
+- The credential is in the answer only. The Worker does not log it or keep it,
+  and the caller must not write it into an error, telemetry, a durable job or
+  a replay record.
 
 `npm run proof:media` proves the R2 behaviour this relies on against a scratch
-bucket: see [PROOF-MEDIA.md](PROOF-MEDIA.md).
+bucket: see [PROOF-MEDIA.md](PROOF-MEDIA.md). `npm run proof:media-backup-read`
+proves the read-only and prefix limits of the backup read credential (same
+file).
+
+## Drive token broker (platform only)
+
+agency-orchestrator#67: the platform's media backups (infra#132) upload ZIP
+files to a Google Workspace Shared Drive. The Google key for that must not be
+in any agency Worker. So this repo holds a **second, separate Worker**:
+`src/drive-broker.ts`, deployed with `wrangler.drive-broker.toml`. **An agency
+never deploys it.** `npm run deploy` (wrangler.toml) does not include it, and
+the agency Worker has no route, binding, variable or secret of it. The
+platform deploys it once, in the platform's own Cloudflare account.
+
+The broker gives the platform's backup runner a short-lived Google access token
+for one pinned service account, one pinned Drive scope and one pinned Shared
+Drive. The caller can not choose any of them.
+
+**Request v1.** `POST /v1/token`, a JSON body of at most 8 KB:
+
+```json
+{ "request": "<the request JSON, as a string>", "signature": "<base64 ed25519 signature over the bytes of request>" }
+```
+
+The signed request JSON has exactly these fields. Any other field (for example
+a `scope`, `sub`, `serviceAccount` or `sharedDriveId`) is refused:
+
+```json
+{ "v": 1, "purpose": "drive-backup-token", "issuer": "<DRIVE_BROKER_PLATFORM_IDENTITY>",
+  "timestamp": "<ISO 8601>", "nonce": "<16-128 of A-Z a-z 0-9 _ ->" }
+```
+
+The broker first verifies the signature over the exact `request` bytes with
+the platform public key. Then it checks the fields, the issuer (it must equal
+`DRIVE_BROKER_PLATFORM_IDENTITY`), the timestamp (at most 60 seconds from the
+broker's clock) and the nonce (single use, kept in the broker's own
+`DRIVE_BROKER_NONCE_STORE` Durable Object).
+
+**Result v1.** Always JSON with `cache-control: no-store`.
+
+| Status | Body |
+| --- | --- |
+| 200 | `{v: 1, ok: true, accessToken, tokenType: "Bearer", expiresAt, serviceAccount, scope, sharedDriveId, folderId}` (`folderId` is null when unset) |
+| 400 | `error: "malformed"` or `"invalid-request"`: a bad body, field, version, purpose or nonce |
+| 401 | `error: "unverified"`, `"wrong-identity"`, `"expired"` or `"replay"` |
+| 413 | `error: "too-large"` |
+| 502 | `error: "google-token-failed"`: the HTTP status and Google's short OAuth error code, never Google's body |
+| 503 | `error: "not-configured"`: names each missing or wrong variable or secret, never a value |
+
+Every failure is `{v: 1, ok: false, error, detail}`. No failure or log line
+carries the token, the private key, the signed JWT or a Google response body.
+
+**Token refresh.** The broker mints the token with the JWT-bearer grant
+(RS256, `iss` = the service account, the pinned scope, no `sub`). The token
+endpoint is pinned to `https://oauth2.googleapis.com/token`. The broker keeps
+the token in memory and hands out the same token while it has at least 5
+minutes left. After that it mints a new one. A changed key or pin never reuses
+a cached token. A failed refresh is a 502, never the old token. The runner asks
+again, with a new signed request, when its token has less than 5 minutes left.
+
+**Configuration.** Variables are set at deploy time. The committed values are
+empty, and an empty value makes the broker answer 503:
+
+| Variable | Value |
+| --- | --- |
+| `DRIVE_BROKER_PLATFORM_IDENTITY` | The `issuer` the runner signs |
+| `DRIVE_BROKER_GOOGLE_SERVICE_ACCOUNT` | The service account e-mail. It must equal `client_email` of the key secret |
+| `DRIVE_BROKER_DRIVE_SCOPE` | Committed: `https://www.googleapis.com/auth/drive`. Only that scope or `.../auth/drive.file` is accepted |
+| `DRIVE_BROKER_SHARED_DRIVE_ID` | The Shared Drive id |
+| `DRIVE_BROKER_FOLDER_ID` | Optional: a folder in that Shared Drive |
+
+Secrets (`npx wrangler secret put <NAME> --config wrangler.drive-broker.toml`):
+
+| Secret | Value |
+| --- | --- |
+| `DRIVE_BROKER_PLATFORM_PUBLIC_KEY` | The runner's ed25519 public key (SPKI PEM). The runner keeps the private half |
+| `DRIVE_BROKER_PLATFORM_PUBLIC_KEY_NEXT` | Optional: a second accepted public key, during a rotation |
+| `DRIVE_BROKER_GOOGLE_SERVICE_ACCOUNT_KEY` | The Google service-account key JSON, as one string |
+
+**Shared Drive setup.**
+
+1. In the platform's Google Cloud project, enable the Google Drive API and
+   create a service account for the backups. Give it no project role.
+2. Create a JSON key for it. It goes only into the broker secret
+   `DRIVE_BROKER_GOOGLE_SERVICE_ACCOUNT_KEY`. Delete the downloaded file.
+3. In Google Drive, create the Shared Drive for the backups. Add the service
+   account's e-mail as a member with the **Content manager** role. It needs no
+   domain-wide delegation.
+4. Copy the Shared Drive id from its URL (`drive.google.com/drive/folders/<id>`)
+   into `DRIVE_BROKER_SHARED_DRIVE_ID`.
+5. The runner uploads with `supportsAllDrives=true` and the Shared Drive (or
+   folder) id as the parent.
+
+**Deploy (platform account only).**
+
+```sh
+npm run deploy:drive-broker -- \
+  --var DRIVE_BROKER_PLATFORM_IDENTITY:<identity> \
+  --var DRIVE_BROKER_GOOGLE_SERVICE_ACCOUNT:<service account e-mail> \
+  --var DRIVE_BROKER_SHARED_DRIVE_ID:<Shared Drive id>
+npx wrangler secret put DRIVE_BROKER_PLATFORM_PUBLIC_KEY --config wrangler.drive-broker.toml
+npx wrangler secret put DRIVE_BROKER_GOOGLE_SERVICE_ACCOUNT_KEY --config wrangler.drive-broker.toml
+```
+
+Run it with the platform's Cloudflare login, never an agency's. Each run of
+`deploy:drive-broker` needs the `--var` values again, because the committed
+values are empty.
+
+**Secret rotation.**
+
+- Platform signing key: put the new public key in
+  `DRIVE_BROKER_PLATFORM_PUBLIC_KEY_NEXT` and switch the runner to the new
+  private key. Then move the new key into `DRIVE_BROKER_PLATFORM_PUBLIC_KEY`
+  and delete `DRIVE_BROKER_PLATFORM_PUBLIC_KEY_NEXT`.
+- Google key: create a second key for the same service account and put it into
+  `DRIVE_BROKER_GOOGLE_SERVICE_ACCOUNT_KEY`. The next request mints with it;
+  the cached token of the old key is not reused. Then delete the old key in
+  Google Cloud. An existing access token stays valid until it expires.
 
 ## Local dev
 

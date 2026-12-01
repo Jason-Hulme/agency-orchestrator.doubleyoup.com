@@ -11,7 +11,7 @@
 // test suite pins the sha256 of the whole file (here: test/media-soft-delete.test.ts). Change both twins and both
 // pins together. That is why the file imports nothing: the same bytes must compile in both repos.
 //
-// Six Direction-B ops:
+// Seven Direction-B ops:
 //   media-bucket-protect           the `trash/` lifecycle rule (expire after 31 days) and the `trash/` bucket lock
 //                                  (30 days) on ONE media bucket. Idempotent: it keeps every other rule.
 //   media-site-credential-install  write the Worker-mode wp-config constants (DOUBLEYOUP_MEDIA_WORKER_URL,
@@ -22,6 +22,8 @@
 //   media-restore                  copy one trash object back, create-once (never over a live object).
 //   media-bulk-credential          a short-lived R2 temporary credential for ONE bucket and ONE site prefix, for a
 //                                  bulk offload engine only.
+//   media-backup-read-credential   a short-lived R2 temporary credential, object-read-only, for ONE bucket and the
+//                                  site's live prefix and/or trash/, for the platform backup runner (infra#132).
 //
 // Every bucket is `doubleyoup-media-<prefix>` (isR2MediaBucketName), and every live key is `<prefix>/...`, the shape
 // the mu-plugin writes (doubleyoup_r2_prefix() . '/' . <uploads-relative path>).
@@ -46,6 +48,13 @@ const MEDIA_TRASH_LIST_CURSOR_MAX_LENGTH = 1024;
 /** The longest-lived bulk credential: 12 hours (hub#222). */
 export const MEDIA_BULK_CREDENTIAL_MAX_TTL_SECONDS = 43200;
 export const MEDIA_BULK_CREDENTIAL_MIN_TTL_SECONDS = 60;
+
+/**
+ * The backup-read credential lives at most 1 hour (agency-orchestrator#67): the backup runner asks for a new one
+ * before the old one expires, so a leaked credential reads for an hour at most.
+ */
+export const MEDIA_BACKUP_READ_CREDENTIAL_MAX_TTL_SECONDS = 3600;
+export const MEDIA_BACKUP_READ_CREDENTIAL_MIN_TTL_SECONDS = 60;
 
 /** One presigned upload carries at most 5 GiB, the R2 limit of a single PUT. */
 export const MEDIA_UPLOAD_MAX_BYTES = 5 * 1024 * 1024 * 1024;
@@ -439,4 +448,63 @@ export function validateMediaBulkCredentialParams(raw: unknown): MediaParamsVerd
     };
   }
   return { ok: true, params: { bucket: raw.bucket, prefix: raw.prefix, ttlSeconds: ttl } };
+}
+
+// ── media-backup-read-credential (agency-orchestrator#67) ───────────────────────────────────────────────
+
+export interface MediaBackupReadCredentialParams {
+  bucket: string;
+  /**
+   * One or both of exactly `<site prefix>/` (the live media) and `trash/` (the soft-deleted media), without
+   * duplicates. No other prefix: the allowlist is fixed, so a job can not widen what the credential reads.
+   */
+  prefixes: string[];
+  /** 60 to 3600 seconds (1 hour). */
+  ttlSeconds: number;
+}
+
+/** The prefixes a backup-read credential may name for `bucket`: the site's live prefix and the trash area. */
+export function mediaBackupReadAllowedPrefixes(bucket: string): string[] {
+  return [`${mediaBucketSitePrefix(bucket)}/`, MEDIA_TRASH_PREFIX];
+}
+
+export function validateMediaBackupReadCredentialParams(raw: unknown): MediaParamsVerdict<MediaBackupReadCredentialParams> {
+  if (!isPlainObject(raw)) {
+    return { ok: false, reason: "params must be a JSON object" };
+  }
+  const unknownKey = unknownKeyReason(raw, ["bucket", "prefixes", "ttlSeconds"], "media-backup-read-credential");
+  if (unknownKey !== null) {
+    return { ok: false, reason: unknownKey };
+  }
+  if (!isMediaBucketForSite(raw.bucket)) {
+    return { ok: false, reason: MEDIA_BUCKET_RULE };
+  }
+  const allowedPrefixes = mediaBackupReadAllowedPrefixes(raw.bucket);
+  const allowedText = allowedPrefixes.join(" and/or ");
+  if (!Array.isArray(raw.prefixes) || raw.prefixes.length === 0 || raw.prefixes.length > allowedPrefixes.length) {
+    return { ok: false, reason: `prefixes must be a list of ${allowedText}` };
+  }
+  const prefixes: string[] = [];
+  for (const prefix of raw.prefixes) {
+    if (typeof prefix !== "string" || !allowedPrefixes.includes(prefix)) {
+      return { ok: false, reason: `prefixes must be a list of ${allowedText}` };
+    }
+    if (prefixes.includes(prefix)) {
+      return { ok: false, reason: `prefixes must not repeat ${prefix}` };
+    }
+    prefixes.push(prefix);
+  }
+  const ttl = raw.ttlSeconds;
+  const ttlInRange =
+    typeof ttl === "number" &&
+    Number.isInteger(ttl) &&
+    ttl >= MEDIA_BACKUP_READ_CREDENTIAL_MIN_TTL_SECONDS &&
+    ttl <= MEDIA_BACKUP_READ_CREDENTIAL_MAX_TTL_SECONDS;
+  if (!ttlInRange) {
+    return {
+      ok: false,
+      reason: `ttlSeconds must be a whole number from ${MEDIA_BACKUP_READ_CREDENTIAL_MIN_TTL_SECONDS} to ${MEDIA_BACKUP_READ_CREDENTIAL_MAX_TTL_SECONDS}`,
+    };
+  }
+  return { ok: true, params: { bucket: raw.bucket, prefixes, ttlSeconds: ttl as number } };
 }

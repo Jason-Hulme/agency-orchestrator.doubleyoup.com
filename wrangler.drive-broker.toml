@@ -1,0 +1,38 @@
+# agency-orchestrator#67 — the PLATFORM-OWNED Google Drive token broker (src/drive-broker.ts).
+#
+# This is NOT the agency Worker. Agencies deploy wrangler.toml only; they never deploy this file. The platform
+# deploys it once, into the platform's own Cloudflare account:
+#
+#   npm run deploy:drive-broker -- \
+#     --var DRIVE_BROKER_PLATFORM_IDENTITY:<platform identity> \
+#     --var DRIVE_BROKER_GOOGLE_SERVICE_ACCOUNT:<service account e-mail> \
+#     --var DRIVE_BROKER_SHARED_DRIVE_ID:<Shared Drive id> \
+#     [--var DRIVE_BROKER_FOLDER_ID:<folder id>]
+#
+# and sets the secrets with `wrangler secret put <NAME> --config wrangler.drive-broker.toml`:
+#   DRIVE_BROKER_PLATFORM_PUBLIC_KEY          the platform runner's ed25519 public key (SPKI PEM)
+#   DRIVE_BROKER_PLATFORM_PUBLIC_KEY_NEXT     optional, during a key rotation
+#   DRIVE_BROKER_GOOGLE_SERVICE_ACCOUNT_KEY   the Google service-account key JSON
+#
+# No deployment-specific value (account, identity, service account, Drive id) is committed here: an empty var
+# makes the broker answer 503 not-configured, never a token. See README.md "Drive token broker".
+
+name = "doubleyoup-drive-broker"
+main = "src/drive-broker.ts"
+compatibility_date = "2026-01-01"
+
+[vars]
+# Pinned for every deployment: the scope a service account needs to write into a Shared Drive it is a member of.
+DRIVE_BROKER_DRIVE_SCOPE = "https://www.googleapis.com/auth/drive"
+DRIVE_BROKER_PLATFORM_IDENTITY = ""
+DRIVE_BROKER_GOOGLE_SERVICE_ACCOUNT = ""
+DRIVE_BROKER_SHARED_DRIVE_ID = ""
+DRIVE_BROKER_FOLDER_ID = ""
+
+[[durable_objects.bindings]]
+name = "DRIVE_BROKER_NONCE_STORE"
+class_name = "NonceStore"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["NonceStore"]

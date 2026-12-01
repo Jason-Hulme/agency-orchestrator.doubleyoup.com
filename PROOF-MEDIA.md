@@ -80,3 +80,34 @@ A second run against the same bucket reports `lifecycle unchanged, lock
 unchanged` in c1. If c3 answers a refusal status other than 409 (for example
 403), the lock still works, but record the status: the docs name 409. The
 Worker itself never deletes anything under `trash/`.
+
+## Backup read credential (agency-orchestrator#67)
+
+`npm run proof:media-backup-read` proves, against ONE scratch R2 bucket, that a
+`media-backup-read-credential` credential can only read, and only inside its
+prefixes. Like `proof:media`, it runs the Worker's own actuator in Node with the
+agency's `R2_PROVISION_API_TOKEN`. Use a scratch bucket that never ran
+`media-bucket-protect` (step c of `proof:media` locks `trash/`), for example
+`doubleyoup-media-proof67`.
+
+With the admin token, the script writes three small objects: one under
+`<prefix>/proof-67/`, one under `trash/proof-67/` and one under
+`proof-67-outside/`. After that it uses only the temporary credential:
+
+| Step | Proves |
+| --- | --- |
+| m1 | The actuator mints a credential for `<prefix>/` and `trash/` with `permission: object-read-only` |
+| r1-r4 | A GET of the live and the trash object, and a list of each prefix, succeed (200) |
+| w1-w4 | A PUT (new key and overwrite) and a DELETE (live and trash) are refused (403) |
+| w5 | The live object is unchanged |
+| o1-o3 | A GET and a list outside the prefixes, and a list of the bucket root, are refused (403) |
+| p1-p3 | A credential for `<prefix>/` only can not read the trash object, but can read the live one |
+
+At the end the script deletes its objects with the admin token. It never prints
+a token, the temporary credential or a signature. Exit code 0 means every check
+passed.
+
+```sh
+read -rs R2_PROVISION_API_TOKEN && export R2_PROVISION_API_TOKEN
+npm run proof:media-backup-read -- doubleyoup-media-proof67
+```
