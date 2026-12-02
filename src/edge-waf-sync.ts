@@ -31,6 +31,9 @@
 // The list is exactly the cell nginx's static set (A10): anything else goes to PHP, and a flood of it
 // must still meet the challenge. The exemption is on `all` clauses only: an ip or ua ban still covers
 // static files.
+// AN `all` CLAUSE ALSO EXEMPTS THE PLATFORM'S CHECK IPS (hub#709), when the job names them: the
+// clause ends with ` and not ip.src in {<ips>}`, so a site-move edge check from the platform's NAT
+// egress reaches the origin. Without `platformCheckIps` the clause text is the same as before.
 // A chunk's expression is its clauses, sorted, joined with " or ". `not` binds tighter than `and` and
 // `or`, and every clause with an `and` is in parentheses, so a chunk needs no further parentheses.
 //
@@ -212,11 +215,26 @@ function globalHostTest(excludedHosts: readonly string[]): string {
 }
 
 /**
- * The clause makers of one entry, each turning a host test into one clause: one for the IP set (when
- * there are IPs), one per User-Agent, and for `all` the host test minus static files (A9). Splitting
- * measures every clause through its maker, so the longer `all` clause is counted with no extra step.
+ * ` and not ip.src in {<ips>}` — the platform check exemption (hub#709) appended to every `all` clause,
+ * or "" when the job names no platform check IP (so the clause text is the same as before the key).
+ * The IPs are sorted, so the text depends only on the set.
  */
-function clauseMakersFor(entry: EdgeClauseEntry): Array<(hostTest: string) => string> {
+function platformCheckExemption(platformCheckIps: readonly string[]): string {
+  const sortedIps = sortedUnique(platformCheckIps);
+  if (sortedIps.length === 0) {
+    return "";
+  }
+  return ` and not ip.src in {${sortedIps.join(" ")}}`;
+}
+
+/**
+ * The clause makers of one entry, each turning a host test into one clause: one for the IP set (when
+ * there are IPs), one per User-Agent, and for `all` the host test minus static files (A9) and minus the
+ * platform's check IPs (hub#709). Splitting measures every clause through its maker, so the longer
+ * `all` clause is counted with no extra step. Only `all` gets the IP exemption: an ip or User-Agent ban
+ * names a client the platform's checks never are.
+ */
+function clauseMakersFor(entry: EdgeClauseEntry, platformCheckIps: readonly string[]): Array<(hostTest: string) => string> {
   const makers: Array<(hostTest: string) => string> = [];
   const ips = sortedUnique(entry.ips);
   if (ips.length > 0) {
@@ -227,7 +245,8 @@ function clauseMakersFor(entry: EdgeClauseEntry): Array<(hostTest: string) => st
     makers.push((hostTest) => `(http.user_agent contains "${userAgent}" and ${hostTest})`);
   }
   if (entry.all) {
-    makers.push((hostTest) => `(${hostTest} and ${STATIC_FILE_EXEMPTION})`);
+    const checkExemption = platformCheckExemption(platformCheckIps);
+    makers.push((hostTest) => `(${hostTest} and ${STATIC_FILE_EXEMPTION}${checkExemption})`);
   }
   return makers;
 }
@@ -266,15 +285,17 @@ function largestFittingGroupSize(sortedHosts: readonly string[], fixedLength: nu
  *     largest size G that fits, so the split depends only on the entry (deterministic);
  *   - a GLOBAL clause cannot be split (its host test is a NEGATED set: splitting it would widen it),
  *     and neither can an IP list too long for even one host. Both are refused, before any write.
+ * `platformCheckIps` (hub#709, [] for none) is exempted from every `all` clause.
  */
 export function buildEdgeClauses(
   entries: readonly EdgeClauseEntry[],
   excludedHosts: readonly string[],
+  platformCheckIps: readonly string[] = [],
   maxLength: number = EDGE_CHUNK_MAX_LENGTH,
 ): EdgeClausesVerdict {
   const clauses = new Set<string>();
   for (const entry of entries) {
-    const makers = clauseMakersFor(entry);
+    const makers = clauseMakersFor(entry, platformCheckIps);
     if (entry.hosts.length === 0) {
       const hostTest = globalHostTest(excludedHosts);
       for (const makeClause of makers) {
@@ -329,10 +350,13 @@ const GRAMMAR_IP_SET = String.raw`\{[0-9a-f.:/]+(?: [0-9a-f.:/]+)*\}`;
 // Printable ASCII without `"` and `\` — the validator's User-Agent alphabet.
 const GRAMMAR_USER_AGENT = String.raw`"[\x20\x21\x23-\x5b\x5d-\x7e]+"`;
 const GRAMMAR_STATIC_EXEMPTION = STATIC_FILE_EXEMPTION.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+// hub#709: an `all` clause may end with the platform check exemption. A chunk written with it, or
+// without it, is still ours, so a run that adds or drops the key rewrites the chunk in place.
+const GRAMMAR_PLATFORM_CHECK_EXEMPTION = String.raw`(?: and not ip\.src in ${GRAMMAR_IP_SET})?`;
 const EDGE_CLAUSE_GRAMMAR: readonly RegExp[] = [
   new RegExp(String.raw`^\(ip\.src in ${GRAMMAR_IP_SET} and ${GRAMMAR_HOST_TEST}\)$`),
   new RegExp(String.raw`^\(http\.user_agent contains ${GRAMMAR_USER_AGENT} and ${GRAMMAR_HOST_TEST}\)$`),
-  new RegExp(String.raw`^\(${GRAMMAR_HOST_TEST} and ${GRAMMAR_STATIC_EXEMPTION}\)$`),
+  new RegExp(String.raw`^\(${GRAMMAR_HOST_TEST} and ${GRAMMAR_STATIC_EXEMPTION}${GRAMMAR_PLATFORM_CHECK_EXEMPTION}\)$`),
 ];
 
 /**
