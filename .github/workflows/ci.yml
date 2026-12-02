@@ -1,0 +1,101 @@
+# CI: typecheck and unit tests on every PR and on every push to main and dev (hub#718, agency-orchestrator#73).
+#
+# The job id and name are `test`. It ALWAYS reports: a PR that changes only docs or .policy-as-code/ gets a green
+# `test` check from an early step that decides to skip the later steps. A path filter on the trigger would leave
+# the check with no report, and the harness would wait for a check that never comes.
+#
+# Trigger: `pull_request`, never `pull_request_target`. The PR's own code runs here (npm ci, tsc, vitest), so the
+# job must run with the read-only token of a PR run and no secret. This workflow names no secret: the repo does not
+# depend on the private `contracts` package.
+#
+# Node version: this repo writes none (no .nvmrc, no `engines`, no setup-node step in policy.yml, no deploy
+# workflow), so 20 is used, the same as the other doubleyoup repos.
+#
+# Supply chain: every action is pinned to a full commit SHA with the tag in a comment. checkout is the same SHA as
+# policy.yml. policy.yml has no setup-node step, so that SHA is the one the other doubleyoup repos use.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main, dev]
+
+permissions:
+  contents: read
+
+# The group name starts with `ci-`, so it can never equal the group of another workflow, for example a
+# `policy-...` group (hub#520: a shared group lets a PR workflow cancel a base-branch run).
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    outputs:
+      docs_only: ${{ steps.changed-files.outputs.docs_only }}
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          # Full history, so that `git diff base...head` finds the merge base.
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: List the changed files and decide whether the tests are needed
+        id: changed-files
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PULL_REQUEST_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PULL_REQUEST_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -euo pipefail
+
+          # A push always runs the full job.
+          if [ "${EVENT_NAME}" != "pull_request" ]; then
+            echo "Event is ${EVENT_NAME}: run the full job."
+            echo "docs_only=false" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          git diff --name-only "${PULL_REQUEST_BASE_SHA}...${PULL_REQUEST_HEAD_SHA}" > changed-files.txt
+          echo "Changed files:"
+          cat changed-files.txt
+
+          # No changed file at all is not a docs-only change: run the full job.
+          if [ ! -s changed-files.txt ]; then
+            echo "No changed file found: run the full job."
+            echo "docs_only=false" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          docs_only=true
+          while IFS= read -r changed_file; do
+            case "${changed_file}" in
+              *.md | docs/* | .policy-as-code/*)
+                ;;
+              *)
+                docs_only=false
+                ;;
+            esac
+          done < changed-files.txt
+
+          echo "docs_only=${docs_only}" >> "${GITHUB_OUTPUT}"
+
+      - name: Set up Node
+        if: steps.changed-files.outputs.docs_only != 'true'
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "20"
+
+      - name: Install dependencies
+        if: steps.changed-files.outputs.docs_only != 'true'
+        run: npm ci
+
+      - name: Typecheck
+        if: steps.changed-files.outputs.docs_only != 'true'
+        run: npm run typecheck
+
+      - name: Unit tests
+        if: steps.changed-files.outputs.docs_only != 'true'
+        run: npm test
