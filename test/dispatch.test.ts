@@ -9951,6 +9951,9 @@ describe("POST /actuate route", () => {
 
   // ── hub#686 part 2: the Cloudflare calls of workers-route-upsert and dns-record-upsert are retried ──
 
+  // The real timer, kept before any test installs fake timers, so the loop below can wait in real time.
+  const realSetTimeout = globalThis.setTimeout;
+
   /**
    * Waits for `promise` while moving fake time forward, so the retry backoff (0.5 s, then 1.5 s) does not slow the
    * test. The actuation does real async work (signature check, the fake fetch) between two waits, so time moves in
@@ -9963,6 +9966,10 @@ describe("POST /actuate route", () => {
     });
     tracked.catch(() => undefined);
     while (!settled) {
+      // Give the real async work (the signature check runs on the crypto thread pool) a real moment to finish
+      // before fake time moves. Without it a loaded machine runs hundreds of 500 ms steps while the check is
+      // still pending, fake time passes the 120 s freshness window, and the job is refused with a 401 (hub#698).
+      await new Promise<void>((resolve) => realSetTimeout(resolve, 1));
       await vi.advanceTimersByTimeAsync(500);
     }
     return tracked;
