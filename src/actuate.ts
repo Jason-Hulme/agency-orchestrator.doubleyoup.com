@@ -3254,11 +3254,13 @@ async function syncCustomRules(
     uas: entry.uas,
     all: entry.all === true,
   }));
-  const blockClauses = buildEdgeClauses(blockEntries, params.baseline.excludedHosts);
+  // hub#709: absent => [] => the `all` clauses render exactly as before the key existed.
+  const platformCheckIps = params.platformCheckIps ?? [];
+  const blockClauses = buildEdgeClauses(blockEntries, params.baseline.excludedHosts, platformCheckIps);
   if (!blockClauses.ok) {
     return wafEdgeSyncRefusal(zoneName, "invalid", `block: ${blockClauses.reason}`);
   }
-  const challengeClauses = buildEdgeClauses(challengeEntries, params.baseline.excludedHosts);
+  const challengeClauses = buildEdgeClauses(challengeEntries, params.baseline.excludedHosts, platformCheckIps);
   if (!challengeClauses.ok) {
     return wafEdgeSyncRefusal(zoneName, "invalid", `challenge: ${challengeClauses.reason}`);
   }
