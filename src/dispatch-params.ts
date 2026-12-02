@@ -827,6 +827,12 @@ export interface WafEdgeSyncParams {
   retireLegacy: boolean;
   /** The two rate-limit rules. Their own budget; a failure there never blocks the custom rules. */
   rateLimit: WafEdgeSyncRateLimit;
+  /**
+   * hub#709: 1..8 public single IPs (strictly ascending in code-unit order) that every `all` clause
+   * exempts, so the platform's site-move edge checks are not challenged by Under Attack. Present only
+   * when the job carries the key; a job without it builds the same rules as before.
+   */
+  platformCheckIps?: string[];
 }
 
 const WAF_EDGE_SYNC_KEYS: readonly string[] = [
@@ -837,6 +843,7 @@ const WAF_EDGE_SYNC_KEYS: readonly string[] = [
   "reservedSlots",
   "retireLegacy",
   "rateLimit",
+  "platformCheckIps",
 ];
 const WAF_EDGE_SYNC_RATE_LIMIT_KEYS: readonly string[] = ["enabled", "origin", "expensive"];
 const WAF_EDGE_SYNC_RATE_LIMIT_THRESHOLD_KEYS: readonly string[] = ["requests", "periodSeconds", "mitigationSeconds"];
@@ -1108,6 +1115,134 @@ export function canonicalEdgeIpReason(value: unknown): string | null {
   return null;
 }
 
+// hub#709: the platform's site-move checks come from a few NAT egress IPs. A small cap keeps every
+// `all` clause short, and the exemption can never grow into a broad allow list.
+const WAF_EDGE_SYNC_PLATFORM_CHECK_IPS_MAX = 8;
+
+/**
+ * The IPv4 ranges that are not globally reachable (IANA special-purpose registry): this network,
+ * private, CGNAT, loopback, link-local, IETF protocol assignments, the three documentation nets,
+ * 6to4 relay, benchmarking, multicast and reserved (224/4 and 240/4, which hold 255.255.255.255).
+ * Each entry is [network octets, prefix length].
+ */
+const IPV4_NON_GLOBAL_RANGES: ReadonlyArray<readonly [readonly number[], number]> = [
+  [[0, 0, 0, 0], 8],
+  [[10, 0, 0, 0], 8],
+  [[100, 64, 0, 0], 10],
+  [[127, 0, 0, 0], 8],
+  [[169, 254, 0, 0], 16],
+  [[172, 16, 0, 0], 12],
+  [[192, 0, 0, 0], 24],
+  [[192, 0, 2, 0], 24],
+  [[192, 88, 99, 0], 24],
+  [[192, 168, 0, 0], 16],
+  [[198, 18, 0, 0], 15],
+  [[198, 51, 100, 0], 24],
+  [[203, 0, 113, 0], 24],
+  [[224, 0, 0, 0], 3],
+];
+
+/**
+ * The IPv6 ranges inside global unicast 2000::/3 that are still not a public host address: IETF
+ * protocol assignments (Teredo and others), documentation (two ranges) and 6to4. Each entry is
+ * [network groups, prefix length]. Everything outside 2000::/3 is refused before this list.
+ */
+const IPV6_NON_GLOBAL_RANGES: ReadonlyArray<readonly [readonly number[], number]> = [
+  [[0x2001, 0, 0, 0, 0, 0, 0, 0], 23],
+  [[0x2001, 0xdb8, 0, 0, 0, 0, 0, 0], 32],
+  [[0x2002, 0, 0, 0, 0, 0, 0, 0], 16],
+  [[0x3fff, 0, 0, 0, 0, 0, 0, 0], 20],
+];
+
+/** True when the first `prefixLength` bits of `groups` and `networkGroups` (each `bitsPerGroup` wide) match. */
+function sharesPrefix(groups: readonly number[], networkGroups: readonly number[], bitsPerGroup: number, prefixLength: number): boolean {
+  for (let index = 0; index < groups.length; index += 1) {
+    const networkBitsInGroup = Math.max(0, Math.min(bitsPerGroup, prefixLength - index * bitsPerGroup));
+    if (networkBitsInGroup === 0) {
+      return true;
+    }
+    const shift = bitsPerGroup - networkBitsInGroup;
+    if ((groups[index] as number) >> shift !== (networkGroups[index] as number) >> shift) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
+ * The reason `value` is not a platform check IP (hub#709), or null: ONE public host address, as
+ * canonical text — IPv4 dotted decimal without leading zeros, or IPv6 in RFC 5952 form (lower case,
+ * compressed). No prefix, port or zone id: the exemption must name exactly the platform's egress.
+ */
+export function platformCheckIpReason(value: unknown): string | null {
+  if (typeof value !== "string") {
+    return "a platform check IP must be a string";
+  }
+  if (!value.includes(":")) {
+    const octets = canonicalIpv4Octets(value);
+    if (octets === null) {
+      return `"${value}" is not one canonical IPv4 address (dotted decimal, no leading zeros, no prefix or port)`;
+    }
+    for (const [network, prefixLength] of IPV4_NON_GLOBAL_RANGES) {
+      if (sharesPrefix(octets, network, 8, prefixLength)) {
+        return `"${value}" is not a public IPv4 address (it is in ${network.join(".")}/${prefixLength})`;
+      }
+    }
+    return null;
+  }
+  const groups = ipv6Groups(value);
+  if (groups === null || rfc5952Ipv6Text(groups) !== value) {
+    return `"${value}" is not one canonical IPv6 address (RFC 5952: lowercase, compressed, no prefix or zone id)`;
+  }
+  // Only global unicast 2000::/3 is public. This refuses ::, ::1, IPv4-mapped, unique-local,
+  // link-local and multicast in one test.
+  if (!sharesPrefix(groups, [0x2000, 0, 0, 0, 0, 0, 0, 0], 16, 3)) {
+    return `"${value}" is not a public IPv6 address (outside global unicast 2000::/3)`;
+  }
+  for (const [network, prefixLength] of IPV6_NON_GLOBAL_RANGES) {
+    if (sharesPrefix(groups, network, 16, prefixLength)) {
+      return `"${value}" is not a public IPv6 address (it is in ${rfc5952Ipv6Text(network)}/${prefixLength})`;
+    }
+  }
+  return null;
+}
+
+/**
+ * The optional `platformCheckIps` key (hub#709). Absent => undefined. Present => 1..8 platform check
+ * IPs, strictly ascending in code-unit order (the order the app sorts in), which also refuses a
+ * duplicate. Returns a FRESH array.
+ */
+function cleanPlatformCheckIps(value: unknown): { ok: true; ips: string[] | undefined } | { ok: false; reason: string } {
+  if (value === undefined) {
+    return { ok: true, ips: undefined };
+  }
+  // An empty list is refused, not read as "none": the app leaves the key out when it has no IPs.
+  if (!Array.isArray(value) || value.length === 0 || value.length > WAF_EDGE_SYNC_PLATFORM_CHECK_IPS_MAX) {
+    return {
+      ok: false,
+      reason: `platformCheckIps, when present, must be an array of 1-${WAF_EDGE_SYNC_PLATFORM_CHECK_IPS_MAX} IPs (leave the key out for none)`,
+    };
+  }
+  const ips: string[] = [];
+  for (let index = 0; index < value.length; index += 1) {
+    const entry: unknown = value[index];
+    const reason = platformCheckIpReason(entry);
+    if (reason !== null) {
+      return { ok: false, reason: `platformCheckIps[${index}]: ${reason}` };
+    }
+    const ip = entry as string;
+    const previous = ips[ips.length - 1];
+    if (previous !== undefined && previous >= ip) {
+      return {
+        ok: false,
+        reason: `platformCheckIps must be strictly ascending in code-unit order, with no duplicate (at platformCheckIps[${index}])`,
+      };
+    }
+    ips.push(ip);
+  }
+  return { ok: true, ips };
+}
+
 /**
  * The reason `value` is not a User-Agent a ban may match, or null: printable ASCII, 8-256 characters,
  * with no `"` and no `\`. The value lands inside a quoted Rules-language string, and those two are
@@ -1329,7 +1464,7 @@ export function validateWafEdgeSyncParams(raw: unknown): ParamsVerdict<WafEdgeSy
   if (unknownTopKey !== null) {
     return { ok: false, reason: unknownTopKey };
   }
-  const { zone, baseline, block, challenge, reservedSlots, retireLegacy, rateLimit } = raw;
+  const { zone, baseline, block, challenge, reservedSlots, retireLegacy, rateLimit, platformCheckIps } = raw;
 
   if (typeof zone !== "string" || zone.length > DNS_NAME_MAX_LENGTH || !DNS_ZONE_RE.test(zone)) {
     return { ok: false, reason: "zone must be a lowercase DNS zone name (e.g. example.com)" };
@@ -1406,6 +1541,10 @@ export function validateWafEdgeSyncParams(raw: unknown): ParamsVerdict<WafEdgeSy
   if (!rateLimitVerdict.ok) {
     return rateLimitVerdict;
   }
+  const platformCheckIpsVerdict = cleanPlatformCheckIps(platformCheckIps);
+  if (!platformCheckIpsVerdict.ok) {
+    return platformCheckIpsVerdict;
+  }
 
   // FRESH objects holding only the known keys, so nothing extra can ride along into the actuator.
   const blockEntries: WafEdgeSyncBlockEntry[] = [];
@@ -1431,18 +1570,20 @@ export function validateWafEdgeSyncParams(raw: unknown): ParamsVerdict<WafEdgeSy
   if (exemptions.exemptions.length > 0) {
     cleanBaseline.frontendGeoExemptions = exemptions.exemptions;
   }
-  return {
-    ok: true,
-    params: {
-      zone,
-      baseline: cleanBaseline,
-      block: blockEntries,
-      challenge: challengeEntries,
-      reservedSlots: reservedSlotsValue,
-      retireLegacy,
-      rateLimit: rateLimitVerdict.rateLimit,
-    },
+  const cleanParams: WafEdgeSyncParams = {
+    zone,
+    baseline: cleanBaseline,
+    block: blockEntries,
+    challenge: challengeEntries,
+    reservedSlots: reservedSlotsValue,
+    retireLegacy,
+    rateLimit: rateLimitVerdict.rateLimit,
   };
+  // Only a present list rides along, so a job without the key validates to the same params as before.
+  if (platformCheckIpsVerdict.ips !== undefined) {
+    cleanParams.platformCheckIps = platformCheckIpsVerdict.ips;
+  }
+  return { ok: true, params: cleanParams };
 }
 
 // ── cf-tunnel-create ─────────────────────────────────────────────────────────────────

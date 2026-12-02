@@ -555,10 +555,13 @@ function clauseMatches(clause: string, request: ExampleRequest): boolean {
   if (userAgentClause !== null) {
     return request.userAgent.includes(userAgentClause[1] as string) && hostTestMatches(userAgentClause[2] as string, request.host);
   }
-  const allClause = /^\((.*) and not http\.request\.uri\.path\.extension in \{(.*)\}\)$/.exec(clause);
+  const allClause = /^\((.*) and not http\.request\.uri\.path\.extension in \{([^}]*)\}(?: and not ip\.src in \{([^}]*)\})?\)$/.exec(clause);
   if (allClause !== null) {
     const exempt = quotedValues(allClause[2] as string).includes(pathExtension(request.path));
-    return hostTestMatches(allClause[1] as string, request.host) && !exempt;
+    // hub#709: the optional platform check exemption.
+    const platformCheckIps = allClause[3] === undefined ? [] : allClause[3].split(" ");
+    const fromPlatformCheck = platformCheckIps.includes(request.ip);
+    return hostTestMatches(allClause[1] as string, request.host) && !exempt && !fromPlatformCheck;
   }
   // A bare host test: the pre-A9 `all` form.
   return hostTestMatches(clause, request.host);
@@ -1087,6 +1090,182 @@ describe("waf-edge-sync: deterministic splitting of an oversized entry", () => {
     expect(fake.writes).toEqual([]);
     expect(fake.requests.some((request) => request.includes("http_request_firewall_custom"))).toBe(false);
     expect(result).toMatchObject({ rateLimit: { ok: true, created: [], patched: [], deleted: [] } });
+  });
+});
+
+// ── the platform check exemption (hub#709) ─────────────────────────────────────────────
+
+describe("waf-edge-sync: platformCheckIps (hub#709)", () => {
+  const PLATFORM_IPS = ["2600:1900:4000::1", "34.87.10.20"];
+  const PLATFORM_EXEMPTION = " and not ip.src in {2600:1900:4000::1 34.87.10.20}";
+  const ENTRIES: EdgeClauseEntry[] = [
+    { hosts: ["a.example.com"], ips: ["192.0.2.7"], uas: ["BadBot/1.0"], all: true },
+    { hosts: [], ips: [], uas: [], all: true },
+  ];
+
+  it("absent or [] in the builder: the clause text is byte-identical to the text without the key", () => {
+    const withoutKey = buildEdgeClauses(ENTRIES, EXCLUDED_HOSTS);
+    const withEmpty = buildEdgeClauses(ENTRIES, EXCLUDED_HOSTS, []);
+    expect(withEmpty).toEqual(withoutKey);
+    expect(withoutKey).toEqual({
+      ok: true,
+      clauses: [
+        '(http.user_agent contains "BadBot/1.0" and lower(http.host) in {"a.example.com"})',
+        '(ip.src in {192.0.2.7} and lower(http.host) in {"a.example.com"})',
+        `(lower(http.host) in {"a.example.com"} and ${STATIC_EXEMPTION})`,
+        `(not http.host in {"cell-x.example.com" "host.example.com"} and ${STATIC_EXEMPTION})`,
+      ],
+    });
+  });
+
+  it("present: every `all` clause (site and global) ends with the exemption; ip and ua clauses do not", () => {
+    const built = buildEdgeClauses(ENTRIES, EXCLUDED_HOSTS, PLATFORM_IPS);
+    expect(built).toEqual({
+      ok: true,
+      clauses: [
+        '(http.user_agent contains "BadBot/1.0" and lower(http.host) in {"a.example.com"})',
+        '(ip.src in {192.0.2.7} and lower(http.host) in {"a.example.com"})',
+        `(lower(http.host) in {"a.example.com"} and ${STATIC_EXEMPTION}${PLATFORM_EXEMPTION})`,
+        `(not http.host in {"cell-x.example.com" "host.example.com"} and ${STATIC_EXEMPTION}${PLATFORM_EXEMPTION})`,
+      ],
+    });
+    // Deterministic: the order the IPs arrive in does not change the text.
+    expect(buildEdgeClauses(ENTRIES, EXCLUDED_HOSTS, [...PLATFORM_IPS].reverse())).toEqual(built);
+    if (!built.ok) throw new Error(built.reason);
+    // The splitter and the planner still read a chunk with the exemption as ours.
+    for (const clause of built.clauses) expect(isCanonicalEdgeClause(clause), clause).toBe(true);
+    const expression = joinChunkClauses(built.clauses);
+    expect(splitChunkExpression(expression)).toEqual(built.clauses);
+    expect(chunkClausesForPlanning(expression, built.clauses)).toEqual({ clauses: built.clauses, canonical: true });
+    // A chunk written without the key is ours too, so a run that adds the key rewrites it.
+    const before = buildEdgeClauses(ENTRIES, EXCLUDED_HOSTS);
+    if (!before.ok) throw new Error(before.reason);
+    expect(chunkClausesForPlanning(joinChunkClauses(before.clauses), built.clauses).canonical).toBe(true);
+  });
+
+  it("present: the platform's check passes Under Attack; every other visitor is still challenged, and an ip ban still blocks", () => {
+    const built = buildEdgeClauses(ENTRIES.slice(0, 1), EXCLUDED_HOSTS, PLATFORM_IPS);
+    if (!built.ok) throw new Error(built.reason);
+    const page = { host: "a.example.com", path: "/", userAgent: "Mozilla/5.0 (example)" };
+    expect(anyClauseMatches(built.clauses, { ...page, ip: "203.0.113.5" })).toBe(true);
+    expect(anyClauseMatches(built.clauses, { ...page, ip: "34.87.10.20" })).toBe(false);
+    expect(anyClauseMatches(built.clauses, { ...page, ip: "2600:1900:4000::1" })).toBe(false);
+    // The ua clause has no exemption: the same check IP with a banned User-Agent still matches.
+    expect(anyClauseMatches(built.clauses, { ...page, ip: "34.87.10.20", userAgent: "BadBot/1.0" })).toBe(true);
+  });
+
+  it("the size check measures the longer `all` clause: hosts that fit without the exemption are split with it", () => {
+    const hosts: string[] = [];
+    const withoutKey = () => `(lower(http.host) in {${[...hosts].sort().map((host) => `"${host}"`).join(" ")}} and ${STATIC_EXEMPTION})`;
+    for (let index = 0; withoutKey().length < EDGE_CHUNK_MAX_LENGTH - 30; index += 1) {
+      hosts.push(`u${index}.${"x".repeat(50)}.example.net`);
+    }
+    // The last host may overshoot; drop hosts until the clause without the key just fits.
+    while (withoutKey().length > EDGE_CHUNK_MAX_LENGTH) hosts.pop();
+    expect(`${withoutKey().slice(0, -1)}${PLATFORM_EXEMPTION})`.length).toBeGreaterThan(EDGE_CHUNK_MAX_LENGTH);
+
+    const bare = buildEdgeClauses([{ hosts, ips: [], uas: [], all: true }], EXCLUDED_HOSTS);
+    if (!bare.ok) throw new Error(bare.reason);
+    expect(bare.clauses).toHaveLength(1);
+
+    const exempted = buildEdgeClauses([{ hosts, ips: [], uas: [], all: true }], EXCLUDED_HOSTS, PLATFORM_IPS);
+    if (!exempted.ok) throw new Error(exempted.reason);
+    expect(exempted.clauses).toHaveLength(2);
+    for (const clause of exempted.clauses) {
+      expect(clause.length).toBeLessThanOrEqual(EDGE_CHUNK_MAX_LENGTH);
+      expect(clause.endsWith(`${PLATFORM_EXEMPTION})`)).toBe(true);
+    }
+    // The packer counts the full text: the two clauses cannot share one chunk.
+    const plans = planStickyChunks([], exempted.clauses);
+    expect(plans).toHaveLength(2);
+  });
+
+  it("params: absent keeps the params as before; a valid list comes back as a fresh array", () => {
+    const withoutKey = validParams();
+    expect(withoutKey).not.toHaveProperty("platformCheckIps");
+    const ips = ["2600:1900:4000::1", "34.87.10.20", "8.8.8.8"];
+    const params = validParams({ platformCheckIps: ips });
+    expect(params.platformCheckIps).toEqual(ips);
+    expect(params.platformCheckIps).not.toBe(ips);
+    expect(validParams({ platformCheckIps: ["1.1.1.1"] }).platformCheckIps).toEqual(["1.1.1.1"]);
+  });
+
+  it("params: refuses every bad list with a clear reason", () => {
+    const refusals: Array<{ value: unknown; reason: RegExp }> = [
+      { value: [], reason: /array of 1-8 IPs/ },
+      { value: "34.87.10.20", reason: /array of 1-8 IPs/ },
+      { value: null, reason: /array of 1-8 IPs/ },
+      { value: Array.from({ length: 9 }, (_, index) => `34.87.10.${index + 10}`), reason: /array of 1-8 IPs/ },
+      { value: [3487], reason: /must be a string/ },
+      { value: [["34.87.10.20"]], reason: /must be a string/ },
+      // Not one canonical single address.
+      { value: ["34.87.10.020"], reason: /not one canonical IPv4/ },
+      { value: ["34.87.10.0/24"], reason: /not one canonical IPv4/ },
+      { value: ["34.87.10.20:443"], reason: /not one canonical IPv6/ },
+      { value: [" 34.87.10.20"], reason: /not one canonical IPv4/ },
+      { value: ["2600:1900:4000:0:0:0:0:1"], reason: /not one canonical IPv6/ },
+      { value: ["2600:1900:4000::A"], reason: /not one canonical IPv6/ },
+      { value: ["2600:1900:4000::1/128"], reason: /not one canonical IPv6/ },
+      { value: ["fe80::1%eth0"], reason: /not one canonical IPv6/ },
+      { value: ["example.com"], reason: /not one canonical IPv4/ },
+      // Not public.
+      { value: ["10.1.2.3"], reason: /not a public IPv4 address \(it is in 10\.0\.0\.0\/8\)/ },
+      { value: ["172.16.0.1"], reason: /not a public IPv4/ },
+      { value: ["192.168.1.1"], reason: /not a public IPv4/ },
+      { value: ["127.0.0.1"], reason: /not a public IPv4/ },
+      { value: ["169.254.169.254"], reason: /not a public IPv4/ },
+      { value: ["100.64.0.1"], reason: /100\.64\.0\.0\/10/ },
+      { value: ["100.127.255.254"], reason: /100\.64\.0\.0\/10/ },
+      { value: ["0.0.0.0"], reason: /not a public IPv4/ },
+      { value: ["192.0.2.7"], reason: /not a public IPv4/ },
+      { value: ["198.51.100.7"], reason: /not a public IPv4/ },
+      { value: ["203.0.113.7"], reason: /not a public IPv4/ },
+      { value: ["198.18.0.1"], reason: /not a public IPv4/ },
+      { value: ["224.0.0.1"], reason: /not a public IPv4/ },
+      { value: ["255.255.255.255"], reason: /not a public IPv4/ },
+      { value: ["::"], reason: /outside global unicast/ },
+      { value: ["::1"], reason: /outside global unicast/ },
+      { value: ["::ffff:34.87.10.20"], reason: /not one canonical IPv6|outside global unicast/ },
+      { value: ["fc00::1"], reason: /outside global unicast/ },
+      { value: ["fe80::1"], reason: /outside global unicast/ },
+      { value: ["ff02::1"], reason: /outside global unicast/ },
+      { value: ["2001:db8::1"], reason: /not a public IPv6 address \(it is in 2001:db8::\/32\)/ },
+      { value: ["2001::1"], reason: /not a public IPv6/ },
+      { value: ["2002:c000:204::1"], reason: /not a public IPv6/ },
+      { value: ["3fff::1"], reason: /not a public IPv6/ },
+      // Order: strictly ascending in code-unit order, no duplicate.
+      { value: ["34.87.10.20", "2600:1900:4000::1"], reason: /strictly ascending.*platformCheckIps\[1\]/ },
+      { value: ["8.8.8.8", "34.87.10.20"], reason: /strictly ascending/ },
+      { value: ["34.87.10.20", "34.87.10.20"], reason: /strictly ascending/ },
+    ];
+    for (const refusal of refusals) {
+      const verdict = validateWafEdgeSyncParams(rawParams({ platformCheckIps: refusal.value }));
+      if (verdict.ok) throw new Error(`accepted: ${JSON.stringify(refusal.value)}`);
+      expect(verdict.reason, JSON.stringify(refusal.value)).toMatch(refusal.reason);
+      expect(verdict.reason).toMatch(/platformCheckIps/);
+    }
+    // The key is top-level only: inside baseline it is an unknown key.
+    const baseline = rawParams().baseline as Record<string, unknown>;
+    expect(validateWafEdgeSyncParams(rawParams({ baseline: { ...baseline, platformCheckIps: ["34.87.10.20"] } })).ok).toBe(false);
+  });
+
+  it("actuation: adding the key rewrites our Under Attack chunk in place (one patch, nothing foreign)", async () => {
+    const challenge = [{ key: "ua1", hosts: ["a.example.com"], all: true, ips: [], uas: [] }];
+    const fake = new FakeCloudflare(baselineRulesInOrder()).install();
+    const first = await actuateWafEdgeSync(validParams({ challenge }), envWithToken());
+    if (!first.ok) throw new Error(`${first.code}: ${first.detail}`);
+    const chunkBefore = fake.customRules?.find((rule) => rule.description === "doubleyoup-edge-challenge:1");
+    expect(chunkBefore?.expression).toBe(`(lower(http.host) in {"a.example.com"} and ${STATIC_EXEMPTION})`);
+
+    const second = await actuateWafEdgeSync(validParams({ challenge, platformCheckIps: PLATFORM_IPS }), envWithToken());
+    if (!second.ok) throw new Error(`${second.code}: ${second.detail}`);
+    expect(second.foreign).toEqual([]);
+    expect(second.created).toEqual([]);
+    expect(second.deleted).toEqual([]);
+    expect(second.patched).toEqual(["doubleyoup-edge-challenge:1"]);
+    const chunkAfter = fake.customRules?.find((rule) => rule.description === "doubleyoup-edge-challenge:1");
+    expect(chunkAfter?.expression).toBe(`(lower(http.host) in {"a.example.com"} and ${STATIC_EXEMPTION}${PLATFORM_EXEMPTION})`);
+    expect(chunkAfter?.id).toBe(chunkBefore?.id);
   });
 });
 
