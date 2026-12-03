@@ -6,6 +6,12 @@
 DY_CLIENT_ID=""
 DY_CLIENT_SECRET=""
 
+# Onboarding proof (agency-orchestrator#79): POST /validate, GET /whoami and
+# POST /complete need `Authorization: Bearer <this>` (or a signed control-plane
+# job). At least 32 characters, e.g. `openssl rand -hex 32`. The operator types
+# it on the setup page for Check my setup.
+DY_SETUP_SECRET=""
+
 # Google Cloud service-account key — the ENTIRE downloaded JSON on one line
 GCP_SERVICE_ACCOUNT_KEY=""
 

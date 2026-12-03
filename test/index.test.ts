@@ -27,8 +27,10 @@ describe("GET / setup page", () => {
     expect(html).toContain("Check my setup");
     expect(html).toContain("/onboarding");
     expect(html).toContain("finish onboarding");
-    // The inline script wires the button to POST /validate.
-    expect(html).toContain('fetch("/validate", { method: "POST" })');
+    // The inline script wires the button to POST /validate, with the typed setup secret (#79).
+    expect(html).toContain('fetch("/validate", {');
+    expect(html).toContain('authorization: "Bearer " + setupSecret');
+    expect(html).toContain('id="setup-secret"');
     // No unresolved template-literal placeholders leaked into the output.
     expect(html).not.toContain("${");
     expect(html).not.toContain("undefined");
@@ -56,8 +58,18 @@ describe("existing endpoints still work", () => {
     expect(body).toEqual({ ok: true, service: "agency-orchestrator" });
   });
 
-  it("POST /validate returns each credential result (all not-configured here)", async () => {
-    const response = await worker.fetch(request("POST", "/validate"), baseEnv);
+  it("POST /validate with the setup secret returns each credential result (all not-configured here)", async () => {
+    const setupSecret = "0123456789abcdef0123456789abcdef";
+    // A NONCE_STORE stand-in whose onboarding rate window always has room.
+    const rateStore = {
+      idFromName: () => ({}),
+      get: () => ({ countRequest: async () => ({ allowed: true as const }) }),
+    } as unknown as Env["NONCE_STORE"];
+    const provenRequest = new Request("http://localhost/validate", {
+      method: "POST",
+      headers: { authorization: `Bearer ${setupSecret}` },
+    });
+    const response = await worker.fetch(provenRequest, { ...baseEnv, DY_SETUP_SECRET: setupSecret, NONCE_STORE: rateStore });
     expect(response.status).toBe(200);
 
     const body = (await response.json()) as {

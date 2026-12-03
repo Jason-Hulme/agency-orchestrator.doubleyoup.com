@@ -40,6 +40,13 @@ export interface Env {
   // (verification is impossible, so nothing is actuated).
   DY_SIGNING_PUBLIC_KEY?: string;
 
+  // agency-orchestrator#79: the agency operator's proof for POST /validate, GET /whoami and POST
+  // /complete. The operator chooses it (at least 32 characters, e.g. `openssl rand -hex 32`), sets it
+  // with `wrangler secret put DY_SETUP_SECRET` and types it on the setup page, which sends it as
+  // `Authorization: Bearer <secret>`. Unset or shorter => those routes accept only a signed
+  // control-plane job (src/onboarding-auth.ts).
+  DY_SETUP_SECRET?: string;
+
   // ── Agency service credentials (secrets) ──────────────────────────────────
   // Google Cloud service-account key — the entire downloaded JSON as one string.
   // Probed read-only by /validate (validators.ts::validateGCP), and used by the
