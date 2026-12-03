@@ -518,6 +518,10 @@ interface ExampleRequest {
   path: string;
   ip: string;
   userAgent: string;
+  /** hub#737: the raw query string, without `?`. Absent = none. */
+  query?: string;
+  /** hub#737: ip.src.country. Absent = unknown. */
+  country?: string;
 }
 
 /** Cloudflare's http.request.uri.path.extension: after the last dot of the last segment, lowercased. */
@@ -547,6 +551,22 @@ function hostTestMatches(hostTest: string, host: string): boolean {
  * a form it does not understand.
  */
 function clauseMatches(clause: string, request: ExampleRequest): boolean {
+  // hub#737: a country exemption ends an ip, User-Agent or query clause inside its parentheses.
+  const countryClause = /^(\(.*) and not ip\.src\.country in \{([^}]*)\}\)$/.exec(clause);
+  if (countryClause !== null) {
+    if (quotedValues(countryClause[2] as string).includes(request.country ?? "")) return false;
+    return clauseMatches(`${countryClause[1] as string})`, request);
+  }
+  // hub#737: a query alone, or a query AND-ed after an ip set or a User-Agent.
+  const queryOnlyClause = /^\(http\.request\.uri\.query contains "([^"]*)" and (.*)\)$/.exec(clause);
+  if (queryOnlyClause !== null) {
+    return (request.query ?? "").includes(queryOnlyClause[1] as string) && hostTestMatches(queryOnlyClause[2] as string, request.host);
+  }
+  const andQueryClause = /^\((.*?) and http\.request\.uri\.query contains "([^"]*)" and (.*)\)$/.exec(clause);
+  if (andQueryClause !== null) {
+    if (!(request.query ?? "").includes(andQueryClause[2] as string)) return false;
+    return clauseMatches(`(${andQueryClause[1] as string} and ${andQueryClause[3] as string})`, request);
+  }
   const ipClause = /^\(ip\.src in \{([^}]*)\} and (.*)\)$/.exec(clause);
   if (ipClause !== null) {
     return (ipClause[1] as string).split(" ").includes(request.ip) && hostTestMatches(ipClause[2] as string, request.host);
@@ -1266,6 +1286,190 @@ describe("waf-edge-sync: platformCheckIps (hub#709)", () => {
     const chunkAfter = fake.customRules?.find((rule) => rule.description === "doubleyoup-edge-challenge:1");
     expect(chunkAfter?.expression).toBe(`(lower(http.host) in {"a.example.com"} and ${STATIC_EXEMPTION}${PLATFORM_EXEMPTION})`);
     expect(chunkAfter?.id).toBe(chunkBefore?.id);
+  });
+});
+
+// ── query and country matchers (hub#737) ──────────────────────────────────────────────
+
+describe("waf-edge-sync: queries and countriesNotIn (hub#737)", () => {
+  const SITE_TEST = 'lower(http.host) in {"a.example.com"}';
+  const GLOBAL_TEST = 'not http.host in {"cell-x.example.com" "host.example.com"}';
+  const COUNTRY_EXEMPTION = ' and not ip.src.country in {"AU" "NZ"}';
+
+  it("renders each new clause form and combination canonically", () => {
+    const entries: EdgeClauseEntry[] = [
+      // A query alone, on one site.
+      { hosts: ["a.example.com"], ips: [], uas: [], queries: ["product-page=", "add-to-cart="], all: false },
+      // A User-Agent AND a query, on one site, sparing AU and NZ.
+      { hosts: ["a.example.com"], ips: [], uas: ["BadBot/1.0"], queries: ["add-to-cart="], countriesNotIn: ["AU", "NZ"], all: false },
+      // An ip set AND a query, global.
+      { hosts: [], ips: ["192.0.2.7"], uas: [], queries: ["s="], all: false },
+      // A User-Agent with a country exemption only, global.
+      { hosts: [], ips: [], uas: ["EvilCrawler/9"], countriesNotIn: ["NZ", "AU"], all: false },
+    ];
+    const built = buildEdgeClauses(entries, EXCLUDED_HOSTS);
+    expect(built).toEqual({
+      ok: true,
+      clauses: [
+        `(http.request.uri.query contains "add-to-cart=" and ${SITE_TEST})`,
+        `(http.request.uri.query contains "product-page=" and ${SITE_TEST})`,
+        `(http.user_agent contains "BadBot/1.0" and http.request.uri.query contains "add-to-cart=" and ${SITE_TEST}${COUNTRY_EXEMPTION})`,
+        `(http.user_agent contains "EvilCrawler/9" and ${GLOBAL_TEST}${COUNTRY_EXEMPTION})`,
+        `(ip.src in {192.0.2.7} and http.request.uri.query contains "s=" and ${GLOBAL_TEST})`,
+      ],
+    });
+    if (!built.ok) throw new Error(built.reason);
+    for (const clause of built.clauses) expect(isCanonicalEdgeClause(clause), clause).toBe(true);
+    const expression = joinChunkClauses(built.clauses);
+    expect(splitChunkExpression(expression)).toEqual(built.clauses);
+    expect(chunkClausesForPlanning(expression, built.clauses)).toEqual({ clauses: built.clauses, canonical: true });
+  });
+
+  it("a query with parentheses, braces and ` or ` stays inside its quoted string when a chunk is split", () => {
+    const built = buildEdgeClauses(
+      [{ hosts: ["a.example.com"], ips: [], uas: [], queries: ["a=(1) or {x}", "b=)"], all: false }],
+      EXCLUDED_HOSTS,
+    );
+    if (!built.ok) throw new Error(built.reason);
+    expect(built.clauses).toHaveLength(2);
+    expect(splitChunkExpression(joinChunkClauses(built.clauses))).toEqual(built.clauses);
+    for (const clause of built.clauses) expect(isCanonicalEdgeClause(clause), clause).toBe(true);
+  });
+
+  it("matches the right requests: host scope, global exclusion, UA AND query, and the country exemption", () => {
+    const built = buildEdgeClauses(
+      [
+        { hosts: ["a.example.com"], ips: [], uas: ["BadBot/1.0"], queries: ["add-to-cart="], countriesNotIn: ["AU"], all: false },
+        { hosts: [], ips: [], uas: [], queries: ["xdebug="], all: false },
+      ],
+      EXCLUDED_HOSTS,
+    );
+    if (!built.ok) throw new Error(built.reason);
+    const bot = { host: "a.example.com", path: "/shop/", ip: "203.0.113.5", userAgent: "BadBot/1.0", query: "add-to-cart=12", country: "BR" };
+    expect(anyClauseMatches(built.clauses, bot)).toBe(true);
+    expect(anyClauseMatches(built.clauses, { ...bot, host: "A.Example.COM" })).toBe(true);
+    // Host scope: another site of the zone is not touched.
+    expect(anyClauseMatches(built.clauses, { ...bot, host: "b.example.com" })).toBe(false);
+    // AND: a normal browser with the same query, or the bot without it, is not matched.
+    expect(anyClauseMatches(built.clauses, { ...bot, userAgent: "Mozilla/5.0 (example)" })).toBe(false);
+    expect(anyClauseMatches(built.clauses, { ...bot, query: "p=1" })).toBe(false);
+    // The country exemption spares AU only.
+    expect(anyClauseMatches(built.clauses, { ...bot, country: "AU" })).toBe(false);
+    // Global query ban: every host but the zone's infrastructure.
+    const debug = { ...bot, userAgent: "Mozilla/5.0 (example)", query: "xdebug=1" };
+    expect(anyClauseMatches(built.clauses, { ...debug, host: "shop.example.org" })).toBe(true);
+    expect(anyClauseMatches(built.clauses, { ...debug, host: "host.example.com" })).toBe(false);
+    expect(anyClauseMatches(built.clauses, { ...debug, host: "cell-x.example.com" })).toBe(false);
+  });
+
+  it("validates and keeps the new keys only when present; the old payload validates to the same bytes", () => {
+    const oldBlock = [{ key: "ban1", hosts: ["a.example.com"], ips: [], uas: ["BadBot/1.0"] }];
+    // In the validator's (unchanged) output key order, so the byte comparison is exact.
+    const oldChallenge = [{ key: "ban2", hosts: ["a.example.com"], ips: [], uas: [], all: true }];
+    const oldParams = validParams({ block: oldBlock, challenge: oldChallenge });
+    expect(JSON.stringify(oldParams.block)).toBe(JSON.stringify(oldBlock));
+    expect(JSON.stringify(oldParams.challenge)).toBe(JSON.stringify(oldChallenge));
+    expect(Object.keys(oldParams.block[0] as object)).toEqual(["key", "hosts", "ips", "uas"]);
+
+    const newParams = validParams({
+      block: [{ ...oldBlock[0], queries: ["add-to-cart="], countriesNotIn: ["AU", "NZ"] }],
+      challenge: [{ key: "ban3", hosts: [], ips: [], uas: [], queries: ["product-page="] }],
+    });
+    expect(newParams.block[0]).toEqual({ ...oldBlock[0], queries: ["add-to-cart="], countriesNotIn: ["AU", "NZ"] });
+    expect(newParams.challenge[0]).toEqual({ key: "ban3", hosts: [], ips: [], uas: [], queries: ["product-page="] });
+    // The longest allowed values pass.
+    const longest = validParams({
+      block: [
+        {
+          key: "ban1",
+          hosts: ["a.example.com"],
+          ips: [],
+          uas: [],
+          queries: Array.from({ length: 20 }, (_, index) => `${String(index).padStart(2, "0")}${"q".repeat(254)}`),
+        },
+      ],
+    });
+    expect(longest.block[0]?.queries).toHaveLength(20);
+  });
+
+  it("refuses a bad query or country value, refusing the whole job", () => {
+    const entry = (overrides: Record<string, unknown>) => ({ key: "a1", hosts: ["a.example.com"], ips: [], uas: ["BadBot/1.0"], ...overrides });
+    const bad: Array<[Record<string, unknown>, RegExp]> = [
+      [entry({ queries: ['a="b'] }), /must not contain/],
+      [entry({ queries: ["a=\\b"] }), /must not contain/],
+      [entry({ queries: ["a=\nb"] }), /printable ASCII/],
+      [entry({ queries: ["a=\tb"] }), /printable ASCII/],
+      [entry({ queries: ["a=\u00e9"] }), /printable ASCII/],
+      [entry({ queries: ["q".repeat(257)] }), /1-256/],
+      [entry({ queries: [""] }), /1-256/],
+      [entry({ queries: [5] }), /string/],
+      [entry({ queries: [] }), /when present/],
+      [entry({ queries: "add-to-cart=" }), /when present/],
+      [entry({ queries: ["a=", "a="] }), /.*/],
+      [entry({ queries: Array.from({ length: 21 }, (_, index) => `q${index}=`) }), /.*/],
+      [entry({ countriesNotIn: ["au"] }), /2 upper-case/],
+      [entry({ countriesNotIn: ["AUS"] }), /2 upper-case/],
+      [entry({ countriesNotIn: ["A1"] }), /2 upper-case/],
+      [entry({ countriesNotIn: ["NZ", "AU"] }), /strictly ascending/],
+      [entry({ countriesNotIn: ["AU", "AU"] }), /.*/],
+      [entry({ countriesNotIn: [] }), /when present/],
+      [entry({ countriesNotIn: Array.from({ length: 51 }, (_, index) => String.fromCharCode(65 + Math.floor(index / 26), 65 + (index % 26))) }), /.*/],
+      // countriesNotIn only narrows a ban: alone it is no ban.
+      [entry({ uas: [], countriesNotIn: ["AU"] }), /needs at least one/],
+    ];
+    for (const [badEntry, reason] of bad) {
+      for (const list of ["block", "challenge"]) {
+        const verdict = validateWafEdgeSyncParams(rawParams({ [list]: [entry({ key: "ok1" }), badEntry] }));
+        expect(verdict.ok, JSON.stringify(badEntry)).toBe(false);
+        if (!verdict.ok) expect(verdict.reason, JSON.stringify(badEntry)).toMatch(reason);
+      }
+    }
+    // Under Attack (`all`) takes no query and no country.
+    for (const extra of [{ queries: ["a="] }, { countriesNotIn: ["AU"] }]) {
+      const verdict = validateWafEdgeSyncParams(
+        rawParams({ challenge: [{ key: "a1", hosts: ["a.example.com"], all: true, ips: [], uas: [], ...extra }] }),
+      );
+      expect(verdict.ok).toBe(false);
+    }
+  });
+
+  it("counts the new clauses in the Pro cap: a payload that needs more than 20 rules is refused before any write", async () => {
+    // 10 User-Agents x 20 queries of ~250 characters = 200 clauses per entry, about 18 chunks each.
+    const userAgents = Array.from({ length: 10 }, (_, index) => `BadBot/${index}.0 (+https://bad.example)`);
+    const queries = Array.from({ length: 20 }, (_, index) => `${String(index).padStart(2, "0")}=${"q".repeat(240)}`);
+    const block = [
+      { key: "ban1", hosts: ["a.example.com"], ips: [], uas: userAgents, queries, countriesNotIn: ["AU"] },
+      { key: "ban2", hosts: ["b.example.com"], ips: [], uas: userAgents, queries },
+    ];
+    const fake = new FakeCloudflare(baselineRulesInOrder()).install();
+    const refused = await actuateWafEdgeSync(validParams({ block }), envWithToken());
+    expect(refused).toMatchObject({ ok: false, op: "waf-edge-sync", zone: ZONE, code: "capExceeded" });
+    expect(fake.writes).toEqual([]);
+
+    // The same entries without the query list fit: one User-Agent clause each, one chunk.
+    vi.restoreAllMocks();
+    const fits = new FakeCloudflare(baselineRulesInOrder()).install();
+    const withoutQueries = block.map((entry) => ({ key: entry.key, hosts: entry.hosts, ips: entry.ips, uas: entry.uas }));
+    const applied = await actuateWafEdgeSync(validParams({ block: withoutQueries }), envWithToken());
+    expect(applied.ok).toBe(true);
+    expect(writeLog(fits)).toEqual(["POST doubleyoup-edge-block:1"]);
+  });
+
+  it("writes a query and country chunk on a Pro zone, and a second identical run writes nothing", async () => {
+    const block = [{ key: "ban1", hosts: ["a.example.com"], ips: [], uas: ["BadBot/1.0"], queries: ["add-to-cart="], countriesNotIn: ["AU"] }];
+    const fake = new FakeCloudflare(baselineRulesInOrder()).install();
+    const first = await actuateWafEdgeSync(validParams({ block }), envWithToken());
+    expect(first.ok).toBe(true);
+    expect(writeLog(fake)).toEqual(["POST doubleyoup-edge-block:1"]);
+    expect(presentClauses(fake.customRules ?? [])).toEqual(
+      new Set([
+        `block|(http.user_agent contains "BadBot/1.0" and http.request.uri.query contains "add-to-cart=" and ${SITE_TEST} and not ip.src.country in {"AU"})`,
+      ]),
+    );
+    const writesAfterFirst = fake.writes.length;
+    const second = await actuateWafEdgeSync(validParams({ block }), envWithToken());
+    expect(second.ok).toBe(true);
+    expect(fake.writes.length).toBe(writesAfterFirst);
   });
 });
 

@@ -3242,16 +3242,22 @@ async function syncCustomRules(
   const xmlrpcEnabled = params.baseline.enabled && params.baseline.xmlrpc === "block";
   const xmlrpcRule = buildXmlrpcRule(xmlrpcEnabled);
 
+  // hub#737: queries and countriesNotIn become more clauses (or longer ones), so the chunk packing and
+  // both cap refusals below count them with no extra step.
   const blockEntries: EdgeClauseEntry[] = params.block.map((entry) => ({
     hosts: entry.hosts,
     ips: entry.ips,
     uas: entry.uas,
+    queries: entry.queries,
+    countriesNotIn: entry.countriesNotIn,
     all: false,
   }));
   const challengeEntries: EdgeClauseEntry[] = params.challenge.map((entry) => ({
     hosts: entry.hosts,
     ips: entry.ips,
     uas: entry.uas,
+    queries: entry.queries,
+    countriesNotIn: entry.countriesNotIn,
     all: entry.all === true,
   }));
   // hub#709: absent => [] => the `all` clauses render exactly as before the key existed.

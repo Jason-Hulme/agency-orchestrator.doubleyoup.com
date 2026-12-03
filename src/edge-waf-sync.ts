@@ -18,8 +18,16 @@
 // one text, and a later run finds the clause again by that text:
 //   site ip   (ip.src in {1.2.3.4 10.0.0.0/8} and lower(http.host) in {"a.example.com" "b.example.com"})
 //   site ua   (http.user_agent contains "BadBot/1.0" and lower(http.host) in {"a.example.com"})
+//   site query (http.request.uri.query contains "add-to-cart=" and lower(http.host) in {"a.example.com"})
+//   ua+query  (http.user_agent contains "BadBot/1.0" and http.request.uri.query contains "add-to-cart=" and lower(http.host) in {"a.example.com"})
+//   ip+query  (ip.src in {1.2.3.4} and http.request.uri.query contains "add-to-cart=" and lower(http.host) in {"a.example.com"})
+//   countries any ip, ua or query clause above may end with ` and not ip.src.country in {"AU" "NZ"}`
+//             inside its parentheses, so the ban spares visitors from those countries (hub#737)
 //   site all  (lower(http.host) in {"a.example.com"} and not http.request.uri.path.extension in {"css" ...})
 //   global    the host test becomes `not http.host in {<excludedHosts>}` (hosts: [] in the job)
+// A QUERY IN AN ENTRY WITH IPS OR USER-AGENTS IS AND-ED (hub#737): one clause per (IP set or User-Agent,
+// query) pair, so a shop's own visitors who send `add-to-cart=` with a normal browser are not caught by a
+// ban on one bot's User-Agent. Without IPs and User-Agents, each query is its own clause.
 // SITE HOST TESTS IGNORE CASE (Amendment A10). Cloudflare does not lowercase `http.host` (its docs
 // match "WWW.cloudflare.com" with `lower(http.host) == "www.cloudflare.com"`), and hosts in the job
 // are lowercase, so `lower()` keeps a mixed-case Host header from slipping past a site ban. The
@@ -167,6 +175,10 @@ export interface EdgeClauseEntry {
   ips: readonly string[];
   uas: readonly string[];
   all: boolean;
+  /** hub#737: query substrings. Absent or [] = none. With `ips` or `uas`, each clause needs both. */
+  queries?: readonly string[];
+  /** hub#737: country codes every clause of the entry spares. Absent or [] = none. */
+  countriesNotIn?: readonly string[];
 }
 
 export type EdgeClausesVerdict = { ok: true; clauses: string[] } | { ok: false; reason: string };
@@ -228,21 +240,57 @@ function platformCheckExemption(platformCheckIps: readonly string[]): string {
 }
 
 /**
+ * ` and not ip.src.country in {"AU" "NZ"}` — the country exemption of one ban (hub#737), or "" when the
+ * entry names no country (so the clause text is the same as before the key). Codes are sorted.
+ */
+function countryExemption(countriesNotIn: readonly string[] | undefined): string {
+  const sortedCountries = sortedUnique(countriesNotIn ?? []);
+  if (sortedCountries.length === 0) {
+    return "";
+  }
+  // The validator allows only [A-Z]{2}, so a code cannot leave its quoted string.
+  const quoted = sortedCountries.map((country) => `"${country}"`);
+  return ` and not ip.src.country in {${quoted.join(" ")}}`;
+}
+
+/**
  * The clause makers of one entry, each turning a host test into one clause: one for the IP set (when
- * there are IPs), one per User-Agent, and for `all` the host test minus static files (A9) and minus the
+ * there are IPs), one per User-Agent (or, with queries, one per User-Agent and query pair), one per
+ * query when there is no User-Agent, and for `all` the host test minus static files (A9) and minus the
  * platform's check IPs (hub#709). Splitting measures every clause through its maker, so the longer
- * `all` clause is counted with no extra step. Only `all` gets the IP exemption: an ip or User-Agent ban
- * names a client the platform's checks never are.
+ * `all` clause and the country exemption are counted with no extra step. Only `all` gets the IP
+ * exemption: an ip, User-Agent or query ban names a client the platform's checks never are.
  */
 function clauseMakersFor(entry: EdgeClauseEntry, platformCheckIps: readonly string[]): Array<(hostTest: string) => string> {
   const makers: Array<(hostTest: string) => string> = [];
-  const ips = sortedUnique(entry.ips);
-  if (ips.length > 0) {
-    makers.push((hostTest) => `(ip.src in {${ips.join(" ")}} and ${hostTest})`);
+  const countries = countryExemption(entry.countriesNotIn);
+  const queries = sortedUnique(entry.queries ?? []);
+  // The validator allows no `"` and no `\` in a User-Agent or a query, so neither can leave its quoted
+  // string. With no query, `queryTests` is [""], so an ip or User-Agent clause keeps its old text.
+  const queryTests: string[] = [];
+  for (const query of queries) {
+    queryTests.push(` and http.request.uri.query contains "${query}"`);
   }
-  for (const userAgent of sortedUnique(entry.uas)) {
-    // The validator allows no `"` and no `\` in a User-Agent, so it cannot leave the quoted string.
-    makers.push((hostTest) => `(http.user_agent contains "${userAgent}" and ${hostTest})`);
+  if (queryTests.length === 0) {
+    queryTests.push("");
+  }
+  const ips = sortedUnique(entry.ips);
+  const userAgents = sortedUnique(entry.uas);
+  if (ips.length > 0) {
+    for (const queryTest of queryTests) {
+      makers.push((hostTest) => `(ip.src in {${ips.join(" ")}}${queryTest} and ${hostTest}${countries})`);
+    }
+  }
+  for (const userAgent of userAgents) {
+    for (const queryTest of queryTests) {
+      makers.push((hostTest) => `(http.user_agent contains "${userAgent}"${queryTest} and ${hostTest}${countries})`);
+    }
+  }
+  // A query with no IP and no User-Agent is a ban of its own.
+  if (ips.length === 0 && userAgents.length === 0) {
+    for (const query of queries) {
+      makers.push((hostTest) => `(http.request.uri.query contains "${query}" and ${hostTest}${countries})`);
+    }
   }
   if (entry.all) {
     const checkExemption = platformCheckExemption(platformCheckIps);
@@ -305,7 +353,8 @@ export function buildEdgeClauses(
             ok: false,
             reason:
               `a global (hosts: []) clause would be ${clause.length} characters, over the ${maxLength}-character ` +
-              "chunk budget, and a negated host set cannot be split — shorten baseline.excludedHosts or the entry's IP list",
+              "chunk budget, and a negated host set cannot be split — shorten baseline.excludedHosts or the entry's IP, " +
+              "User-Agent, query or country list",
           };
         }
         clauses.add(clause);
@@ -327,7 +376,7 @@ export function buildEdgeClauses(
           ok: false,
           reason:
             `a clause would be over the ${maxLength}-character chunk budget even with one host — the entry's IP ` +
-            "list is too long for one clause",
+            "list (or its User-Agent, query and country lists) is too long for one clause",
         };
       }
       for (let start = 0; start < sortedHosts.length; start += groupSize) {
@@ -349,13 +398,23 @@ const GRAMMAR_HOST_TEST = `(?:${GRAMMAR_SITE_TEST}|${GRAMMAR_GLOBAL_TEST})`;
 const GRAMMAR_IP_SET = String.raw`\{[0-9a-f.:/]+(?: [0-9a-f.:/]+)*\}`;
 // Printable ASCII without `"` and `\` — the validator's User-Agent alphabet.
 const GRAMMAR_USER_AGENT = String.raw`"[\x20\x21\x23-\x5b\x5d-\x7e]+"`;
+// hub#737: a query has the same alphabet as a User-Agent.
+const GRAMMAR_QUERY = GRAMMAR_USER_AGENT;
+// hub#737: an ip or User-Agent clause may carry one query test after its matcher.
+const GRAMMAR_QUERY_TEST = String.raw`(?: and http\.request\.uri\.query contains ${GRAMMAR_QUERY})?`;
+// hub#737: an ip, User-Agent or query clause may end with a ban's country exemption.
+const GRAMMAR_COUNTRY_EXEMPTION = String.raw`(?: and not ip\.src\.country in \{"[A-Z]{2}"(?: "[A-Z]{2}")*\})?`;
 const GRAMMAR_STATIC_EXEMPTION = STATIC_FILE_EXEMPTION.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 // hub#709: an `all` clause may end with the platform check exemption. A chunk written with it, or
 // without it, is still ours, so a run that adds or drops the key rewrites the chunk in place.
 const GRAMMAR_PLATFORM_CHECK_EXEMPTION = String.raw`(?: and not ip\.src in ${GRAMMAR_IP_SET})?`;
 const EDGE_CLAUSE_GRAMMAR: readonly RegExp[] = [
-  new RegExp(String.raw`^\(ip\.src in ${GRAMMAR_IP_SET} and ${GRAMMAR_HOST_TEST}\)$`),
-  new RegExp(String.raw`^\(http\.user_agent contains ${GRAMMAR_USER_AGENT} and ${GRAMMAR_HOST_TEST}\)$`),
+  new RegExp(String.raw`^\(ip\.src in ${GRAMMAR_IP_SET}${GRAMMAR_QUERY_TEST} and ${GRAMMAR_HOST_TEST}${GRAMMAR_COUNTRY_EXEMPTION}\)$`),
+  new RegExp(
+    String.raw`^\(http\.user_agent contains ${GRAMMAR_USER_AGENT}${GRAMMAR_QUERY_TEST} and ` +
+      String.raw`${GRAMMAR_HOST_TEST}${GRAMMAR_COUNTRY_EXEMPTION}\)$`,
+  ),
+  new RegExp(String.raw`^\(http\.request\.uri\.query contains ${GRAMMAR_QUERY} and ${GRAMMAR_HOST_TEST}${GRAMMAR_COUNTRY_EXEMPTION}\)$`),
   new RegExp(String.raw`^\(${GRAMMAR_HOST_TEST} and ${GRAMMAR_STATIC_EXEMPTION}${GRAMMAR_PLATFORM_CHECK_EXEMPTION}\)$`),
 ];
 
