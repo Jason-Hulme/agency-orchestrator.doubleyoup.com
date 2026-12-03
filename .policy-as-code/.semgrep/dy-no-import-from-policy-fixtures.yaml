@@ -1,0 +1,28 @@
+# Security review of agency-orchestrator#80, finding: Worker code that imports from .policy-as-code/
+# pulls in fixture files that the policy scan skips.
+#
+# THE HAZARD. .semgrepignore skips .policy-as-code/ on purpose, because the rule fixtures there are
+# deliberately broken. Code imported from those files reaches the Worker bundle without any scan.
+#
+# WHAT IT MATCHES. An ES import or a require() whose module path contains .policy-as-code/, in src/ and
+# in the fixture file of this rule.
+rules:
+  - id: dy-no-import-from-policy-fixtures
+    message: >-
+      Worker code imports from .policy-as-code/. The files there are semgrep fixtures that the policy scan
+      skips on purpose, so code imported from them reaches the bundle without a scan. Move the code into src/.
+    severity: ERROR
+    languages: [typescript, javascript]
+    paths:
+      include:
+        - "/src/"
+        - "dy-no-import-from-policy-fixtures.ts"
+    patterns:
+      - pattern-either:
+          - pattern: import $NAME from "$SOURCE";
+          - pattern: import * as $NAME from "$SOURCE";
+          - pattern: require("$SOURCE")
+      - metavariable-regex:
+          metavariable: $SOURCE
+          # semgrep anchors the regex to the whole value, so the .* parts let it match anywhere in the path.
+          regex: .*\.policy-as-code/.*
