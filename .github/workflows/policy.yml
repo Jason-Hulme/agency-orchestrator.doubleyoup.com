@@ -96,8 +96,11 @@ jobs:
         with:
           python-version: "3.12"
 
-      - name: Install semgrep
-        run: python -m pip install --disable-pip-version-check semgrep==1.183.0
+      # Every package is pinned to its PyPI hashes, read from the GATE checkout (never the target), and
+      # only wheels are accepted, so no package build script runs (agency-orchestrator#80).
+      - name: Install semgrep (hash-pinned)
+        run: |
+          python -m pip install --disable-pip-version-check --require-hashes --only-binary=:all: -r gate/.github/semgrep-requirements.txt
 
       - name: Install conftest (pinned + checksum-verified)
         run: |

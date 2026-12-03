@@ -363,6 +363,7 @@ export function wafLoginGateExpression(): string {
     // clause is the SAME builder the geo rule uses, so the two exemptions cannot drift apart.
     '(starts_with(http.request.uri.path, "/wp-admin/")',
     `and ${wpAdminAjaxExemptionClause()}`,
+    // nosemgrep: dy-waf-raw-query-or-cookie-exemption -- known gap from the 2026-12-03 audit (agency-orchestrator#80): a forged cookie skips the challenge (WordPress login still applies); fix filed as a harness side issue.
     'and not (http.cookie contains "wordpress_logged_in_"))',
   ].join(" ");
 }

@@ -512,3 +512,99 @@ test_document_without_jobs_or_composite_runs_is_still_inert if {
 	some msg in msgs
 	contains(msg, "policy is inert")
 }
+
+# agency-orchestrator#80: workflow_run and issue_comment get the read-only token rule of pull_request_target.
+test_denies_workflow_run_with_a_write_token if {
+	writing := {
+		"true": {"workflow_run": {"workflows": ["CI"], "types": ["completed"]}},
+		"permissions": {"contents": "write"},
+		"jobs": {"report": {"steps": [{"run": "echo ok"}]}},
+	}
+	msgs := deny with input as writing
+	some msg in msgs
+	contains(msg, "the workflow_run trigger")
+	contains(msg, "read-only token")
+}
+
+test_denies_issue_comment_with_a_write_scope_in_a_job if {
+	writing := {
+		"on": ["issue_comment"],
+		"permissions": {"contents": "read"},
+		"jobs": {"reply": {"permissions": {"pull-requests": "write"}, "steps": [{"run": "echo ok"}]}},
+	}
+	msgs := deny with input as writing
+	some msg in msgs
+	contains(msg, "the issue_comment trigger")
+}
+
+test_allows_workflow_run_and_issue_comment_with_a_read_only_token if {
+	count(deny) == 0 with input as {
+		"true": {"workflow_run": {"workflows": ["CI"]}, "issue_comment": {"types": ["created"]}},
+		"permissions": {"contents": "read", "actions": "read"},
+		"jobs": {"report": {"steps": [{"run": "echo ok"}]}},
+	}
+}
+
+# agency-orchestrator#80: a composite action's `runs.steps[].run` is read like a workflow's `run:`.
+test_denies_github_event_in_a_composite_action_run_script if {
+	msgs := deny with input as {"runs": {"using": "composite", "steps": [{
+		"shell": "bash",
+		"run": "echo ${{ github.event.pull_request.title }}",
+	}]}}
+	some msg in msgs
+	contains(msg, "Composite action")
+	contains(msg, "shell-injection sink")
+}
+
+test_allows_a_composite_action_run_script_that_reads_env if {
+	count(deny) == 0 with input as {"runs": {"using": "composite", "steps": [{
+		"shell": "bash",
+		"env": {"TITLE": "${{ github.event.pull_request.title }}"},
+		"run": "echo \"$TITLE\"",
+	}]}}
+}
+
+# agency-orchestrator#80: an actions/github-script `with.script` is read with the same allowlist.
+test_denies_github_event_in_a_github_script_step if {
+	msgs := deny with input as {"jobs": {"comment": {
+		"permissions": {"contents": "read"},
+		"steps": [{
+			"uses": "actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea",
+			"with": {"script": "core.info('${{ toJSON(github) }}')"},
+		}],
+	}}}
+	some msg in msgs
+	contains(msg, "github-script `script:`")
+	contains(msg, "JavaScript-injection sink")
+}
+
+test_denies_github_event_in_a_composite_action_github_script_step if {
+	msgs := deny with input as {"runs": {"using": "composite", "steps": [{
+		"uses": "actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea",
+		"with": {"script": "const title = '${{ github.event.issue.title }}'"},
+	}]}}
+	some msg in msgs
+	contains(msg, "Composite action")
+	contains(msg, "github-script")
+}
+
+test_allows_a_github_script_step_that_reads_process_env if {
+	count(deny) == 0 with input as {"jobs": {"comment": {
+		"permissions": {"contents": "read"},
+		"steps": [{
+			"uses": "actions/github-script@60a0d83039c74a4aee543508d2ffcb1c3799cdea",
+			"env": {"TITLE": "${{ github.event.issue.title }}"},
+			"with": {"script": "core.info(process.env.TITLE + ' ${{ github.sha }}')"},
+		}],
+	}}}
+}
+
+test_ignores_a_script_input_of_another_action if {
+	count(deny) == 0 with input as {"jobs": {"build": {
+		"permissions": {"contents": "read"},
+		"steps": [{
+			"uses": "example/other-action@60a0d83039c74a4aee543508d2ffcb1c3799cdea",
+			"with": {"script": "${{ github.event.issue.title }}"},
+		}],
+	}}}
+}

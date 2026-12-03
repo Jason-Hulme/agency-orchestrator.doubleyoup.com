@@ -303,9 +303,11 @@ function edgeCacheExpression(hostSuffix: string, zone: string): string {
     clauses.push(`not starts_with(http.request.uri.path, "${pathPrefix}")`);
   }
   for (const queryFragment of EDGE_CACHE_EXCLUDED_QUERY_FRAGMENTS) {
+    // nosemgrep: dy-waf-raw-query-or-cookie-exemption -- a cache EXCLUSION, not a ban: the cache key is the full URL, so a page cached under an encoded query is served only for that same URL, and personal pages stay out through the cookie exclusion below.
     clauses.push(`not http.request.uri.query contains "${queryFragment}"`);
   }
   for (const cookieFragment of EDGE_CACHE_PERSONAL_COOKIE_FRAGMENTS) {
+    // nosemgrep: dy-waf-raw-query-or-cookie-exemption -- a cache EXCLUSION: a forged cookie only costs a cache miss, and a real personal cookie must never be served from cache.
     clauses.push(`not http.cookie contains "${cookieFragment}"`);
   }
   return clauses.join(" and ");

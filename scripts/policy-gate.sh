@@ -49,6 +49,31 @@ WORST_STATUS=0
 echo "--- semgrep rule tests (gate rules)"
 semgrep test "$GATE_SEMGREP_RULES" || WORST_STATUS=1
 
+# A folder entry in the ignore list (node_modules/, dist/, ...) skips every file under a folder of that
+# name at any depth. Those folders hold only installed or built files, never tracked ones, so a file in
+# the target under such a folder is a file the scan would silently skip: fail on it
+# (agency-orchestrator#80). The target is a fresh checkout and nothing is installed or built in it, so
+# every file in it is tracked; `find` works without a .git folder, which the self-test's copies lack.
+echo "--- no file under a folder that the gate's ignore list skips"
+while IFS= read -r ignore_line; do
+  case "$ignore_line" in
+    ''|'#'*) continue ;;
+    */) ;;
+    *) continue ;;
+  esac
+  ignored_folder_name=${ignore_line%/}
+  # .git/ holds git's own data, never a tracked file.
+  if [ "$ignored_folder_name" = ".git" ]; then
+    continue
+  fi
+  hidden_files=$(find "$TARGET_ROOT" -path "$TARGET_ROOT/.git" -prune -o -type d -name "$ignored_folder_name" -exec find {} -type f \; | head -n 5)
+  if [ -n "$hidden_files" ]; then
+    echo "Files under an ignored folder ($ignore_line), which semgrep would not scan:" >&2
+    echo "$hidden_files" >&2
+    WORST_STATUS=1
+  fi
+done < "$GATE_ROOT/.semgrepignore"
+
 # The scan reads the GATE's ignore list only. semgrep reads every .semgrepignore under the project root
 # (nested ones too), so each one in the target is removed, then the gate's is put at the target's root.
 echo "--- semgrep scan (gate rules and gate ignore list, against the target)"
@@ -56,7 +81,10 @@ find "$TARGET_ROOT" -name .semgrepignore -exec rm -f -- {} +
 cp -- "$GATE_ROOT/.semgrepignore" "$TARGET_ROOT/.semgrepignore"
 # --timeout 0 and --max-target-bytes 0: a per-file timeout, or a file over semgrep's 1 MB default, skips
 # that file and still exits 0, which would let a violation through a gate that looks green.
-(cd "$TARGET_ROOT" && semgrep scan --config "$GATE_SEMGREP_RULES" --error --metrics=off --timeout 0 --max-target-bytes 0) || WORST_STATUS=1
+# --no-git-ignore: in a git folder, semgrep also skips the untracked files that the target's own
+# .gitignore names, and a PR can edit that file. The gate's .semgrepignore is the only ignore list
+# (agency-orchestrator#80).
+(cd "$TARGET_ROOT" && semgrep scan --config "$GATE_SEMGREP_RULES" --error --metrics=off --timeout 0 --max-target-bytes 0 --no-git-ignore) || WORST_STATUS=1
 
 # conftest reads a conftest.toml from its working directory, so it runs from the gate root.
 echo "--- conftest policy unit tests (gate policies)"

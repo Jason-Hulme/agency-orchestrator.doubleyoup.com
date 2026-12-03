@@ -81,3 +81,24 @@ jobs:
           # ok: dy-gha-github-script-injection
           script: |
             console.log(process.env.TITLE)
+
+      # GitHub reads context and action names without regard to case (agency-orchestrator#80).
+      # ruleid: dy-gha-run-shell-injection
+      - run: echo "${{ GITHUB.EVENT.pull_request.title }}"
+
+      # ruleid: dy-gha-run-shell-injection
+      - run: echo "${{ Github.Head_Ref }}"
+
+      - uses: Actions/Github-Script@60a0d83039c74a4aee543508d2ffcb1c3799cdea # v7
+        with:
+          # ruleid: dy-gha-github-script-injection
+          script: |
+            console.log("${{ GitHub.Event.issue.title }}")
+
+      - uses: Actions/Checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          # ruleid: dy-gha-target-code-checkout
+          ref: ${{ GITHUB.EVENT.PULL_REQUEST.HEAD.SHA }}
+
+      # ok: dy-gha-run-shell-injection
+      - run: echo "${{ GITHUB.SHA }}"

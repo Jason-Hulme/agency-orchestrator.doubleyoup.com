@@ -27,6 +27,16 @@ const grantCommand = "gcloud projects add-iam-policy-binding dy-agency --member=
 // ruleid: dy-no-gcloud-or-iam-grant-in-service-code
 const grantIap = `setIamPolicy adding roles/iap.tunnelResourceAccessor for ${member}`;
 
+// The REST form of a grant, as a template literal and as a concatenation (agency-orchestrator#80).
+// ruleid: dy-no-gcloud-or-iam-grant-in-service-code
+const grantUrl = `https://cloudresourcemanager.googleapis.com/v1/projects/${project}:setIamPolicy`;
+
+async function grantOnInstance(project: string, zone: string, instance: string): Promise<Response> {
+  const base = `https://compute.googleapis.com/compute/v1/projects/${project}/zones/${zone}/instances/${instance}`;
+  // ruleid: dy-no-gcloud-or-iam-grant-in-service-code
+  return fetch(base + ":setIamPolicy", { method: "POST" });
+}
+
 // ── Deliberately quiet ──────────────────────────────────────────────────────────────────────
 
 // A role named in a diagnostic that asks the AGENCY to grant it on the AGENCY's own project.
@@ -40,6 +50,10 @@ const missingPermission = `the service account is missing ${count} permission(s)
 // The GCP REST API the Worker actually calls. Not the CLI, not an SSH session.
 // ok: dy-no-gcloud-or-iam-grant-in-service-code
 const computeApi = "https://compute.googleapis.com/compute/v1/projects";
+
+// Reading a policy or testing a permission grants nothing.
+// ok: dy-no-gcloud-or-iam-grant-in-service-code
+const readPolicyUrl = `https://cloudresourcemanager.googleapis.com/v1/projects/${project}:getIamPolicy`;
 
 // The sanctioned path: a Worker op name.
 // ok: dy-no-gcloud-or-iam-grant-in-service-code
