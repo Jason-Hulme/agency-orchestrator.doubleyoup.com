@@ -385,6 +385,7 @@ async function readBody(request: Request): Promise<{ ok: true; text: string } | 
   if (Number.isFinite(declaredLength) && declaredLength > MAX_BODY_BYTES) {
     return { ok: false };
   }
+  // nosemgrep: dy-uncapped-request-body -- known gap from the 2026-12-03 audit (agency-orchestrator#80): content-length is checked, a chunked body is not; stream-cap fix: Jason-Hulme/doubleyoup#758.
   const text = await request.text();
   if (new TextEncoder().encode(text).byteLength > MAX_BODY_BYTES) {
     return { ok: false };

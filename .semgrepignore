@@ -2,16 +2,39 @@
 #
 # A .semgrepignore file REPLACES semgrep's built-in default list, so the common
 # entries are repeated here on purpose.
+#
+# Every folder entry below holds files that are never tracked in git. The policy gate
+# (scripts/policy-gate.sh) fails when a tracked file sits under one of these folders, so
+# no folder here can become a hiding place for code (agency-orchestrator#80).
 
 # Dependencies and build output
 node_modules/
 dist/
 build/
+coverage/
 .wrangler/
 
-# Policy-as-code sources, including semgrep's deliberately-broken test fixtures.
-# `semgrep test` runs the fixtures; `semgrep scan` must not report them as violations.
-.policy-as-code/
+# Semgrep's deliberately-broken test fixtures, by full path. `semgrep test` runs them;
+# `semgrep scan` must not report them as violations. They are listed one by one, not as
+# the .policy-as-code/ folder, so any other file added there is still scanned
+# (agency-orchestrator#80). A path with a slash in it is anchored at the repo root, so
+# a file of the same name elsewhere is still scanned. Add a new fixture here.
+.policy-as-code/.semgrep/dy-derived-slot-name.ts
+.policy-as-code/.semgrep/dy-no-import-from-policy-fixtures.ts
+.policy-as-code/.semgrep/dy-github-actions.test.yaml
+.policy-as-code/.semgrep/dy-public-route-allowlist.ts
+.policy-as-code/.semgrep/dy-ssh-hostkey-check-off.sh
+.policy-as-code/.semgrep/dy-uncapped-request-body.ts
+.policy-as-code/.semgrep/dy-waf-raw-query-or-cookie-exemption.ts
+.policy-as-code/.semgrep/gcp-metadata-key-allowlist.ts
+.policy-as-code/.semgrep/gcp-metadata-placeholder-allowlist.ts
+.policy-as-code/.semgrep/gcp-placeholder-value-echo-allowlist.ts
+.policy-as-code/.semgrep/no-gcloud-or-iam-grant.js
+.policy-as-code/.semgrep/no-gcloud-or-iam-grant.ts
+
+# A rule file whose own message and comments quote the text the rule forbids (the generic
+# matcher reads every *.yml/*.yaml). The other rule files have no finding and are scanned.
+.policy-as-code/.semgrep/dy-ssh-hostkey-check-off.yaml
 
 # Lockfile
 package-lock.json

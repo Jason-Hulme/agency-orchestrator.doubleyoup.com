@@ -152,7 +152,12 @@ describe("session gate under workerd", () => {
   });
 });
 
-describe("SessionGateMinter over workerd RPC", () => {
+// An RPC call into the entrypoint loads the Worker's whole main module in workerd. A test here took 1.3-4.5 s
+// on an idle box and more than 5 s under full `npm test` load, so the 5 s default failed now and then
+// (hub#720). The answers do not change; only the time limit is raised.
+const MINTER_RPC_TEST_TIMEOUT_MS = 30_000;
+
+describe("SessionGateMinter over workerd RPC", { timeout: MINTER_RPC_TEST_TIMEOUT_MS }, () => {
   it("refuses an audience that is not one of this project's session URLs", async () => {
     expect(await minterBinding.mintIdToken("https://evil.example")).toEqual({ ok: false, reason: "audience-refused" });
     expect(await minterBinding.mintIdToken(`https://term-x${RUN_URL_SUFFIX}/`)).toEqual({ ok: false, reason: "audience-refused" });

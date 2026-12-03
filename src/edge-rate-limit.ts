@@ -167,6 +167,7 @@ function quotedSortedSet(values: readonly string[]): string {
 
 /** True when the raw query string carries the argument `name` (first, or after an `&`). */
 function queryArgumentTest(name: string): string {
+  // nosemgrep: dy-waf-raw-query-or-cookie-exemption -- known gap from the 2026-12-03 audit (agency-orchestrator#80): a percent-encoded argument name is not counted; fix (uri.args): Jason-Hulme/doubleyoup#759.
   return `(starts_with(http.request.uri.query, "${name}=") or http.request.uri.query contains "&${name}=")`;
 }
 

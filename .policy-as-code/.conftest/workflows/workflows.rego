@@ -158,10 +158,17 @@ workflow_names_a_secret if {
 	object.get(job, "secrets", "") == "inherit"
 }
 
+# workflow_run and issue_comment share the danger of pull_request_target (agency-orchestrator#80,
+# 2026-12-03 security audit): each runs the default branch's workflow with the base repository's token,
+# on an event that someone outside the repository can start (a fork's CI run finishing, a comment on a
+# pull request). A write token there is a write token handed to that outsider's input.
+privileged_triggers := {"pull_request_target", "workflow_run", "issue_comment"}
+
 deny contains msg if {
-	"pull_request_target" in trigger_names
+	some trigger in privileged_triggers
+	trigger in trigger_names
 	not workflow_token_is_read_only
-	msg := "Workflow: the pull_request_target trigger runs with the base repository's token on a pull request's event. It is allowed only with a read-only token: declare workflow-level `permissions:` with every value read or none, and give no job a write scope."
+	msg := sprintf("Workflow: the %s trigger runs with the base repository's token on an event that an outside contributor can start. It is allowed only with a read-only token: declare workflow-level `permissions:` with every value read or none, and give no job a write scope.", [trigger])
 }
 
 deny contains msg if {
@@ -177,11 +184,49 @@ deny contains msg if {
 	msg := sprintf("Workflow job %q declares no `permissions:`, so it inherits the repository default token scopes rather than the minimum it needs. deploy.yml's own job declares contents:read + id-token:write — match that shape.", [job_name])
 }
 
+# Every step that runs code, named for the message: a workflow job's steps, and the steps of a local
+# composite action (`runs.steps`, agency-orchestrator#80). A composite action runs with its caller's
+# token, so an injection there is the same sink as one in the workflow.
+located_steps contains [location, step] if {
+	some job_name, job in object.get(input, "jobs", {})
+	some step in object.get(job, "steps", [])
+	location := sprintf("Workflow job %q", [job_name])
+}
+
+located_steps contains [location, step] if {
+	is_composite_action
+	some step in object.get(input.runs, "steps", [])
+	location := "Composite action"
+}
+
+# The script text of a step: its `run:` shell script, and the `with.script` JavaScript of an
+# actions/github-script step (agency-orchestrator#80). Both are pasted together with their ${{ }} values
+# before they run.
+is_github_script_step(step) if {
+	startswith(lower(object.get(step, "uses", "")), "actions/github-script@")
+}
+
+located_scripts contains [location, kind, advice, script] if {
+	some [location, step] in located_steps
+	script := step.run
+	is_string(script)
+	kind := "`run:` script"
+	advice := "shell-injection sink: pass the value through `env:` and reference it as a shell variable instead"
+}
+
+located_scripts contains [location, kind, advice, script] if {
+	some [location, step] in located_steps
+	is_github_script_step(step)
+	script := object.get(step, "with", {}).script
+	is_string(script)
+	kind := "actions/github-script `script:`"
+	advice := "JavaScript-injection sink: pass the value through `env:` and read it as process.env.NAME instead"
+}
+
 deny contains msg if {
-	some job_name, job in input.jobs
-	some step in job.steps
-	script_reads_unsafe_github_context(step.run)
-	msg := sprintf("Workflow job %q has a `run:` script whose ${{ }} expression reads the github context beyond a short allowlist of safe properties (sha, repository, run_id, actor, ...). github.event, github.head_ref, github.ref_name, toJSON(github) and github[...] can carry text a contributor wrote, so this is a shell-injection sink: pass the value through `env:` and reference it as a shell variable instead.", [job_name])
+	some [location, kind, advice, script] in located_scripts
+	script_reads_unsafe_github_context(script)
+	msg := sprintf("%s has a %s whose ${{ }} expression reads the github context beyond a short allowlist of safe properties (sha, repository, run_id, actor, ...). github.event, github.head_ref, github.ref_name, toJSON(github) and github[...] can carry text a contributor wrote, so this is a %s.", [location, kind, advice])
 }
 
 # GCP auth here is keyless Workload Identity Federation (deploy.yml, docs/DEPLOY-ON-MERGE.md).

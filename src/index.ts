@@ -225,6 +225,7 @@ async function handleComplete(env: Env): Promise<Response> {
 async function handleActuate(request: Request, env: Env): Promise<Response> {
   let payload: unknown;
   try {
+    // nosemgrep: dy-uncapped-request-body -- known gap from the 2026-12-03 audit (agency-orchestrator#80); stream-cap fix: Jason-Hulme/doubleyoup#758.
     payload = await request.json();
   } catch {
     return json({ ok: false, error: "body must be JSON" }, 400);
@@ -293,12 +294,15 @@ const MEDIA_ROUTE_PREFIX = "/media/";
 
 // The onboarding routes that need a proof (src/onboarding-auth.ts).
 function isOnboardingRoute(method: string, path: string): boolean {
+  // nosemgrep: dy-public-route-allowlist -- agency-orchestrator#79: gateOnboardingRequest (proof + rate limit) runs before the handler.
   if (method === "POST" && path === "/validate") {
     return true;
   }
+  // nosemgrep: dy-public-route-allowlist -- agency-orchestrator#79: gateOnboardingRequest (proof + rate limit) runs before the handler.
   if (method === "GET" && path === "/whoami") {
     return true;
   }
+  // nosemgrep: dy-public-route-allowlist -- agency-orchestrator#79: gateOnboardingRequest (proof + rate limit) runs before the handler.
   if (method === "POST" && path === "/complete") {
     return true;
   }
@@ -324,9 +328,11 @@ export default {
       if (!gate.ok) {
         return gate.response;
       }
+      // nosemgrep: dy-public-route-allowlist -- inside the isOnboardingRoute branch, after the agency-orchestrator#79 gate.
       if (path === "/validate") {
         return handleValidate(env);
       }
+      // nosemgrep: dy-public-route-allowlist -- inside the isOnboardingRoute branch, after the agency-orchestrator#79 gate.
       if (path === "/whoami") {
         return handleWhoami(env);
       }

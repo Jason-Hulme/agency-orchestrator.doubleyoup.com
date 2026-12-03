@@ -1,0 +1,47 @@
+# An incoming request body is read through a byte cap (agency-orchestrator#80, from the 2026-12-03
+# security audit).
+#
+# WHY. Request.json(), .text(), .arrayBuffer(), .formData() and .blob() buffer the WHOLE body before
+# they return. A Worker route is public, so a caller picks the size: up to the platform's request limit
+# (100 MB on most Cloudflare plans), against a Worker isolate with 128 MB of memory. A size check after
+# the read is too late; the memory is already spent. readBodyCapped (src/actuate.ts) streams the body
+# and stops at the cap: `readBodyCapped(new Response(request.body), MAX_BYTES)`, as
+# src/media-site-api.ts does.
+#
+# WHAT IS MATCHED. Those five calls on a parameter typed `Request`. A `Response` (an answer from an API
+# the Worker called) is not matched: its size is a separate question and the audit did not raise it.
+#
+# ERROR: a new uncapped read must fail CI. Three routes read their body whole on the day the rule landed
+# (/actuate, /enroll-host and the Drive broker's token route). Each carries a `nosemgrep` that cites the
+# open fix issue Jason-Hulme/doubleyoup#758; the fix PR removes them.
+rules:
+  - id: dy-uncapped-request-body
+    message: >-
+      This reads a whole incoming request body into memory before any size check. The route is public, so
+      the caller chooses the size. Stream it through a cap instead: `readBodyCapped(new
+      Response(request.body), MAX_BYTES)` from src/actuate.ts (see readJsonBody in
+      src/media-site-api.ts).
+    severity: ERROR
+    languages: [typescript]
+    paths:
+      include:
+        - "/src/"
+        - "dy-uncapped-request-body.ts"
+      exclude:
+        - "*.test.ts"
+    patterns:
+      - pattern-either:
+          - pattern-inside: |
+              function $FUNCTION(..., $REQUEST: Request, ...) { ... }
+          - pattern-inside: |
+              (..., $REQUEST: Request, ...) => { ... }
+          - pattern-inside: |
+              (..., $REQUEST: Request, ...) => $BODY
+          - pattern-inside: |
+              $METHOD(..., $REQUEST: Request, ...) { ... }
+      - pattern-either:
+          - pattern: $REQUEST.json()
+          - pattern: $REQUEST.text()
+          - pattern: $REQUEST.arrayBuffer()
+          - pattern: $REQUEST.formData()
+          - pattern: $REQUEST.blob()

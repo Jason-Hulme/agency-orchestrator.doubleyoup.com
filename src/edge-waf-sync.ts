@@ -269,6 +269,7 @@ function clauseMakersFor(entry: EdgeClauseEntry, platformCheckIps: readonly stri
   // string. With no query, `queryTests` is [""], so an ip or User-Agent clause keeps its old text.
   const queryTests: string[] = [];
   for (const query of queries) {
+    // nosemgrep: dy-waf-raw-query-or-cookie-exemption -- known gap from the 2026-12-03 audit (agency-orchestrator#80): a percent-encoded query skips the ban; fix (uri.args): Jason-Hulme/doubleyoup#759.
     queryTests.push(` and http.request.uri.query contains "${query}"`);
   }
   if (queryTests.length === 0) {
@@ -289,6 +290,7 @@ function clauseMakersFor(entry: EdgeClauseEntry, platformCheckIps: readonly stri
   // A query with no IP and no User-Agent is a ban of its own.
   if (ips.length === 0 && userAgents.length === 0) {
     for (const query of queries) {
+      // nosemgrep: dy-waf-raw-query-or-cookie-exemption -- known gap from the 2026-12-03 audit (agency-orchestrator#80): a percent-encoded query skips the ban; fix (uri.args): Jason-Hulme/doubleyoup#759.
       makers.push((hostTest) => `(http.request.uri.query contains "${query}" and ${hostTest}${countries})`);
     }
   }
