@@ -21,6 +21,11 @@ rules:
       - pattern-either:
           - pattern: import $NAME from "$SOURCE";
           - pattern: import * as $NAME from "$SOURCE";
+          - pattern: import {$...NAMES} from "$SOURCE";
+          - pattern: import "$SOURCE";
+          - pattern: export {$...NAMES} from "$SOURCE";
+          - pattern: export * from "$SOURCE";
+          - pattern: import("$SOURCE")
           - pattern: require("$SOURCE")
       - metavariable-regex:
           metavariable: $SOURCE
