@@ -44,8 +44,11 @@
 //   POST /enroll-host — hub#476: the installer trades the agency's one-time HOST_ENROLL_CODE and the
 //                     cell's enrol facts for the bootstrap material (src/enroll-host.ts).
 //
-// NOTE on inbound auth: /validate and /complete are Phase-1 endpoints the agency
-// triggers themselves, so they are intentionally open. /actuate is the Direction-B
+// NOTE on inbound auth: /validate, /whoami and /complete are not open (agency-orchestrator#79).
+// Each request must carry the agency's setup secret (DY_SETUP_SECRET, typed on the setup page)
+// or a signed control-plane job, and all three share one per-Worker rate limit — see
+// src/onboarding-auth.ts. A caller without proof gets 401 before any outbound call (no probe, no
+// S3 write, no identifier in the answer). /actuate is the Direction-B
 // (platform → Worker) surface: it is NOT open — every request must carry a valid
 // ed25519 signature over the canonical job, verified with the agency's own public key
 // (DY_SIGNING_PUBLIC_KEY). An unverified request actuates NOTHING. /media/* is not open
@@ -63,6 +66,7 @@ import { nonceExpiresAtMs } from "./nonce-store.js";
 import { handleMediaSiteRequest, isMediaSiteAction } from "./media-site-api.js";
 import { mintSessionGateIdToken, type SessionGateMintResult } from "./session-gate/minter.js";
 import { ENROLL_HOST_PATH, handleEnrollHostPage, handleEnrollHostPost } from "./enroll-host.js";
+import { gateOnboardingRequest } from "./onboarding-auth.js";
 
 // Re-exported so wrangler can bind the Durable Object class declared in wrangler.toml. The
 // DO must be an export of the configured `main` worker script.
@@ -287,6 +291,20 @@ async function handleActuate(request: Request, env: Env): Promise<Response> {
 
 const MEDIA_ROUTE_PREFIX = "/media/";
 
+// The onboarding routes that need a proof (src/onboarding-auth.ts).
+function isOnboardingRoute(method: string, path: string): boolean {
+  if (method === "POST" && path === "/validate") {
+    return true;
+  }
+  if (method === "GET" && path === "/whoami") {
+    return true;
+  }
+  if (method === "POST" && path === "/complete") {
+    return true;
+  }
+  return false;
+}
+
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
@@ -300,13 +318,18 @@ export default {
     if (method === "GET" && path === "/health") {
       return json({ ok: true, service: "agency-orchestrator" });
     }
-    if (method === "POST" && path === "/validate") {
-      return handleValidate(env);
-    }
-    if (method === "GET" && path === "/whoami") {
-      return handleWhoami(env);
-    }
-    if (method === "POST" && path === "/complete") {
+    if (isOnboardingRoute(method, path)) {
+      // agency-orchestrator#79: proof and rate limit BEFORE the handler makes any outbound call.
+      const gate = await gateOnboardingRequest(request, env);
+      if (!gate.ok) {
+        return gate.response;
+      }
+      if (path === "/validate") {
+        return handleValidate(env);
+      }
+      if (path === "/whoami") {
+        return handleWhoami(env);
+      }
       return handleComplete(env);
     }
     if (method === "POST" && path === "/actuate") {

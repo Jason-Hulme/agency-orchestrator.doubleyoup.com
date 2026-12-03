@@ -31,6 +31,7 @@ function escapeHtml(value: string): string {
 const INLINE_SCRIPT = `
 (function () {
   var button = document.getElementById("check-button");
+  var secretInput = document.getElementById("setup-secret");
   var resultsPanel = document.getElementById("results");
   var overallLine = document.getElementById("overall");
 
@@ -81,7 +82,28 @@ const INLINE_SCRIPT = `
     overallLine.className = "overall";
 
     try {
-      var response = await fetch("/validate", { method: "POST" });
+      // agency-orchestrator#79: /validate answers only a caller with proof. The operator types the
+      // DY_SETUP_SECRET value here; it is sent in a header and never stored by this page.
+      var setupSecret = secretInput.value.trim();
+      if (!setupSecret) {
+        overallLine.textContent = "Enter your setup secret (DY_SETUP_SECRET) first.";
+        overallLine.className = "overall overall-bad";
+        return;
+      }
+      var response = await fetch("/validate", {
+        method: "POST",
+        headers: { authorization: "Bearer " + setupSecret }
+      });
+      if (response.status === 401) {
+        overallLine.textContent = "The setup secret is wrong, or DY_SETUP_SECRET is not set (at least 32 characters) on this Worker.";
+        overallLine.className = "overall overall-bad";
+        return;
+      }
+      if (response.status === 429) {
+        overallLine.textContent = "Too many checks in the last minute. Wait a minute and try again.";
+        overallLine.className = "overall overall-bad";
+        return;
+      }
       var data = await response.json();
 
       for (var i = 0; i < orderedKeys.length; i++) {
@@ -176,6 +198,18 @@ export function renderSetupPage(env: Env): string {
     }
     button#check-button:hover { background: #eef0fb; }
     button#check-button:disabled { opacity: 0.6; cursor: default; }
+    label.secret-label { display: block; margin: 0 0 6px; font-weight: 600; }
+    input#setup-secret {
+      display: block;
+      width: 100%;
+      max-width: 420px;
+      box-sizing: border-box;
+      font-size: 1rem;
+      padding: 9px 12px;
+      margin: 0 0 12px;
+      border: 1px solid var(--line);
+      border-radius: 8px;
+    }
     #results { margin-top: 16px; }
     .result-row {
       display: flex;
@@ -223,8 +257,12 @@ export function renderSetupPage(env: Env): string {
       <h2>Check my setup</h2>
       <p class="check-lead">
         Runs a live, read-only test of each credential this Worker holds. Secret
-        values are never shown &mdash; only whether each one works.
+        values are never shown &mdash; only whether each one works. Enter the
+        setup secret you set as the <code>DY_SETUP_SECRET</code> Worker secret
+        (at least 32 characters, e.g. from <code>openssl rand -hex 32</code>).
       </p>
+      <label class="secret-label" for="setup-secret">Setup secret (the value of your <code>DY_SETUP_SECRET</code> Worker secret)</label>
+      <input id="setup-secret" type="password" autocomplete="off" spellcheck="false">
       <button id="check-button" type="button">Check my setup</button>
       <div id="results"></div>
       <div id="overall" class="overall"></div>

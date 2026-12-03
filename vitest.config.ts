@@ -40,6 +40,7 @@ export default defineConfig({
             "test/validators.test.ts",
             "test/app-client.test.ts",
             "test/index.test.ts",
+            "test/onboarding-auth.test.ts",
             "test/dispatch.test.ts",
             "test/sigv4-presign.test.ts",
             "test/hub58-ops.test.ts",
