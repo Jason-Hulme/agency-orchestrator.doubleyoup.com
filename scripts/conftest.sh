@@ -74,38 +74,53 @@ else
   # EVERY workflow, not one named file. The policy exists to catch a job that declares no
   # `permissions:`, interpolates a github.event value into a `run:` script, or runs an action
   # that is not pinned to a commit SHA — and a workflow nobody remembered to list here is
-  # exactly the one that would carry it. Globbed so a new workflow is covered the day it is
+  # exactly the one that would carry it. Found by name so a new workflow is covered the day it is
   # added.
   #
-  # GitHub runs both `.yml` and `.yaml` files in this folder, so both are collected. Every local
-  # composite action is collected too (hub#495 rule gap A2): it runs with the token of the job that
-  # calls it, so its `uses:` steps need the same pins. A glob that matches nothing stays a literal
-  # pattern in POSIX sh, and conftest would fail on that missing path, so a pattern is only kept when
-  # it names a real file.
-  workflow_files=""
-  for workflow_file in "$TARGET_ROOT"/.github/workflows/*.yml "$TARGET_ROOT"/.github/workflows/*.yaml "$TARGET_ROOT"/.github/actions/*/action.yml "$TARGET_ROOT"/.github/actions/*/action.yaml; do
-    if [ ! -f "$workflow_file" ]; then
-      continue
-    fi
-    case "$workflow_file" in
-      *[[:space:]]*)
-        echo "Refusing the workflow file name '$workflow_file': it holds whitespace, which would split it into other paths." >&2
-        exit 1
-        ;;
-    esac
-    workflow_files="$workflow_files $workflow_file"
-  done
+  # GitHub runs both `.yml` and `.yaml` files in the workflows folder (not its subfolders), so both are
+  # collected. Every local composite action is collected too (hub#495 rule gap A2): it runs with the
+  # token of the job that calls it, so its steps need the same checks. A step can call a local action at
+  # ANY path (`uses: ./tools/deploy`), not only .github/actions/<name>/, so every action.yml and
+  # action.yaml in the tree is collected (agency-orchestrator#80). .git and node_modules are skipped.
+  workflow_find() {
+    (
+      cd "$TARGET_ROOT" || exit 1
+      if [ -d .github/workflows ]; then
+        find .github/workflows -mindepth 1 -maxdepth 1 -type f \( -name '*.yml' -o -name '*.yaml' \) "$@"
+      fi
+      find . \( -name .git -o -name node_modules \) -prune -o -type f \( -name action.yml -o -name action.yaml \) "$@"
+    )
+  }
 
-  if [ -z "$workflow_files" ]; then
+  # The names are read one per line with globbing off, and each one is passed to conftest as its own
+  # quoted argument, so a name can neither expand nor split into other paths (agency-orchestrator#80).
+  # A path with whitespace is refused first: a newline inside a name would split it into two paths
+  # that do not exist, and the file would drop out of the check without a word.
+  set -f
+  if [ -n "$(workflow_find -path '*[[:space:]]*' -print)" ]; then
+    echo "Refusing to run: a workflow or action file name under $TARGET_ROOT holds whitespace, which would split it into other paths." >&2
+    exit 1
+  fi
+  workflow_list=$(workflow_find -print | LC_ALL=C sort -u)
+
+  workflow_file_count=0
+  saved_ifs=$IFS
+  IFS='
+'
+  for relative_path in $workflow_list; do
+    # The caller's own arguments stay first in "$@"; each file goes after them.
+    set -- "$@" "$TARGET_ROOT/${relative_path#./}"
+    workflow_file_count=$((workflow_file_count + 1))
+  done
+  IFS=$saved_ifs
+  set +f
+
+  if [ "$workflow_file_count" -eq 0 ]; then
     echo "No workflow files found in $TARGET_ROOT/.github/workflows." >&2
     exit 1
   fi
 
-  # The file names come from a glob of the target's workflow folder; word splitting here is intended,
-  # and a name with a space is not a valid workflow name in this repo. A PR could add such a name, so
-  # the gate refuses one rather than let it split into paths that skip the file.
-  # shellcheck disable=SC2086
-  run_policy_dir "$POLICY_ROOT/workflows" $workflow_files "$@"
+  run_policy_dir "$POLICY_ROOT/workflows" "$@"
 fi
 
 exit "$WORST_STATUS"

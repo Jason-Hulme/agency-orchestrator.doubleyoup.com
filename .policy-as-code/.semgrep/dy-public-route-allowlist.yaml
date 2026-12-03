@@ -1,0 +1,55 @@
+# Every route of the agency Worker's front door is on a short list (agency-orchestrator#80, from the
+# 2026-12-03 security audit).
+#
+# WHY. src/index.ts is the Worker's only entry point, and it is on the public internet under the
+# agency's own workers.dev name. The audit found three routes there (/validate, /whoami, /complete)
+# that any caller could reach with no proof and no rate limit, each one spending the agency's own
+# Cloudflare and Google credentials on an outbound call (agency-orchestrator#79). Nothing in the review
+# path made a new route stand out. This rule does: a route that is not on the list fails the gate until
+# a reviewer has read it and recorded why it is safe in a `nosemgrep` reason.
+#
+# THE LIST. `/` (the setup page), `/health`, `/actuate` (a signed dispatch, verified before anything
+# runs) and `/enroll-host` (ENROLL_HOST_PATH; a one-time enrolment token). /validate, /whoami and
+# /complete are flagged ON PURPOSE: they are safe only because of the gate that #79 put in front of
+# them, and the `nosemgrep` reason on each line says so.
+#
+# WHAT IS MATCHED. A comparison of the request path with a string literal that starts with "/", and a
+# comparison with an UPPER_CASE constant other than ENROLL_HOST_PATH (a new route is often a named
+# constant). `path.startsWith(...)` prefix routes such as /media/ are not matched; they carry their own
+# per-site credential (media-site-api.ts).
+rules:
+  - id: dy-public-route-allowlist
+    message: >-
+      A new route in the Worker's public front door (src/index.ts). Every route there is reachable by
+      anyone on the internet, and any outbound call it makes spends the agency's own Cloudflare and Google
+      credentials. Before it ships, the route needs a proof (a signature, a token or the onboarding gate)
+      and a rate limit if it calls out (agency-orchestrator#79). Then add it to the list in
+      .policy-as-code/.semgrep/dy-public-route-allowlist.yaml, or put a `nosemgrep:
+      dy-public-route-allowlist -- <why it is safe>` comment on the line.
+    severity: ERROR
+    languages: [typescript]
+    paths:
+      include:
+        - "/src/index.ts"
+        - "dy-public-route-allowlist.ts"
+    pattern-either:
+      - patterns:
+          - pattern-either:
+              - pattern: $PATH === "$ROUTE"
+              - pattern: $PATH == "$ROUTE"
+              - pattern: '"$ROUTE" === $PATH'
+              - pattern: '"$ROUTE" == $PATH'
+          - metavariable-regex:
+              metavariable: $ROUTE
+              # Starts with "/" and is not "/", "/health", "/actuate" or "/enroll-host".
+              regex: ^/(?!(health|actuate|enroll-host)?$)
+      - patterns:
+          - pattern-either:
+              - pattern: $PATH === $ROUTE_CONSTANT
+              - pattern: $PATH == $ROUTE_CONSTANT
+          - metavariable-regex:
+              metavariable: $PATH
+              regex: ^(path|pathname|url\.pathname)$
+          - metavariable-regex:
+              metavariable: $ROUTE_CONSTANT
+              regex: ^(?!ENROLL_HOST_PATH$)[A-Z][A-Z0-9_]*$

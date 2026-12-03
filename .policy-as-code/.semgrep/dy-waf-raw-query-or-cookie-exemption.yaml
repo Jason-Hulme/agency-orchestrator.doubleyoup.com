@@ -1,0 +1,37 @@
+# A WAF, cache or rate-limit expression tests the RAW query string or the cookie header
+# (agency-orchestrator#80, from the 2026-12-03 security audit).
+#
+# WHY. Both are text the visitor writes, and Cloudflare does not decode or parse either one:
+#   - `http.request.uri.query contains "add-to-cart="` is a test on the raw, still percent-encoded
+#     query. `add%2Dto-cart=` or `add-to-cart%3D` reaches PHP as the same argument and skips the ban.
+#   - `not http.cookie contains "wordpress_logged_in_"` exempts any visitor who SENDS a cookie with that
+#     name. Anyone can send one; it proves nothing about a login.
+# Either can be the right tool (a cache bypass for a personal cookie costs nothing in security), but
+# each use is a decision a reviewer should see, so each one carries a `nosemgrep` with its reason.
+#
+# WHAT IS MATCHED. The text of an expression in src/: `uri.query contains`, and `not http.cookie
+# contains` with or without its opening parenthesis. A line that is only a comment is not matched.
+#
+# WARNING: this is a review flag, not a ban. In this gate a WARNING blocks too (`semgrep scan --error`
+# exits 1 on any finding), so a new use needs its `nosemgrep` reason before it merges.
+rules:
+  - id: dy-waf-raw-query-or-cookie-exemption
+    message: >-
+      This Cloudflare expression tests the raw query string or the cookie header, which the visitor writes
+      and Cloudflare does not decode. A percent-encoded query skips a `uri.query contains` ban, and anyone
+      can send a cookie to earn a `not http.cookie contains` exemption. If that is acceptable here (for
+      example a cache bypass, where a forged cookie costs only a cache miss), say why in a `nosemgrep:
+      dy-waf-raw-query-or-cookie-exemption -- <reason>` comment. Otherwise test a value the visitor
+      cannot forge (http.request.uri.args, a verified bot flag, an IP list).
+    severity: WARNING
+    languages: [typescript]
+    paths:
+      include:
+        - "/src/"
+        - "dy-waf-raw-query-or-cookie-exemption.ts"
+      exclude:
+        - "*.test.ts"
+    patterns:
+      - pattern-regex: uri\.query contains|not \(?http\.cookie contains
+      # A line that is only a comment documents an expression; the code that builds it is checked.
+      - pattern-not-regex: (?m)^\s*(//|/?\*).*$

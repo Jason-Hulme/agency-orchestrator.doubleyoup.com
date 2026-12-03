@@ -43,6 +43,13 @@
 #      elsewhere is not caught. Nothing in any repo does that today; if one ever does, drop the
 #      second pattern in the `roles/` clause and accept the diagnostics as a baseline instead.
 #
+# JAVASCRIPT AND REST URLS (agency-orchestrator#80, 2026-12-03 security audit). The rule read only
+# TypeScript, but src/ also holds plain JavaScript (src/session-gate/gate.js), and the Worker reaches GCP
+# through the REST API, not the CLI. An IAM grant over REST is a POST to a `...:setIamPolicy` URL, most
+# often built as a template literal (`https://.../projects/${project}:setIamPolicy`). That URL is a grant
+# whatever role it carries, so the `:setIamPolicy` method suffix is matched on its own. A read with no
+# write (`:getIamPolicy`, `:testIamPermissions`) is not matched.
+#
 # SCOPE. src/ only. Deploy scripts and infra recipes legitimately run gcloud; the companion rule
 # for those lives in infra/.policy-as-code/.semgrep/no-cell-node-ssh.yaml and draws the line at
 # cell node vs control-plane VM rather than at gcloud itself.
@@ -62,7 +69,7 @@ rules:
     # legitimate gcloud call in a service — and should be raised once the single standing finding
     # in orchestrator's agency-gcp-instance-proof.ts is resolved.
     severity: WARNING
-    languages: [typescript]
+    languages: [typescript, javascript]
     paths:
       include:
         - "src/**"
@@ -77,6 +84,8 @@ rules:
       - pattern: '"=~/--tunnel-through-iap\b/"'
       # The IAM half: the gcloud grant verb is unambiguous on its own.
       - pattern: '"=~/\badd-iam-policy-binding\b/"'
+      # The REST form of a grant: the `:setIamPolicy` custom method of any GCP resource URL.
+      - pattern: '"=~/:setIamPolicy\b/"'
       # A cell-relevant role name, but only where the same literal also performs a grant. See
       # "WHAT IS DELIBERATELY NOT MATCHED" §2 above before widening this.
       - patterns:

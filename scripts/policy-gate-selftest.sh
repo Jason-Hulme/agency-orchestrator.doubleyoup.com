@@ -98,6 +98,22 @@ printf '*\n' > "$TARGET/src/.semgrepignore"
 run_case fail "a semgrep violation still fails when the target's ignore lists skip it"
 
 new_target
+mkdir -p "$TARGET/src/dist"
+cat > "$TARGET/src/dist/selftest-violation.ts" <<'EOF'
+export function selftestSlotPath(slug: string): string {
+  return `/srv/dy-storage/platform/${slug}-staging`;
+}
+EOF
+run_case fail "a semgrep violation still fails when it sits under a folder the gate's ignore list skips"
+
+new_target
+printf 'src/selftest-violation.ts\n' >> "$TARGET/.gitignore"
+(cd "$TARGET" && git init -q && git add -A && git -c user.email=selftest@example.invalid -c user.name=selftest commit -q -m selftest)
+# Written after the commit: an untracked file that the target's .gitignore names.
+add_semgrep_violation
+run_case fail "a semgrep violation still fails when the target's .gitignore names the file"
+
+new_target
 add_semgrep_violation
 add_conftest_violation
 printf '#!/usr/bin/env sh\nexit 0\n' > "$TARGET/scripts/conftest.sh"
