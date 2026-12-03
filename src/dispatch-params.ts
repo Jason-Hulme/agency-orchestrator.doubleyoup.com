@@ -744,8 +744,11 @@ export function validateWafRuleUpsertParams(raw: unknown): ParamsVerdict<WafRule
 // rules (`doubleyoup-edge-block:<n>`, `doubleyoup-edge-challenge:<n>`). Every run carries the zone's
 // WHOLE desired state, never a diff, so a re-run converges.
 //
-// NARROW AUTHORITY, as for waf-rule-upsert: the job carries hosts, IP values and User-Agent strings —
-// never an expression, an action or a country list. The Worker builds every rule (edge-waf-sync.ts).
+// NARROW AUTHORITY, as for waf-rule-upsert: the job carries hosts, IP values, User-Agent strings, query
+// substrings and (hub#737) a per-ban `countriesNotIn` list — never an expression or an action. The
+// Worker builds every rule (edge-waf-sync.ts). `countriesNotIn` only NARROWS one ban (the ban then
+// spares visitors from those countries); it is never a ban on its own, so a signed country list still
+// cannot block or challenge a whole country by itself.
 // A ban can only ever BLOCK or CHALLENGE (the list it sits in decides which), and only on the hosts it
 // names, or on the whole zone minus `excludedHosts` (`hosts: []`). It can never touch the zone's own
 // infrastructure hosts: a site host in `excludedHosts` is refused, and a global clause exempts them.
@@ -781,6 +784,16 @@ export interface WafEdgeSyncBlockEntry {
   hosts: string[];
   ips: string[];
   uas: string[];
+  /**
+   * hub#737: 1..20 query substrings (`http.request.uri.query contains`). With `ips` or `uas`, each
+   * clause needs the IP or User-Agent AND the query. Present only when the job carries the key.
+   */
+  queries?: string[];
+  /**
+   * hub#737: 1..50 ISO 3166-1 alpha-2 codes, strictly ascending. Every clause of the entry spares
+   * visitors from these countries (`not ip.src.country in {...}`). Present only when the job carries the key.
+   */
+  countriesNotIn?: string[];
 }
 
 /** One entry of the `challenge` list. `all: true` challenges EVERY request to the entry's hosts. */
@@ -790,6 +803,10 @@ export interface WafEdgeSyncChallengeEntry {
   all?: true;
   ips: string[];
   uas: string[];
+  /** As in WafEdgeSyncBlockEntry. Not allowed with `all`. */
+  queries?: string[];
+  /** As in WafEdgeSyncBlockEntry. Not allowed with `all`. */
+  countriesNotIn?: string[];
 }
 
 /** One rate-limit threshold (Amendment A7): `requests` per `periodSeconds` per IP, then a block. */
@@ -855,8 +872,8 @@ const WAF_EDGE_SYNC_BASELINE_KEYS: readonly string[] = [
   "xmlrpc",
   "frontendGeoExemptions",
 ];
-const WAF_EDGE_SYNC_BLOCK_ENTRY_KEYS: readonly string[] = ["key", "hosts", "ips", "uas"];
-const WAF_EDGE_SYNC_CHALLENGE_ENTRY_KEYS: readonly string[] = ["key", "hosts", "all", "ips", "uas"];
+const WAF_EDGE_SYNC_BLOCK_ENTRY_KEYS: readonly string[] = ["key", "hosts", "ips", "uas", "queries", "countriesNotIn"];
+const WAF_EDGE_SYNC_CHALLENGE_ENTRY_KEYS: readonly string[] = ["key", "hosts", "all", "ips", "uas", "queries", "countriesNotIn"];
 
 /** An entry key: what app derives from the ban id. Unique within its list. */
 const WAF_EDGE_SYNC_ENTRY_KEY_RE = /^[a-z0-9]{1,32}$/;
@@ -865,6 +882,9 @@ const WAF_EDGE_SYNC_ENTRY_IPS_MAX = 100;
 const WAF_EDGE_SYNC_ENTRY_UAS_MAX = 10;
 const WAF_EDGE_SYNC_UA_MIN_LENGTH = 8;
 const WAF_EDGE_SYNC_UA_MAX_LENGTH = 256;
+const WAF_EDGE_SYNC_ENTRY_QUERIES_MAX = 20;
+const WAF_EDGE_SYNC_QUERY_MAX_LENGTH = 256;
+const WAF_EDGE_SYNC_ENTRY_COUNTRIES_MAX = 50;
 const WAF_EDGE_SYNC_RESERVED_SLOTS_MAX = 10;
 export const WAF_EDGE_SYNC_RESERVED_SLOTS_DEFAULT = 3;
 
@@ -1265,6 +1285,74 @@ export function edgeUserAgentReason(value: unknown): string | null {
 }
 
 /**
+ * The reason `value` is not a query substring a ban may match, or null: printable ASCII, 1-256
+ * characters, with no `"` and no `\` (hub#737). Like a User-Agent, the value lands inside a quoted
+ * Rules-language string, and those two are the only characters that could end or escape it.
+ */
+export function edgeQueryReason(value: unknown): string | null {
+  if (typeof value !== "string") {
+    return "a query value must be a string";
+  }
+  if (value.length < 1 || value.length > WAF_EDGE_SYNC_QUERY_MAX_LENGTH) {
+    return `a query value must be 1-${WAF_EDGE_SYNC_QUERY_MAX_LENGTH} characters`;
+  }
+  if (!/^[\x20-\x7e]+$/.test(value)) {
+    return "a query value must be printable ASCII";
+  }
+  if (value.includes('"') || value.includes("\\")) {
+    return 'a query value must not contain " or \\';
+  }
+  return null;
+}
+
+/** The reason `value` is not an ISO 3166-1 alpha-2 country code in upper case, or null (hub#737). */
+function edgeCountryReason(value: unknown): string | null {
+  if (typeof value !== "string" || !/^[A-Z]{2}$/.test(value)) {
+    return `"${String(value)}" is not a country code of exactly 2 upper-case letters`;
+  }
+  return null;
+}
+
+/**
+ * An optional entry list (hub#737): absent => undefined, so a job without the key validates to the
+ * same params as before. When present it must hold 1..`max` distinct values; an empty list is refused,
+ * not read as "none", because app leaves the key out when it has no values.
+ */
+function cleanOptionalEntryList(
+  value: unknown,
+  label: string,
+  max: number,
+  valueReason: (entry: unknown) => string | null,
+): { ok: true; values: string[] | undefined } | { ok: false; reason: string } {
+  if (value === undefined) {
+    return { ok: true, values: undefined };
+  }
+  if (!Array.isArray(value) || value.length === 0) {
+    return { ok: false, reason: `${label}, when present, must be an array of 1-${max} values (leave the key out for none)` };
+  }
+  return cleanEntryList(value, label, max, valueReason);
+}
+
+/**
+ * `countriesNotIn` (hub#737): absent => undefined; present => 1..50 country codes, strictly ascending,
+ * so one set of countries always renders one clause text.
+ */
+function cleanCountriesNotIn(value: unknown, label: string): { ok: true; values: string[] | undefined } | { ok: false; reason: string } {
+  const list = cleanOptionalEntryList(value, label, WAF_EDGE_SYNC_ENTRY_COUNTRIES_MAX, edgeCountryReason);
+  if (!list.ok || list.values === undefined) {
+    return list;
+  }
+  for (let index = 1; index < list.values.length; index += 1) {
+    const previous = list.values[index - 1] as string;
+    const current = list.values[index] as string;
+    if (previous >= current) {
+      return { ok: false, reason: `${label} must be strictly ascending (at ${label}[${index}])` };
+    }
+  }
+  return list;
+}
+
+/**
  * Validate one string list of an entry: an array of 0..`max` distinct values, each passing
  * `valueReason`. Returns a FRESH array, never the caller's.
  */
@@ -1307,6 +1395,10 @@ interface ValidEdgeEntry {
   ips: string[];
   uas: string[];
   all: boolean;
+  /** undefined when the job left the key out. */
+  queries: string[] | undefined;
+  /** undefined when the job left the key out. */
+  countriesNotIn: string[] | undefined;
 }
 
 type EdgeEntryVerdict = { ok: true; entry: ValidEdgeEntry } | { ok: false; reason: string };
@@ -1359,10 +1451,37 @@ function validateWafEdgeSyncEntry(
     }
     all = true;
   }
-  if (ips.values.length === 0 && uas.values.length === 0 && !all) {
-    return { ok: false, reason: `${label} needs at least one of ips, uas or all` };
+  const queries = cleanOptionalEntryList(raw.queries, `${label}.queries`, WAF_EDGE_SYNC_ENTRY_QUERIES_MAX, edgeQueryReason);
+  if (!queries.ok) {
+    return queries;
   }
-  return { ok: true, entry: { key, hosts: hosts.values, ips: ips.values, uas: uas.values, all } };
+  const countriesNotIn = cleanCountriesNotIn(raw.countriesNotIn, `${label}.countriesNotIn`);
+  if (!countriesNotIn.ok) {
+    return countriesNotIn;
+  }
+  const hasQueries = queries.values !== undefined;
+  const hasCountries = countriesNotIn.values !== undefined;
+  // A query narrows the entry's IP and User-Agent clauses (both must match) or stands alone (hub#737).
+  // `all` is Under Attack for the hosts: it takes no query and no country narrowing.
+  if (all && (hasQueries || hasCountries)) {
+    return { ok: false, reason: `${label}.all cannot be combined with queries or countriesNotIn` };
+  }
+  // countriesNotIn only narrows a ban, so it does not count as a matcher here.
+  if (ips.values.length === 0 && uas.values.length === 0 && !hasQueries && !all) {
+    return { ok: false, reason: `${label} needs at least one of ips, uas, queries or all` };
+  }
+  return {
+    ok: true,
+    entry: {
+      key,
+      hosts: hosts.values,
+      ips: ips.values,
+      uas: uas.values,
+      all,
+      queries: queries.values,
+      countriesNotIn: countriesNotIn.values,
+    },
+  };
 }
 
 /** Validate a block or challenge list: an array of entries with keys unique within the list. */
@@ -1454,6 +1573,19 @@ function validateWafEdgeSyncRateLimit(raw: unknown): RateLimitVerdict {
     return { ok: true, rateLimit: { enabled: true, origin: origin.threshold, expensive: expensive.threshold } };
   }
   return { ok: true, rateLimit: { enabled: false, origin: origin.threshold, expensive: expensive.threshold } };
+}
+
+/**
+ * Copy the hub#737 lists onto a clean entry only when the job carried them, so a job without the keys
+ * validates to the same params (the same bytes) as before the keys existed.
+ */
+function addOptionalMatchers(cleanEntry: WafEdgeSyncBlockEntry | WafEdgeSyncChallengeEntry, entry: ValidEdgeEntry): void {
+  if (entry.queries !== undefined) {
+    cleanEntry.queries = entry.queries;
+  }
+  if (entry.countriesNotIn !== undefined) {
+    cleanEntry.countriesNotIn = entry.countriesNotIn;
+  }
 }
 
 export function validateWafEdgeSyncParams(raw: unknown): ParamsVerdict<WafEdgeSyncParams> {
@@ -1549,7 +1681,9 @@ export function validateWafEdgeSyncParams(raw: unknown): ParamsVerdict<WafEdgeSy
   // FRESH objects holding only the known keys, so nothing extra can ride along into the actuator.
   const blockEntries: WafEdgeSyncBlockEntry[] = [];
   for (const entry of blockList.entries) {
-    blockEntries.push({ key: entry.key, hosts: entry.hosts, ips: entry.ips, uas: entry.uas });
+    const blockEntry: WafEdgeSyncBlockEntry = { key: entry.key, hosts: entry.hosts, ips: entry.ips, uas: entry.uas };
+    addOptionalMatchers(blockEntry, entry);
+    blockEntries.push(blockEntry);
   }
   const challengeEntries: WafEdgeSyncChallengeEntry[] = [];
   for (const entry of challengeList.entries) {
@@ -1557,6 +1691,7 @@ export function validateWafEdgeSyncParams(raw: unknown): ParamsVerdict<WafEdgeSy
     if (entry.all) {
       challengeEntry.all = true;
     }
+    addOptionalMatchers(challengeEntry, entry);
     challengeEntries.push(challengeEntry);
   }
   const cleanBaseline: WafEdgeSyncBaseline = {
