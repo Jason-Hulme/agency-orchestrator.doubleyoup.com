@@ -11,10 +11,9 @@
 # WHAT IS MATCHED. Those five calls on a parameter typed `Request`. A `Response` (an answer from an API
 # the Worker called) is not matched: its size is a separate question and the audit did not raise it.
 #
-# WARNING, not ERROR: three routes read their body whole on the day the rule landed (/actuate,
-# /enroll-host and the Drive broker's token route). Each carries a `nosemgrep` with its reason until the
-# fix lands. In this gate a WARNING blocks too (`semgrep scan --error` exits 1 on any finding), so a new
-# uncapped read still fails CI.
+# ERROR: a new uncapped read must fail CI. Three routes read their body whole on the day the rule landed
+# (/actuate, /enroll-host and the Drive broker's token route). Each carries a `nosemgrep` that cites the
+# open fix issue Jason-Hulme/doubleyoup#758; the fix PR removes them.
 rules:
   - id: dy-uncapped-request-body
     message: >-
@@ -22,7 +21,7 @@ rules:
       the caller chooses the size. Stream it through a cap instead: `readBodyCapped(new
       Response(request.body), MAX_BYTES)` from src/actuate.ts (see readJsonBody in
       src/media-site-api.ts).
-    severity: WARNING
+    severity: ERROR
     languages: [typescript]
     paths:
       include:

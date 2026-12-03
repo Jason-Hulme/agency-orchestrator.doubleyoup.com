@@ -225,7 +225,7 @@ async function handleComplete(env: Env): Promise<Response> {
 async function handleActuate(request: Request, env: Env): Promise<Response> {
   let payload: unknown;
   try {
-    // nosemgrep: dy-uncapped-request-body -- known gap from the 2026-12-03 audit (agency-orchestrator#80); stream-cap fix filed as a harness side issue.
+    // nosemgrep: dy-uncapped-request-body -- known gap from the 2026-12-03 audit (agency-orchestrator#80); stream-cap fix: Jason-Hulme/doubleyoup#758.
     payload = await request.json();
   } catch {
     return json({ ok: false, error: "body must be JSON" }, 400);

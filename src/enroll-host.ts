@@ -120,7 +120,7 @@ export async function handleEnrollHostPost(request: Request, env: Env): Promise<
     );
   }
 
-  // nosemgrep: dy-uncapped-request-body -- known gap from the 2026-12-03 audit (agency-orchestrator#80): the size is checked after the read; stream-cap fix filed as a harness side issue.
+  // nosemgrep: dy-uncapped-request-body -- known gap from the 2026-12-03 audit (agency-orchestrator#80): the size is checked after the read; stream-cap fix: Jason-Hulme/doubleyoup#758.
   const bodyText = await request.text();
   if (utf8Bytes(bodyText).length > ENROLL_BODY_MAX_BYTES) {
     return json({ ok: false, code: "bad-request", detail: "the request body is too large" }, 400);
