@@ -20,6 +20,7 @@ coverage/
 # (agency-orchestrator#80). A path with a slash in it is anchored at the repo root, so
 # a file of the same name elsewhere is still scanned. Add a new fixture here.
 .policy-as-code/.semgrep/dy-derived-slot-name.ts
+.policy-as-code/.semgrep/dy-no-import-from-policy-fixtures.ts
 .policy-as-code/.semgrep/dy-github-actions.test.yaml
 .policy-as-code/.semgrep/dy-public-route-allowlist.ts
 .policy-as-code/.semgrep/dy-ssh-hostkey-check-off.sh
