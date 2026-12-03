@@ -18,6 +18,8 @@
 #     Direction-A OAuth2 client credentials (issued by our app at onboarding):
 #       wrangler secret put DY_CLIENT_ID
 #       wrangler secret put DY_CLIENT_SECRET
+#     Onboarding proof (agency-orchestrator#79), needed by POST /validate, GET /whoami, POST /complete:
+#       wrangler secret put DY_SETUP_SECRET   # at least 32 characters; typed on the setup page
 #     Agency service credentials (the agency's own accounts):
 #       wrangler secret put GCP_SERVICE_ACCOUNT_KEY   # the full service-account JSON
 #       wrangler secret put S3_ACCESS_KEY_ID

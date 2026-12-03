@@ -49,6 +49,7 @@ Worker never persists them anywhere else and we never hold them. See
 | `DY_WORKER_NAME` | secret | this Worker's own script name, as the Cloudflare dashboard shows it (e.g. `my-agency-orchestrator`). It can differ from `name` in your fork's `wrangler.toml`. The `edge-gate-deploy` op binds your cell's session gate to this Worker's `SessionGateMinter` entrypoint by this name, and refuses while it is unset. Not secret, but set it as a secret so a redeploy keeps it. `/validate` reports whether it is set (`cfDns.workersScope.workerName`) |
 | `ANTHROPIC_API_KEY` / `OPENROUTER_API_KEY` / `OPENAI_API_KEY` | secrets | AI provider keys — set at least one (`OPENAI_API_KEY` also covers Codex) |
 | `DY_SIGNING_PUBLIC_KEY` | secret | your account's ed25519 public key (SPKI PEM) from onboarding. `/actuate` checks each job with it. Unset, `/actuate` refuses every job |
+| `DY_SETUP_SECRET` | secret | agency-orchestrator#79: a secret you choose, at least 32 characters (for example `openssl rand -hex 32`). `POST /validate`, `GET /whoami` and `POST /complete` answer only a request with `Authorization: Bearer <DY_SETUP_SECRET>` or a signed control-plane job (header `X-DY-Dispatch-Proof`: base64 of the `{job, signature}` that `/actuate` takes; its nonce is spent). Any other request gets 401 before the Worker calls out. Type the value on the setup page (`GET /`) to use **Check my setup**. Unset, only a signed job is accepted. Proven requests to the three routes share a limit of 30 a minute per Worker (429 above it) |
 | `CELL_AGENT_URL` / `CELL_AGENT_TOKEN` | secrets | your **web-node** cell-agent base URL and bearer token. The `wp-cli`, `db-export` and `db-import` ops post to its `/exec` endpoint. The pair serves one cell only. `provision-ssh-keys` does not use it: see [SSH keys](#ssh-keys-provision-ssh-keys) |
 | `CELL_FILE_AGENT_URL` / `CELL_FILE_AGENT_TOKEN` | secrets (optional) | a fallback file-node agent for `r2-site-key-install`. A current job names its own agent, and the job's pair wins, so most agencies do not set them. Set both or neither |
 | `R2_EXPECTED_ACCOUNT_ID` | var (optional) | the Cloudflare account id that `R2_PROVISION_API_TOKEN` must belong to. When set, the `r2-media-*` and `r2-site-key-*` ops refuse any other account |
@@ -93,8 +94,9 @@ it stays one central, instantly-updatable source of truth. Open the app's
 The Worker's own root URL (`GET /`) is a **thin landing page**: a short intro, a
 link into the onboarding wizard, and one genuinely-standalone feature — a live
 **Check my setup** self-check button that tests this Worker's own secrets without
-needing an app login (it just calls `POST /validate` and shows a green ✓ / red ✗
-per credential; secret values are never shown).
+needing an app login (it calls `POST /validate` with the setup secret you type
+in, and shows a green ✓ / red ✗ per credential; secret values are never shown).
+Set `DY_SETUP_SECRET` first: without it the button gets a 401.
 
 ## Deploy (no terminal needed)
 
@@ -155,6 +157,7 @@ npm install
 #    whichever services you're connecting:
 wrangler secret put DY_CLIENT_ID
 wrangler secret put DY_CLIENT_SECRET
+wrangler secret put DY_SETUP_SECRET           # at least 32 characters, e.g. openssl rand -hex 32; typed on the setup page
 wrangler secret put GCP_SERVICE_ACCOUNT_KEY   # paste the whole service-account JSON
 wrangler secret put S3_ACCESS_KEY_ID
 wrangler secret put S3_SECRET_ACCESS_KEY
@@ -178,9 +181,9 @@ npm run deploy
 | --- | --- |
 | `GET /` | thin landing page (HTML): intro, onboarding-wizard link, and a live **Check my setup** self-check button |
 | `GET /health` | liveness — `{ok:true, service:"agency-orchestrator"}` |
-| `POST /validate` | run every validator; returns `{ok, gcp, s3, stripe, ai, r2Provision, cfDns}`, each `{ok, detail}` |
-| `GET /whoami` | exercise Direction-A end-to-end; returns `{ok, accountId}` |
-| `POST /complete` | if all green, call our app's onboarding-complete route; returns `{ok, validation, callback}` |
+| `POST /validate` | needs proof (see `DY_SETUP_SECRET`). Runs every validator; returns `{ok, gcp, s3, stripe, ai, r2Provision, cfDns}`, each `{ok, detail}` |
+| `GET /whoami` | needs proof. Exercise Direction-A end-to-end; returns `{ok, accountId}` |
+| `POST /complete` | needs proof. If all green, call our app's onboarding-complete route; returns `{ok, validation, callback}` |
 | `POST /actuate` | runs one signed Direction-B job (ed25519 signature and a single-use nonce). Only the platform calls it |
 | `POST /media/sign-put`, `/media/replace`, `/media/delete`, `/media/rename`, `/media/list` | hub#222: the site-facing media API. Only a site's mu-plugin calls it, with its own credential (see [Media soft delete](#media-soft-delete)) |
 
