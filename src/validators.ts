@@ -9,6 +9,7 @@
 // Worker-native only: fetch + Web Crypto (crypto.subtle). No AWS/GCP SDKs.
 
 import type { Env } from "./env.js";
+import { probeAnalyticsScope, type AnalyticsScopeReport } from "./actuate-zone-cache-stats.js";
 import { signS3Request } from "./sigv4.js";
 import { errorMessage, extractXmlTag, isWorkerScriptName, stripTrailingSlash } from "./util.js";
 import { probeCustomHostnameScope, type CustomHostnameScopeReport } from "./actuate-custom-hostname.js";
@@ -58,6 +59,8 @@ export interface ValidationResult {
    * HOSTMAP namespace is there. ADVISORY — it never changes `ok`.
    */
   brandedMedia?: BrandedMediaScopeReport;
+  /** cfDns only: Analytics Read is advisory and never changes `ok` or blocks onboarding. */
+  analytics?: AnalyticsScopeReport;
 }
 
 /**
@@ -911,12 +914,14 @@ export async function validateCfDns(env: Env): Promise<ValidationResult> {
         const workers = await probeWorkersScope(env.CF_DNS_API_TOKEN, { id: body.result[0]?.id, name: zoneName }, env);
         // hub#133 branded media: the SSL, Workers Routes and Workers KV scopes, one row. Same non-fatal pattern.
         const brandedMedia = await probeBrandedMediaScope(env.CF_DNS_API_TOKEN, customHostnames, workers.report.routes, env);
+        const analytics = await probeAnalyticsScope(env);
         return {
           ok: true,
-          detail: `Cloudflare DNS token valid${zoneName ? ` — can read zone ${zoneName}` : ""}. DNS edit permission is exercised on the first DNS dispatch. ${tunnelStatus} ${cacheRulesStatus} ${wafRulesStatus} ${customHostnames.detail} ${workers.detail} ${brandedMedia.detail}`,
+          detail: `Cloudflare DNS token valid${zoneName ? ` — can read zone ${zoneName}` : ""}. DNS edit permission is exercised on the first DNS dispatch. ${tunnelStatus} ${cacheRulesStatus} ${wafRulesStatus} ${customHostnames.detail} ${workers.detail} ${brandedMedia.detail} ${analytics.detail}`,
           customHostnames,
           workersScope: workers.report,
           brandedMedia: brandedMedia.report,
+          analytics,
         };
       }
       return {

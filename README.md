@@ -191,6 +191,82 @@ npm run deploy
 > (now live). It stays resilient — if that callback is ever unreachable it still
 > validates and reports `callback.ok:false` rather than failing outright.
 
+## HTML edge-cache counts (`zone-cache-stats`)
+
+Read-only Direction-B operation for doubleyoup#789. The platform sends the normal
+signed `POST /actuate` envelope; `job.params` is an opaque JSON **string**, covered
+by the existing ed25519 signature and single-use nonce:
+
+```json
+{
+  "job": {
+    "op": "zone-cache-stats",
+    "params": "{\"windowEnd\":\"2026-12-04T10:00:00.000Z\"}",
+    "accountId": "<agency account id>",
+    "timestamp": "<fresh dispatch timestamp>",
+    "nonce": "<fresh single-use nonce>"
+  },
+  "signature": "<base64 ed25519 signature>"
+}
+```
+
+`windowEnd` is the sole operation parameter: canonical UTC ISO
+`YYYY-MM-DDTHH:00:00.000Z`, not in the future and at most 31 days old at receipt.
+The Worker derives `windowStart` exactly 24 hours earlier. It rejects all other
+keys, including zones, hosts, filters, GraphQL, tokens and pagination cursors.
+Invalid params use the existing HTTP 400 dispatch response; unverified or replayed
+jobs use the existing HTTP 401 response. A verified collection returns HTTP 200:
+
+```json
+{
+  "ok": true,
+  "op": "zone-cache-stats",
+  "windowStart": "2026-12-03T10:00:00.000Z",
+  "windowEnd": "2026-12-04T10:00:00.000Z",
+  "hosts": [{ "host": "www.customer.example", "pages200": 1250, "cached200": 1000 }]
+}
+```
+
+The scope is only `CF_CUSTOM_HOSTNAME_ZONE` when set; otherwise the Worker pages
+all zones visible to its own `CF_DNS_API_TOKEN`. It processes every selected zone,
+including Cloudflare-for-SaaS customer hosts returned by that zone's analytics.
+It queries `httpRequestsAdaptiveGroups` on `[windowStart, windowEnd)` with
+`requestSource: eyeball`, `edgeResponseContentTypeName: html` and
+`edgeResponseStatus: 200`, grouped only by `clientRequestHTTPHost`. `pages200` sums
+request counts; `cached200` uses the same filters plus exactly `hit`, `stale` and
+`updating`. These are Cloudflare adaptive counts, potentially sampled estimates,
+not row counts or percentages. Empty cached results mean zero cached requests;
+a successful empty `hosts` means no matching requests. No synthetic zero rows
+are added for hosts absent from analytics.
+
+Total and cached aliases page independently in ascending host order using internal
+host cursors. Port-bearing hosts and IP literals are excluded, host names are
+lowercased, and duplicate hosts across selected zones are summed. No URLs, client
+IPs, cookies, credentials or raw analytics leave the Worker.
+
+A failed zone, missing scope, GraphQL error, malformed/inconsistent count or
+non-progressing page fails the entire measurement with **no partial hosts**:
+
+```json
+{ "ok": false, "op": "zone-cache-stats", "reason": "analytics-read-missing", "detail": "CF_DNS_API_TOKEN needs Zone → Analytics → Read on every selected zone." }
+```
+
+`analytics-read-missing` identifies an Analytics authorization denial;
+`collection-failed` covers other failures, including unavailable zones and API or
+runtime limits. Details and logs contain bounded locally authored messages,
+never provider bodies or tokens. Collection makes no retries or mutations. It
+fails closed after 40 Cloudflare requests or a 60-second run budget, with a
+10-second timeout per request, an 8 MiB response cap and a 50,000-host aggregation
+limit. Consumers must preserve
+their previous successful measurement on failure, not record a zero.
+
+Add **Zone → Analytics → Read** to `CF_DNS_API_TOKEN` on every selected zone.
+`POST /validate` reports `cfDns.analytics: {canReadAnalytics, reason?, detail}`
+using the same zone scope and analytics filters (one row per alias per zone).
+This is **advisory**: a missing Analytics permission never changes `cfDns.ok`,
+blocks `/complete`, or prevents onboarding. Collection allocates temporary host
+maps and makes paged API reads per run; it adds no persistent per-site resources.
+
 ## Branded media ops
 
 hub#133: the platform serves a site's media from a branded host, either
