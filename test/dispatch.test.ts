@@ -1299,6 +1299,7 @@ describe("per-op params validation (Worker side — twin of the app's rules)", (
       "workers-route-delete",
       "workers-route-upsert",
       "wp-cli",
+      "zone-cache-stats",
     ]);
     for (const entry of Object.values(DISPATCH_OP_REGISTRY)) {
       expect(typeof entry.validateParams).toBe("function");

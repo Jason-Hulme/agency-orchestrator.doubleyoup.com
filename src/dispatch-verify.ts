@@ -42,6 +42,7 @@ export const DISPATCH_OPS = [
   "dns-record-upsert",
   // doubleyoup#277: read the records at one name (the app's preview diff and post-change check).
   "dns-record-get",
+  "zone-cache-stats",
   "cache-purge",
   "cache-rule-upsert",
   "waf-rule-upsert",

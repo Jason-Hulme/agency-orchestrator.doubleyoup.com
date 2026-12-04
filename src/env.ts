@@ -118,6 +118,8 @@ export interface Env {
   // needs "SSL and Certificates: Edit" on the zone named by CF_CUSTOM_HOSTNAME_ZONE below.
   // hub#133: the branded-media ops (src/actuate-branded-media.ts) use this SAME token too, which then
   // also needs "Workers Routes: Edit" on the agency zone and the account's "Workers KV Storage: Edit".
+  // doubleyoup#789: the read-only `zone-cache-stats` op (src/actuate-zone-cache-stats.ts) uses this SAME
+  // token, which then also needs "Zone → Analytics → Read" on every selected zone.
   CF_DNS_API_TOKEN?: string;
 
   // hub#133: the script name of the agency's media Worker. worker-route-upsert points every media route
