@@ -489,11 +489,27 @@ describe("validateCfDns", () => {
         match: (u) => u === "https://api.cloudflare.com/client/v4/accounts/acc1/storage/kv/namespaces?per_page=100",
         respond: () => jsonResponse({ success: true, result: [{ id: "a".repeat(32), title: "HOSTMAP" }] }),
       },
+      // agency-orchestrator#87: the advisory Analytics Read probe discovers the token's zones, then
+      // reads one row per alias through the GraphQL Analytics API (a read-only POST query).
+      {
+        match: (u) => u === "https://api.cloudflare.com/client/v4/zones?per_page=50&page=1",
+        respond: () =>
+          jsonResponse({
+            success: true,
+            result: [{ id: "c".repeat(32), name: "jasonhulme.com" }],
+            result_info: { page: 1, total_pages: 1 },
+          }),
+      },
+      {
+        match: (u) => u === "https://api.cloudflare.com/client/v4/graphql",
+        respond: () => jsonResponse({ data: { viewer: { zones: [{ all: [], cached: [] }] } } }),
+      },
     ]);
     vi.stubGlobal("fetch", fetchMock);
     const result = await validateCfDns({ ...baseEnv, CF_DNS_API_TOKEN: "cf-dns-token", DY_WORKER_NAME: "sbmstudio" });
     expect(result.ok).toBe(true);
     expect(result.detail).toContain("jasonhulme.com");
+    expect(result.analytics).toMatchObject({ canReadAnalytics: true });
     expect(result.detail).toMatch(/edit permission is exercised on the first DNS dispatch/i);
     // The tunnel-scope probe folded its OK status into the detail.
     expect(result.detail).toMatch(/Tunnel management: OK/i);
@@ -521,11 +537,16 @@ describe("validateCfDns", () => {
 
     // Strictly read-only: the zone read, the two tunnel-scope probes, the Cache Rules probe, the WAF
     // probe, the Workers probes (the account read again, scripts, routes) and the branded-media probes
-    // (the account read again, KV namespaces), all GETs with the bearer.
-    expect(fetchMock.mock.calls.length).toBe(10);
+    // (the account read again, KV namespaces), all GETs with the bearer, plus the Analytics probe
+    // (zone discovery GET, one GraphQL query POST, which reads and never writes).
+    expect(fetchMock.mock.calls.length).toBe(12);
     for (const call of fetchMock.mock.calls) {
-      const [, init] = call as unknown as [string, RequestInit | undefined];
-      expect(init?.method ?? "GET").toBe("GET");
+      const [url, init] = call as unknown as [string, RequestInit | undefined];
+      let expectedMethod = "GET";
+      if (url === "https://api.cloudflare.com/client/v4/graphql") {
+        expectedMethod = "POST";
+      }
+      expect(init?.method ?? "GET").toBe(expectedMethod);
       expect(new Headers(init?.headers).get("authorization")).toBe("Bearer cf-dns-token");
     }
   });

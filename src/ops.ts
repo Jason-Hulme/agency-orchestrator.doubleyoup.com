@@ -107,6 +107,8 @@
 // "already-absent".
 
 import type { Env } from "./env.js";
+import { actuateZoneCacheStats, type ZoneCacheStatsResult } from "./actuate-zone-cache-stats.js";
+import { validateZoneCacheStatsParams, type ZoneCacheStatsParams } from "./dispatch-params-zone-cache-stats.js";
 import type { DispatchOp } from "./dispatch-verify.js";
 import {
   type CustomHostnameDeleteParams,
@@ -382,7 +384,7 @@ import {
 /** A fully-typed op definition: validate/actuate agree on the params type P. */
 interface OpDefinition<P> {
   validateParams(raw: unknown): ParamsVerdict<P>;
-  actuate(params: P, env: Env): Promise<ActuateResult | HostOpResult | HostSessionOpResult>;
+  actuate(params: P, env: Env): Promise<ActuateResult | HostOpResult | HostSessionOpResult | ZoneCacheStatsResult>;
 }
 
 /**
@@ -392,7 +394,7 @@ interface OpDefinition<P> {
  */
 export interface RegisteredOp {
   validateParams(raw: unknown): ParamsVerdict<unknown>;
-  actuate(params: unknown, env: Env): Promise<ActuateResult | HostOpResult | HostSessionOpResult>;
+  actuate(params: unknown, env: Env): Promise<ActuateResult | HostOpResult | HostSessionOpResult | ZoneCacheStatsResult>;
 }
 
 function defineOp<P>(definition: OpDefinition<P>): RegisteredOp {
@@ -416,6 +418,10 @@ export const DISPATCH_OP_REGISTRY: Record<DispatchOp, RegisteredOp> = {
   "dns-record-get": defineOp<DnsRecordGetParams>({
     validateParams: validateDnsRecordGetParams,
     actuate: (params, env) => actuateDnsRecordGet(params, env),
+  }),
+  "zone-cache-stats": defineOp<ZoneCacheStatsParams>({
+    validateParams: validateZoneCacheStatsParams,
+    actuate: actuateZoneCacheStats,
   }),
   "cache-purge": defineOp<CachePurgeParams>({
     validateParams: validateCachePurgeParams,

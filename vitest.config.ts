@@ -48,6 +48,7 @@ export default defineConfig({
             "test/boot-metadata.test.ts",
             "test/startup-script-pin.test.ts",
             "test/custom-hostname-ops.test.ts",
+            "test/zone-cache-stats.test.ts",
             "test/branded-media-ops.test.ts",
             "test/session-gate.test.ts",
             "test/session-gate-minter.test.ts",

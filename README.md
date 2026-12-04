@@ -41,7 +41,7 @@ Worker never persists them anywhere else and we never hold them. See
 | `S3_ENDPOINT` | secret (optional) | set for Cloudflare R2 (recommended) or another S3-compatible store (MinIO/Wasabi); uses path-style addressing. When set, `/validate` proves the credential can actually **write** the bucket with an object **PUT** probe (no bucket list, best-effort deleted after), so a normally-scoped R2 Object Read&Write key — which is denied bucket-level `ListObjectsV2` — still validates green, while a read-only key or a non-S3 endpoint is correctly caught |
 | `STRIPE_SECRET_KEY` | secret | the agency's Stripe secret key |
 | `R2_PROVISION_API_TOKEN` | secret | Cloudflare **account-owned** token (Manage Account → Account API Tokens in their account) with Workers R2 Storage: Edit + Account API Tokens: Edit — creates per-site media buckets + mints per-site keys. Must NOT be a My Profile → API Tokens (user) token — those fail the account-scoped check |
-| `CF_DNS_API_TOKEN` | secret | Cloudflare API token with **Zone:DNS:Edit + Zone:Read + Zone:Cache Purge + Zone → Cache Rules: Edit + "Zone WAF Write"** (the WAF permission is listed as Zone → WAF → Edit in the API-token editor) on the agency zone(s) the platform may manage — used by the Direction-B `dns-record-upsert` (create/update DNS records; an optional `expect` guard refuses the write when the record changed since the app's preview; a guarded write holds a short lease on its zone + type + name in the existing `NONCE_STORE` Durable Object, so two confirmed changes to one record cannot overwrite each other), `dns-record-get` (read-only: the records at one name, for the app's preview diff and its check after a change), `cache-purge` (purge a zone's cache), `cache-rule-upsert` (the "edge page cache" Cache Rules for the zone's WordPress sites — its `*-production.<zone>` routing hosts plus the customer domains onboarded onto the zone as Cloudflare-for-SaaS custom hostnames, never the zone apex, your other in-zone hosts or a `media.*` host — the Worker builds the rules itself; the platform sends only a host suffix, a TTL and on/off) and `waf-rule-upsert` (the edge-defense baseline: five WAF custom rules — block RU/CN/KP, block the WordPress admin/login surface from outside AU/US/GB/NZ/FR/IE/TH, managed-challenge the rest of the login surface, managed-challenge the front end from outside that list except verified search crawlers, your zone's infrastructure hosts, `*-media.<zone>` hosts and up to 5 optional per-zone `frontendGeoExemptions` (`{ host, cookie }`: an in-zone host is not challenged when the request carries that cookie name; a cookie test is a noise filter, not authentication, because any client can send the cookie), and skip the Managed Ruleset for every request to your cell-agent hosts — plus, only when the operator asks for it, the Cloudflare Managed Ruleset on a Pro or higher zone, touching only the execute rule this Worker created (a rollback disables it, never deletes it); it refuses, changing nothing, when your zone's plan has no room for the rules) actuators (`POST /actuate`) so the platform manages your zones **through this Worker**, never with direct access. Both rule ops build their rules in this Worker — the platform never sends an expression, an action or a country list (for `waf-rule-upsert` it sends only hosts inside your zone and the optional `frontendGeoExemptions` list, which the Worker checks; `waf-edge-sync` carries the same list inside its `baseline` and builds the same front-end rule; it may also carry `platformCheckIps`, 1-8 public single IPs of the platform's own site-move checks, which every Under Attack rule it builds lets through; a `block` or `challenge` entry may also carry `queries`, 1-20 query substrings the ban needs, and `countriesNotIn`, 1-50 country codes the ban spares — a ban narrowing, never a country ban on its own). `/validate` probes it read-only (zone list, plus a Cache Rules read probe and a WAF read probe); the edit + purge scopes are exercised on first use For branded media (hub#133) the same token also needs **Zone → SSL and Certificates → Edit** (the custom hostname), **Zone → Workers Routes → Edit** (the media route) and **Account → Workers KV Storage → Edit** (the `HOSTMAP` entry); `/validate` probes each read-only and names every missing one in `cfDns.brandedMedia` (advisory: it does not turn `cfDns` red). See [Branded media ops](#branded-media-ops) |
+| `CF_DNS_API_TOKEN` | secret | Cloudflare API token with **Zone:DNS:Edit + Zone:Read + Zone:Cache Purge + Zone → Cache Rules: Edit + "Zone WAF Write"** (the WAF permission is listed as Zone → WAF → Edit in the API-token editor) on the agency zone(s) the platform may manage — used by the Direction-B `dns-record-upsert` (create/update DNS records; an optional `expect` guard refuses the write when the record changed since the app's preview; a guarded write holds a short lease on its zone + type + name in the existing `NONCE_STORE` Durable Object, so two confirmed changes to one record cannot overwrite each other), `dns-record-get` (read-only: the records at one name, for the app's preview diff and its check after a change), `cache-purge` (purge a zone's cache), `cache-rule-upsert` (the "edge page cache" Cache Rules for the zone's WordPress sites — its `*-production.<zone>` routing hosts plus the customer domains onboarded onto the zone as Cloudflare-for-SaaS custom hostnames, never the zone apex, your other in-zone hosts or a `media.*` host — the Worker builds the rules itself; the platform sends only a host suffix, a TTL and on/off) and `waf-rule-upsert` (the edge-defense baseline: five WAF custom rules — block RU/CN/KP, block the WordPress admin/login surface from outside AU/US/GB/NZ/FR/IE/TH, managed-challenge the rest of the login surface, managed-challenge the front end from outside that list except verified search crawlers, your zone's infrastructure hosts, `*-media.<zone>` hosts and up to 5 optional per-zone `frontendGeoExemptions` (`{ host, cookie }`: an in-zone host is not challenged when the request carries that cookie name; a cookie test is a noise filter, not authentication, because any client can send the cookie), and skip the Managed Ruleset for every request to your cell-agent hosts — plus, only when the operator asks for it, the Cloudflare Managed Ruleset on a Pro or higher zone, touching only the execute rule this Worker created (a rollback disables it, never deletes it); it refuses, changing nothing, when your zone's plan has no room for the rules) actuators (`POST /actuate`) so the platform manages your zones **through this Worker**, never with direct access. Both rule ops build their rules in this Worker — the platform never sends an expression, an action or a country list (for `waf-rule-upsert` it sends only hosts inside your zone and the optional `frontendGeoExemptions` list, which the Worker checks; `waf-edge-sync` carries the same list inside its `baseline` and builds the same front-end rule; it may also carry `platformCheckIps`, 1-8 public single IPs of the platform's own site-move checks, which every Under Attack rule it builds lets through; a `block` or `challenge` entry may also carry `queries`, 1-20 query substrings the ban needs, and `countriesNotIn`, 1-50 country codes the ban spares — a ban narrowing, never a country ban on its own). `/validate` probes it read-only (zone list, plus a Cache Rules read probe and a WAF read probe); the edit + purge scopes are exercised on first use For branded media (hub#133) the same token also needs **Zone → SSL and Certificates → Edit** (the custom hostname), **Zone → Workers Routes → Edit** (the media route) and **Account → Workers KV Storage → Edit** (the `HOSTMAP` entry); `/validate` probes each read-only and names every missing one in `cfDns.brandedMedia` (advisory: it does not turn `cfDns` red). See [Branded media ops](#branded-media-ops). For the read-only `zone-cache-stats` op (doubleyoup#789) the token also needs **Zone → Analytics → Read** on every selected zone; `/validate` reports it in `cfDns.analytics` (advisory: it does not turn `cfDns` red) |
 | `CF_CUSTOM_HOSTNAME_ZONE` | secret | hub#46 customer domains: the NAME of the agency zone that holds your customers' Cloudflare-for-SaaS custom hostnames (e.g. `example.com`, the zone of your `host.` CNAME target). The `custom-hostname-upsert` / `-get` / `-delete` ops act on this zone only; a signed job names a hostname, never a zone. They use `CF_DNS_API_TOKEN`, which then also needs **Zone → SSL and Certificates → Edit** on this zone. Set it as a secret (not a plain variable) so a redeploy keeps it. `/validate` reports, read-only, whether the token can read the zone's custom hostnames and which fallback origin the zone has (`cfDns.customHostnames`) |
 | `MEDIA_WORKER_SCRIPT` | var (optional) | hub#133: the script name of your media Worker. `worker-route-upsert` points every media route at this script; a signed job can never name a script. Default `doubleyoup-media` |
 | `MEDIA_ACCOUNT_ID` | var (optional) | hub#133: the Cloudflare account id (32 hex characters) of your media Worker and its `HOSTMAP` namespace. The `media-hostmap-*` ops and the `/validate` KV probe use only this account. Unset: they use the ONLY account `CF_DNS_API_TOKEN` sees; a token that sees two or more accounts is refused, never guessed. Set it when one token covers zones of several accounts |
@@ -190,6 +190,82 @@ npm run deploy
 > `POST /complete` re-validates and calls our app's `onboarding-complete` route
 > (now live). It stays resilient — if that callback is ever unreachable it still
 > validates and reports `callback.ok:false` rather than failing outright.
+
+## HTML edge-cache counts (`zone-cache-stats`)
+
+Read-only Direction-B operation for doubleyoup#789. The platform sends the normal
+signed `POST /actuate` envelope; `job.params` is an opaque JSON **string**, covered
+by the existing ed25519 signature and single-use nonce:
+
+```json
+{
+  "job": {
+    "op": "zone-cache-stats",
+    "params": "{\"windowEnd\":\"2026-12-04T10:00:00.000Z\"}",
+    "accountId": "<agency account id>",
+    "timestamp": "<fresh dispatch timestamp>",
+    "nonce": "<fresh single-use nonce>"
+  },
+  "signature": "<base64 ed25519 signature>"
+}
+```
+
+`windowEnd` is the sole operation parameter: canonical UTC ISO
+`YYYY-MM-DDTHH:00:00.000Z`, not in the future and at most 31 days old at receipt.
+The Worker derives `windowStart` exactly 24 hours earlier. It rejects all other
+keys, including zones, hosts, filters, GraphQL, tokens and pagination cursors.
+Invalid params use the existing HTTP 400 dispatch response; unverified or replayed
+jobs use the existing HTTP 401 response. A verified collection returns HTTP 200:
+
+```json
+{
+  "ok": true,
+  "op": "zone-cache-stats",
+  "windowStart": "2026-12-03T10:00:00.000Z",
+  "windowEnd": "2026-12-04T10:00:00.000Z",
+  "hosts": [{ "host": "www.customer.example", "pages200": 1250, "cached200": 1000 }]
+}
+```
+
+The scope is only `CF_CUSTOM_HOSTNAME_ZONE` when set; otherwise the Worker pages
+all zones visible to its own `CF_DNS_API_TOKEN`. It processes every selected zone,
+including Cloudflare-for-SaaS customer hosts returned by that zone's analytics.
+It queries `httpRequestsAdaptiveGroups` on `[windowStart, windowEnd)` with
+`requestSource: eyeball`, `edgeResponseContentTypeName: html` and
+`edgeResponseStatus: 200`, grouped only by `clientRequestHTTPHost`. `pages200` sums
+request counts; `cached200` uses the same filters plus exactly `hit`, `stale` and
+`updating`. These are Cloudflare adaptive counts, potentially sampled estimates,
+not row counts or percentages. Empty cached results mean zero cached requests;
+a successful empty `hosts` means no matching requests. No synthetic zero rows
+are added for hosts absent from analytics.
+
+Total and cached aliases page independently in ascending host order using internal
+host cursors. Port-bearing hosts and IP literals are excluded, host names are
+lowercased, and duplicate hosts across selected zones are summed. No URLs, client
+IPs, cookies, credentials or raw analytics leave the Worker.
+
+A failed zone, missing scope, GraphQL error, malformed/inconsistent count or
+non-progressing page fails the entire measurement with **no partial hosts**:
+
+```json
+{ "ok": false, "op": "zone-cache-stats", "reason": "analytics-read-missing", "detail": "CF_DNS_API_TOKEN needs Zone → Analytics → Read on every selected zone." }
+```
+
+`analytics-read-missing` identifies an Analytics authorization denial;
+`collection-failed` covers other failures, including unavailable zones and API or
+runtime limits. Details and logs contain bounded locally authored messages,
+never provider bodies or tokens. Collection makes no retries or mutations. It
+fails closed after 40 Cloudflare requests or a 60-second run budget, with a
+10-second timeout per request, an 8 MiB response cap and a 50,000-host aggregation
+limit. Consumers must preserve
+their previous successful measurement on failure, not record a zero.
+
+Add **Zone → Analytics → Read** to `CF_DNS_API_TOKEN` on every selected zone.
+`POST /validate` reports `cfDns.analytics: {canReadAnalytics, reason?, detail}`
+using the same zone scope and analytics filters (one row per alias per zone).
+This is **advisory**: a missing Analytics permission never changes `cfDns.ok`,
+blocks `/complete`, or prevents onboarding. Collection allocates temporary host
+maps and makes paged API reads per run; it adds no persistent per-site resources.
 
 ## Branded media ops
 
