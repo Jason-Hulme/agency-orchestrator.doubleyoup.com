@@ -417,7 +417,10 @@ export async function probeAnalyticsScope(env: Env): Promise<AnalyticsScopeRepor
     }
   }
   if (failed !== undefined) {
-    return { canReadAnalytics: false, reason: failed.reason, detail: `Analytics Read (advisory, does not affect this check): ${failed.detail} ${ANALYTICS_SCOPE_HINT}` };
+    // A denial's detail is already the scope hint. Other failures (budget, zone discovery, a malformed
+    // answer) are not a missing permission, so they must not tell the agency to add one.
+    const detail = `Analytics Read (advisory, does not affect this check): ${failed.detail}`;
+    return { canReadAnalytics: false, reason: failed.reason, detail };
   }
   return { canReadAnalytics: true, detail: "Analytics Read (advisory, does not affect this check): read access OK on every selected zone." };
 }
