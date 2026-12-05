@@ -32,7 +32,7 @@ import {
   isConnectorTokenForTunnel,
   parseTunnelConnections,
 } from "../src/actuate-p47.js";
-import { firstInterfaceExternalIp, rfc3339TimestampOf } from "../src/actuate.js";
+import { firstInterfaceExternalIp, machineTypeShortNameOf, rfc3339TimestampOf } from "../src/actuate.js";
 import { DISPATCH_OPS } from "../src/dispatch-verify.js";
 import { DISPATCH_OP_REGISTRY } from "../src/ops.js";
 
@@ -438,6 +438,14 @@ describe("planning/47 review: the metadata facts and the write's UNKNOWN outcome
     expect(rfc3339TimestampOf("2026-10-17T10:05:12.123456789+10:00")).toBe("2026-10-17T10:05:12.123456789+10:00");
     for (const bad of [undefined, null, 1760695512, "", "2026-10-17", "2026-10-17 10:05:12Z", "2026-10-17T10:05:12", "2026-13-45T99:99:99Z", "yesterday", " 2026-10-17T10:05:12Z"]) {
       expect(rfc3339TimestampOf(bad)).toBeNull();
+    }
+  });
+
+  it("the machine type is the short name of its URL; a URL, a malformed segment or a too-long name is null", () => {
+    expect(machineTypeShortNameOf("https://www.googleapis.com/compute/v1/projects/p/zones/australia-southeast1-a/machineTypes/e2-standard-2")).toBe("e2-standard-2");
+    expect(machineTypeShortNameOf("zones/australia-southeast1-a/machineTypes/n2-custom-4-8192")).toBe("n2-custom-4-8192");
+    for (const bad of [undefined, null, 1, "", "https://example.test/machineTypes/E2_Standard", "https://example.test/machineTypes/e2", "https://example.test/machineTypes/", `https://example.test/machineTypes/a-${"a".repeat(62)}`]) {
+      expect(machineTypeShortNameOf(bad)).toBeNull();
     }
   });
 
