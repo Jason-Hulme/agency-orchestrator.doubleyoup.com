@@ -22,6 +22,7 @@
 import type { Env } from "./env.js";
 import { enrolFactsVerdict, HOST_ENROL_FACT_KEYS, type HostEnrolFacts } from "./dispatch-params-host.js";
 import { deriveHostAgentToken, fetchConnectorToken, hostAgentMasterKey, pinnedInstallerUrl, readInstallerPin } from "./actuate-host.js";
+import { readBodyCapped } from "./actuate.js";
 import { bytesEqual, hexEncode, sha256Bytes, utf8Bytes } from "./ssh-wire.js";
 
 export const ENROLL_HOST_PATH = "/enroll-host";
@@ -120,14 +121,15 @@ export async function handleEnrollHostPost(request: Request, env: Env): Promise<
     );
   }
 
-  // nosemgrep: dy-uncapped-request-body -- known gap from the 2026-12-03 audit (agency-orchestrator#80): the size is checked after the read; stream-cap fix: Jason-Hulme/doubleyoup#758.
-  const bodyText = await request.text();
-  if (utf8Bytes(bodyText).length > ENROLL_BODY_MAX_BYTES) {
-    return json({ ok: false, code: "bad-request", detail: "the request body is too large" }, 400);
+  // Stream the body with a cap: the route is public, so a huge body must never be buffered whole.
+  const read = await readBodyCapped(new Response(request.body), ENROLL_BODY_MAX_BYTES);
+  if (!read.ok) {
+    console.warn("enroll-host: refused a body that is missing, unreadable or over the size cap");
+    return json({ ok: false, code: "bad-request", detail: "the request body is missing, unreadable or too large" }, 400);
   }
   let body: unknown;
   try {
-    body = JSON.parse(bodyText);
+    body = JSON.parse(read.text);
   } catch {
     return json({ ok: false, code: "bad-request", detail: "the body must be JSON { facts, code }" }, 400);
   }
