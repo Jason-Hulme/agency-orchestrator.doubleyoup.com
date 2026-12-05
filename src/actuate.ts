@@ -599,6 +599,11 @@ export type GcpInstanceGetResult =
        * the boot's done-marker to be LATER than it, so a marker from the previous boot is never accepted.
        */
       lastStartTimestamp: string | null;
+      /**
+       * The VM's CURRENT machine type, short name only (e.g. "e2-standard-2"), or null when absent,
+       * malformed, or not found. The platform records it, so a resize shows in the cell registry.
+       */
+      machineType: string | null;
     }
   | { ok: false; op: "gcp-instance-get"; instanceName: string; detail: string };
 
@@ -7506,6 +7511,8 @@ interface ComputeInstanceAddressResponse {
   metadata?: { fingerprint?: unknown; items?: unknown };
   /** planning/47 review N1: when the VM last started (RFC 3339), checked by rfc3339TimestampOf. */
   lastStartTimestamp?: unknown;
+  /** The machine type as a URL, e.g. .../zones/<zone>/machineTypes/e2-standard-2; checked by machineTypeShortNameOf. */
+  machineType?: unknown;
   error?: ComputeInsertResponse["error"];
 }
 
@@ -7525,6 +7532,30 @@ export function rfc3339TimestampOf(value: unknown): string | null {
     return null;
   }
   return value;
+}
+
+/** A machine-type short name as Google writes one (e.g. e2-standard-2, n2-custom-4-8192). */
+const MACHINE_TYPE_SHORT_NAME_RE = /^[a-z0-9]+-[a-z0-9-]+$/;
+const MACHINE_TYPE_SHORT_NAME_MAX_LENGTH = 63;
+
+/**
+ * The short machine-type name at the end of Google's machineType URL, or null. The URL is never passed
+ * through: only its last path segment, and only when that segment matches the machine-type grammar. A
+ * missing or malformed value gives null, so the caller keeps what it already records. PURE and exported
+ * for the unit tests.
+ */
+export function machineTypeShortNameOf(value: unknown): string | null {
+  if (typeof value !== "string" || value.length === 0) {
+    return null;
+  }
+  const lastSegment = value.slice(value.lastIndexOf("/") + 1);
+  if (lastSegment.length > MACHINE_TYPE_SHORT_NAME_MAX_LENGTH) {
+    return null;
+  }
+  if (!MACHINE_TYPE_SHORT_NAME_RE.test(lastSegment)) {
+    return null;
+  }
+  return lastSegment;
 }
 
 /** planning/47 review L7: the metadata keys besides `startup-script` that run code at boot or stop. */
@@ -7673,6 +7704,7 @@ export async function readComputeInstanceAddress(params: GcpInstanceGetParams, e
       metadata: null,
       externalIp: null,
       lastStartTimestamp: null,
+      machineType: null,
     };
   }
   if (response.status === 401 || response.status === 403) {
@@ -7704,6 +7736,7 @@ export async function readComputeInstanceAddress(params: GcpInstanceGetParams, e
     metadata: await bootMetadataFactsOf(body?.metadata),
     externalIp: firstInterfaceExternalIp(body),
     lastStartTimestamp: rfc3339TimestampOf(body?.lastStartTimestamp),
+    machineType: machineTypeShortNameOf(body?.machineType),
   };
 }
 
