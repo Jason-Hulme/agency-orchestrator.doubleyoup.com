@@ -14,17 +14,21 @@
 //   - media-bulk-credential asks Cloudflare for one bucket, one prefix, object-read-write, the requested TTL;
 //   - media-backup-read-credential (agency-orchestrator#67) asks for object-read-only, only the live prefix and/or
 //     trash/, at most 1 hour, and refuses any other prefix, permission field or TTL;
+//   - media-backup-drive-token (agency-orchestrator#90) takes no params, mints with the fixed Drive scope from the
+//     agency's own GCP_SERVICE_ACCOUNT_KEY, and never echoes Google's answer or the token in a failure or a log;
 //   - no answer or error carries MEDIA_SITE_SECRET, the R2 token or its derived S3 secret.
 
 import { describe, it, expect, vi, afterEach, beforeEach } from "vitest";
 // @ts-ignore (see test/hub58-ops.test.ts for why this is ignored)
 import rawMediaParamsSource from "../src/dispatch-params-media.ts?raw";
 import type { Env } from "../src/env.js";
-import { DISPATCH_OPS } from "../src/dispatch-verify.js";
+import { DISPATCH_OPS, canonicalizeDispatchJob } from "../src/dispatch-verify.js";
+import { readPinnedServiceAccountKey } from "../src/actuate.js";
 import worker from "../src/index.js";
 import { DISPATCH_OP_REGISTRY } from "../src/ops.js";
 import {
   mediaLiveKeyViolation,
+  validateMediaBackupDriveTokenParams,
   validateMediaBackupReadCredentialParams,
   validateMediaBucketProtectParams,
   validateMediaBulkCredentialParams,
@@ -45,6 +49,7 @@ import { resetMediaStoreIdentityCache } from "../src/media-store.js";
 import {
   MEDIA_TRASH_EXPIRE_SECONDS,
   MEDIA_TRASH_LOCK_SECONDS,
+  actuateMediaBackupDriveToken,
   actuateMediaBackupReadCredential,
   actuateMediaBucketProtect,
   actuateMediaBulkCredential,
@@ -57,7 +62,7 @@ import { presignS3Put } from "../src/sigv4.js";
 
 const mediaParamsSource: string = rawMediaParamsSource as string;
 // The app's copy of src/dispatch-params-media.ts pins the SAME value. Change both twins and both pins together.
-const MEDIA_PARAMS_SHA256 = "12ea94e28c5785c19238496cacaa28e2a7f367709b6846b03f7fe9c78ee4c832";
+const MEDIA_PARAMS_SHA256 = "c614fe5862e6399f0a6868d70726b89781c7bfbf46562570f9bda709596b9f5d";
 
 const ACCOUNT_ID = "043e3bdaf4a6849a2d745269084c0e5f";
 const R2_TOKEN = "r2-provision-token-must-not-be-echoed";
@@ -460,7 +465,7 @@ afterEach(() => {
 // ── registry + twin ────────────────────────────────────────────────────────────────────────────────────
 
 describe("hub#222 registry and twin", () => {
-  it("all seven ops are allowlisted and registered", () => {
+  it("all eight ops are allowlisted and registered", () => {
     const ops = [
       "media-bucket-protect",
       "media-site-credential-install",
@@ -469,6 +474,7 @@ describe("hub#222 registry and twin", () => {
       "media-restore",
       "media-bulk-credential",
       "media-backup-read-credential",
+      "media-backup-drive-token",
     ] as const;
     for (const op of ops) {
       expect(DISPATCH_OPS).toContain(op);
@@ -1731,5 +1737,265 @@ describe("agency-orchestrator#67 media-backup-read-credential", () => {
     expect(result).toMatchObject({ ok: true, op: "media-bulk-credential", prefix: "acme/" });
     const call = fake.calls.find((entry) => entry.url.endsWith("/r2/temp-access-credentials"));
     expect(JSON.parse(call?.body ?? "{}")).toMatchObject({ permission: "object-read-write", prefixes: ["acme/"], ttlSeconds: 43200 });
+  });
+});
+
+// ── agency-orchestrator#90: media-backup-drive-token ──────────────────────────────────────────────────
+
+const GOOGLE_TOKEN_URI = "https://oauth2.googleapis.com/token";
+const AGENCY_GCP_PROJECT = "agency-example-project";
+const DRIVE_ACCESS_TOKEN = "ya29.drive-token-must-stay-in-the-answer-only";
+const GOOGLE_ERROR_BODY_MARKER = "google-error-body-must-not-be-echoed";
+
+function bytesToBase64(bytes: Uint8Array): string {
+  let binary = "";
+  for (const byte of bytes) {
+    binary += String.fromCharCode(byte);
+  }
+  return btoa(binary);
+}
+
+/** A REAL service-account key JSON with a fresh RSA key, so the RS256 JWT mint runs for real (only the fetch is mocked). */
+async function makeServiceAccountKey(projectId: string): Promise<string> {
+  const keyPair = (await crypto.subtle.generateKey(
+    { name: "RSASSA-PKCS1-v1_5", modulusLength: 2048, publicExponent: new Uint8Array([1, 0, 1]), hash: "SHA-256" },
+    true,
+    ["sign", "verify"],
+  )) as CryptoKeyPair;
+  const pkcs8 = new Uint8Array((await crypto.subtle.exportKey("pkcs8", keyPair.privateKey)) as ArrayBuffer);
+  const base64Lines = bytesToBase64(pkcs8).match(/.{1,64}/g) ?? [];
+  const pem = `-----BEGIN PRIVATE KEY-----\n${base64Lines.join("\n")}\n-----END PRIVATE KEY-----\n`;
+  return JSON.stringify({
+    type: "service_account",
+    project_id: projectId,
+    private_key: pem,
+    client_email: `media-backup@${projectId}.iam.gserviceaccount.com`,
+    token_uri: GOOGLE_TOKEN_URI,
+  });
+}
+
+/** Decode the claims segment of a JWT assertion (base64url, no padding). */
+function jwtClaimsOf(assertion: string): Record<string, unknown> {
+  const claimsSegment = assertion.split(".")[1];
+  const padded = claimsSegment
+    .replace(/-/g, "+")
+    .replace(/_/g, "/")
+    .padEnd(Math.ceil(claimsSegment.length / 4) * 4, "=");
+  return JSON.parse(atob(padded)) as Record<string, unknown>;
+}
+
+interface GoogleTokenCall {
+  url: string;
+  claims: Record<string, unknown>;
+}
+
+/** Mock Google's token endpoint. Every call is recorded with the claims of its JWT assertion. */
+function mockGoogleTokenEndpoint(reply: () => Response): GoogleTokenCall[] {
+  const calls: GoogleTokenCall[] = [];
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    const form = new URLSearchParams(String(init?.body ?? ""));
+    const assertion = form.get("assertion") ?? "";
+    calls.push({ url, claims: assertion === "" ? {} : jwtClaimsOf(assertion) });
+    return reply();
+  });
+  return calls;
+}
+
+function googleTokenReply(): Response {
+  return new Response(JSON.stringify({ access_token: DRIVE_ACCESS_TOKEN, expires_in: 3599, token_type: "Bearer" }), {
+    status: 200,
+    headers: { "content-type": "application/json" },
+  });
+}
+
+describe("agency-orchestrator#90 media-backup-drive-token", () => {
+  let serviceAccountKey: string;
+  beforeEach(async () => {
+    serviceAccountKey = await makeServiceAccountKey(AGENCY_GCP_PROJECT);
+  });
+
+  it("the validator takes no params and refuses any field, also a scope, a subject or a Drive ID", () => {
+    expect(validateMediaBackupDriveTokenParams({})).toEqual({ ok: true, params: {} });
+    for (const field of ["scope", "sub", "serviceAccount", "sharedDriveId", "folderId", "anything"]) {
+      expect(validateMediaBackupDriveTokenParams({ [field]: "x" })).toEqual({
+        ok: false,
+        reason: `media-backup-drive-token does not take "${field}"`,
+      });
+    }
+    expect(validateMediaBackupDriveTokenParams(null).ok).toBe(false);
+    expect(validateMediaBackupDriveTokenParams([]).ok).toBe(false);
+    expect(validateMediaBackupDriveTokenParams("{}").ok).toBe(false);
+  });
+
+  it("mints with the fixed Drive scope and the agency's own service account, and answers the token facts", async () => {
+    const calls = mockGoogleTokenEndpoint(googleTokenReply);
+    const result = await actuateMediaBackupDriveToken({}, env({ GCP_SERVICE_ACCOUNT_KEY: serviceAccountKey }));
+    expect(result).toEqual({
+      ok: true,
+      op: "media-backup-drive-token",
+      accessToken: DRIVE_ACCESS_TOKEN,
+      tokenType: "Bearer",
+      expiresAt: new Date(NOW + 3600 * 1000).toISOString(),
+      serviceAccount: `media-backup@${AGENCY_GCP_PROJECT}.iam.gserviceaccount.com`,
+      scope: "https://www.googleapis.com/auth/drive",
+    });
+    expect(calls.length).toBe(1);
+    expect(calls[0].url).toBe(GOOGLE_TOKEN_URI);
+    expect(calls[0].claims.scope).toBe("https://www.googleapis.com/auth/drive");
+    expect(calls[0].claims.iss).toBe(`media-backup@${AGENCY_GCP_PROJECT}.iam.gserviceaccount.com`);
+    expect(calls[0].claims.sub).toBeUndefined();
+  });
+
+  it("the scope stays fixed when a caller skips the validator and passes a scope", async () => {
+    const calls = mockGoogleTokenEndpoint(googleTokenReply);
+    const smuggled = { scope: "https://www.googleapis.com/auth/cloud-platform" } as unknown as Record<string, never>;
+    const result = await actuateMediaBackupDriveToken(smuggled, env({ GCP_SERVICE_ACCOUNT_KEY: serviceAccountKey }));
+    expect(result).toMatchObject({ ok: true, scope: "https://www.googleapis.com/auth/drive" });
+    expect(calls[0].claims.scope).toBe("https://www.googleapis.com/auth/drive");
+  });
+
+  it("an unset key is a clean ok:false that names the secret, and calls nothing", async () => {
+    const calls = mockGoogleTokenEndpoint(googleTokenReply);
+    const result = await actuateMediaBackupDriveToken({}, env({ GCP_SERVICE_ACCOUNT_KEY: undefined }));
+    expect(result).toEqual({
+      ok: false,
+      op: "media-backup-drive-token",
+      detail: "GCP_SERVICE_ACCOUNT_KEY is not configured on this Worker.",
+    });
+    expect(calls.length).toBe(0);
+  });
+
+  it("a malformed key is ok:false without the key's contents, and calls nothing", async () => {
+    const calls = mockGoogleTokenEndpoint(googleTokenReply);
+    const notJson = await actuateMediaBackupDriveToken({}, env({ GCP_SERVICE_ACCOUNT_KEY: "not-json-secret-material" }));
+    expect(notJson).toMatchObject({ ok: false, op: "media-backup-drive-token" });
+    expect(JSON.stringify(notJson)).not.toContain("not-json-secret-material");
+    const noPrivateKey = await actuateMediaBackupDriveToken(
+      {},
+      env({ GCP_SERVICE_ACCOUNT_KEY: JSON.stringify({ client_email: "a@b.iam.gserviceaccount.com" }) }),
+    );
+    expect(noPrivateKey).toMatchObject({ ok: false, detail: expect.stringContaining("private_key") });
+    expect(calls.length).toBe(0);
+  });
+
+  it("a Google refusal is a redacted failure: no Google response body, no token, no private key", async () => {
+    mockGoogleTokenEndpoint(
+      () =>
+        new Response(JSON.stringify({ error: "invalid_grant", error_description: GOOGLE_ERROR_BODY_MARKER, access_token: DRIVE_ACCESS_TOKEN }), {
+          status: 400,
+          headers: { "content-type": "application/json" },
+        }),
+    );
+    const result = await actuateMediaBackupDriveToken({}, env({ GCP_SERVICE_ACCOUNT_KEY: serviceAccountKey }));
+    expect(result).toMatchObject({ ok: false, op: "media-backup-drive-token" });
+    const text = JSON.stringify(result);
+    expect(text).not.toContain(GOOGLE_ERROR_BODY_MARKER);
+    expect(text).not.toContain("invalid_grant");
+    expect(text).not.toContain(DRIVE_ACCESS_TOKEN);
+    expect(text).not.toContain("PRIVATE KEY");
+  });
+
+  it("a network failure is a redacted failure too", async () => {
+    vi.spyOn(globalThis, "fetch").mockRejectedValue(new Error(`socket closed ${GOOGLE_ERROR_BODY_MARKER}`));
+    const result = await actuateMediaBackupDriveToken({}, env({ GCP_SERVICE_ACCOUNT_KEY: serviceAccountKey }));
+    expect(result).toMatchObject({ ok: false, op: "media-backup-drive-token" });
+    expect(JSON.stringify(result)).not.toContain(GOOGLE_ERROR_BODY_MARKER);
+  });
+
+  it("logs nothing: neither the token on success nor Google's body on failure", async () => {
+    const consoleSpies = [
+      vi.spyOn(console, "log"),
+      vi.spyOn(console, "info"),
+      vi.spyOn(console, "warn"),
+      vi.spyOn(console, "error"),
+      vi.spyOn(console, "debug"),
+    ];
+    mockGoogleTokenEndpoint(googleTokenReply);
+    await actuateMediaBackupDriveToken({}, env({ GCP_SERVICE_ACCOUNT_KEY: serviceAccountKey }));
+    vi.mocked(globalThis.fetch).mockImplementation(async () => new Response(GOOGLE_ERROR_BODY_MARKER, { status: 500 }));
+    await actuateMediaBackupDriveToken({}, env({ GCP_SERVICE_ACCOUNT_KEY: serviceAccountKey }));
+    for (const spy of consoleSpies) {
+      expect(spy).not.toHaveBeenCalled();
+    }
+  });
+
+  it("through POST /actuate: a signed job mints once, and its replay is refused and mints nothing", async () => {
+    const signingKeys = (await crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"])) as CryptoKeyPair;
+    const spki = new Uint8Array((await crypto.subtle.exportKey("spki", signingKeys.publicKey)) as ArrayBuffer);
+    const publicKeyPem = `-----BEGIN PUBLIC KEY-----\n${bytesToBase64(spki)}\n-----END PUBLIC KEY-----\n`;
+    // The single-use nonce store, as the real NonceStore Durable Object answers. The Worker keeps no answer for a
+    // replay: a replay is refused before the op runs.
+    const spentNonces = new Set<string>();
+    const nonceStore = {
+      idFromName: (name: string) => name,
+      get: () => ({
+        consume: async (nonce: string) => {
+          if (spentNonces.has(nonce)) {
+            return "replay" as const;
+          }
+          spentNonces.add(nonce);
+          return "fresh" as const;
+        },
+      }),
+    };
+    const job = {
+      op: "media-backup-drive-token",
+      params: "{}",
+      accountId: ACCOUNT_ID,
+      timestamp: new Date(NOW).toISOString(),
+      nonce: "90a90a90a90a90a90a90a90a90a90a90",
+    } as const;
+    const canonical = canonicalizeDispatchJob(job);
+    const signature = bytesToBase64(
+      new Uint8Array(await crypto.subtle.sign({ name: "Ed25519" }, signingKeys.privateKey, new TextEncoder().encode(canonical))),
+    );
+    const workerEnv = env({
+      DY_SIGNING_PUBLIC_KEY: publicKeyPem,
+      GCP_SERVICE_ACCOUNT_KEY: serviceAccountKey,
+      NONCE_STORE: nonceStore as unknown as Env["NONCE_STORE"],
+    });
+    const calls = mockGoogleTokenEndpoint(googleTokenReply);
+    const send = () =>
+      worker.fetch(
+        new Request("https://worker.example/actuate", {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ job, signature }),
+        }),
+        workerEnv,
+      );
+
+    const first = await send();
+    expect(first.status).toBe(200);
+    expect(await first.json()).toMatchObject({ ok: true, op: "media-backup-drive-token", accessToken: DRIVE_ACCESS_TOKEN });
+
+    const replay = await send();
+    expect(replay.status).toBe(401);
+    const replayText = await replay.text();
+    expect(replayText).toContain("replay");
+    expect(replayText).not.toContain(DRIVE_ACCESS_TOKEN);
+    expect(calls.length).toBe(1);
+  });
+
+  it("the gcp-* key pin is unchanged: the key's own project passes, another project is refused", async () => {
+    const pinned = readPinnedServiceAccountKey(env({ GCP_SERVICE_ACCOUNT_KEY: serviceAccountKey }), AGENCY_GCP_PROJECT);
+    expect(pinned).toMatchObject({
+      ok: true,
+      clientEmail: `media-backup@${AGENCY_GCP_PROJECT}.iam.gserviceaccount.com`,
+      tokenUri: GOOGLE_TOKEN_URI,
+    });
+    expect(Object.keys(pinned).sort()).toEqual(["clientEmail", "ok", "privateKeyPem", "tokenUri"]);
+    const otherProject = readPinnedServiceAccountKey(env({ GCP_SERVICE_ACCOUNT_KEY: serviceAccountKey }), "another-project");
+    expect(otherProject).toEqual({
+      ok: false,
+      detail:
+        `project "another-project" does not match the service-account key's own project ("${AGENCY_GCP_PROJECT}")` +
+        " — a resource is only created in the agency's own project.",
+    });
+    expect(readPinnedServiceAccountKey(env({ GCP_SERVICE_ACCOUNT_KEY: undefined }), AGENCY_GCP_PROJECT)).toEqual({
+      ok: false,
+      detail: "GCP_SERVICE_ACCOUNT_KEY is not configured on this Worker.",
+    });
   });
 });

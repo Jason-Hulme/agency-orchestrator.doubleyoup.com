@@ -31,12 +31,20 @@
 // understand is ok:false with the reason.
 
 import type { Env } from "./env.js";
-import { CF_API, cloudflareErrorMessage, cloudflareHeaders, readBodyCapped, type CloudflareEnvelope } from "./actuate.js";
+import {
+  CF_API,
+  cloudflareErrorMessage,
+  cloudflareHeaders,
+  readBodyCapped,
+  readServiceAccountKey,
+  type CloudflareEnvelope,
+} from "./actuate.js";
 import { actuateR2SiteKeyRevoke } from "./actuate-r2-media.js";
 import {
   MEDIA_TRASH_PREFIX,
   mediaBucketSitePrefix,
   mediaBackupReadAllowedPrefixes,
+  type MediaBackupDriveTokenParams,
   type MediaBackupReadCredentialParams,
   type MediaBucketProtectParams,
   type MediaBulkCredentialParams,
@@ -56,6 +64,7 @@ import {
   type MediaTrashEntry,
 } from "./media-store.js";
 import { errorMessage, stripTrailingSlash } from "./util.js";
+import { GOOGLE_SCOPE_DRIVE, mintGoogleAccessToken } from "./validators.js";
 
 /** The ids of the two rules this op owns. Every other rule id is left alone. */
 export const MEDIA_TRASH_LIFECYCLE_RULE_ID = "doubleyoup-trash-expire";
@@ -692,5 +701,73 @@ export async function actuateMediaBackupReadCredential(
     secretAccessKey,
     sessionToken,
     expiresAt: new Date(requestedAtMs + params.ttlSeconds * 1000).toISOString(),
+  };
+}
+
+// ── media-backup-drive-token (agency-orchestrator#90) ───────────────────────────────────────────────────
+
+// Google gives a service-account access token a lifetime of one hour. mintGoogleAccessToken returns only the token,
+// so the expiry is counted from the moment the request left: the reported expiry is never later than Google's.
+const GOOGLE_ACCESS_TOKEN_LIFETIME_SECONDS = 3600;
+
+/**
+ * The answer of media-backup-drive-token. accessToken is the credential; every other field is a non-secret fact about
+ * it. A failure carries no token and no Google response body: its detail is a fixed text written here.
+ */
+export type MediaBackupDriveTokenResult =
+  | {
+      ok: true;
+      op: "media-backup-drive-token";
+      accessToken: string;
+      tokenType: "Bearer";
+      expiresAt: string;
+      serviceAccount: string;
+      scope: typeof GOOGLE_SCOPE_DRIVE;
+    }
+  | { ok: false; op: "media-backup-drive-token"; detail: string };
+
+/**
+ * Mint a short-lived Google Drive access token from the agency's OWN service-account key (GCP_SERVICE_ACCOUNT_KEY), for
+ * the backup runner's uploads to the agency's Shared Drive. The scope is fixed here; the job has no field to choose a
+ * scope, an identity or a destination. The Drive ID is app config: the agency adds the service account's e-mail to
+ * its Shared Drive, so the token reaches only what the agency shared with it.
+ *
+ * The token must never reach a log, an error, telemetry, a durable job or a replay record. That is why the failure
+ * path drops the thrown error: mintGoogleAccessToken puts the Google response body into its message.
+ */
+export async function actuateMediaBackupDriveToken(
+  _params: MediaBackupDriveTokenParams,
+  env: Env,
+): Promise<MediaBackupDriveTokenResult> {
+  const key = readServiceAccountKey(env);
+  if (!key.ok) {
+    return { ok: false, op: "media-backup-drive-token", detail: key.detail };
+  }
+  const requestedAtMs = Date.now();
+  let accessToken: string;
+  try {
+    accessToken = await mintGoogleAccessToken({
+      clientEmail: key.clientEmail,
+      privateKeyPem: key.privateKeyPem,
+      tokenUri: key.tokenUri,
+      scope: GOOGLE_SCOPE_DRIVE,
+    });
+  } catch {
+    return {
+      ok: false,
+      op: "media-backup-drive-token",
+      detail:
+        "could not mint a Google Drive token from GCP_SERVICE_ACCOUNT_KEY: check that the key is valid and not revoked, " +
+        "and that the Google Drive API is enabled in the agency's GCP project.",
+    };
+  }
+  return {
+    ok: true,
+    op: "media-backup-drive-token",
+    accessToken,
+    tokenType: "Bearer",
+    expiresAt: new Date(requestedAtMs + GOOGLE_ACCESS_TOKEN_LIFETIME_SECONDS * 1000).toISOString(),
+    serviceAccount: key.clientEmail,
+    scope: GOOGLE_SCOPE_DRIVE,
   };
 }
