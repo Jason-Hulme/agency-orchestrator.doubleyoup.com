@@ -33,7 +33,7 @@ Worker never persists them anywhere else and we never hold them. See
 
 | Name | Type | Purpose |
 | --- | --- | --- |
-| `APP_BASE_URL` | var | our control-plane app base, e.g. `https://app.doubleyoup.com` |
+| `APP_BASE_URL` | var | our control-plane app base, e.g. `https://hosting.aireply.ai` |
 | `DY_CLIENT_ID` / `DY_CLIENT_SECRET` | secrets | Direction-A OAuth2 client credentials issued by our app at onboarding. This Worker sends `DY_CLIENT_SECRET` to our app's `/oauth/token` on every token exchange, so our app sees it in transit (it stores only a hash). `DY_CLIENT_SECRET` is also the root of your session gate's minter caller key. That key stops the OTHER scripts in your Cloudflare account from minting session ID tokens; it does not hide anything from our app. **After you change `DY_CLIENT_SECRET`, have the platform deploy the gate of each of your cells at once** (orchestrator: `npm run cell-session-path -- gate --cell <cell> --apply`): until then, every session on that cell answers 503. `/validate` reports whether each deployed gate carries the current key (`cfDns.workersScope.gateCallerKeys`) |
 | `GCP_SERVICE_ACCOUNT_KEY` | secret | the entire Google Cloud service-account JSON |
 | `S3_ACCESS_KEY_ID` / `S3_SECRET_ACCESS_KEY` / `S3_REGION` / `S3_BUCKET` | secrets | object-store (backup) credentials — **Cloudflare R2 recommended**, or AWS S3 (region defaults to `us-east-1`; use `auto` for R2) |

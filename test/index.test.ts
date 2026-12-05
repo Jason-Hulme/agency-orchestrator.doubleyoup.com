@@ -45,7 +45,7 @@ describe("GET / setup page", () => {
   it("falls back to the public app host when APP_BASE_URL is empty", async () => {
     const response = await worker.fetch(request("GET", "/"), { ...baseEnv, APP_BASE_URL: "" });
     const html = await response.text();
-    expect(html).toContain("https://app.doubleyoup.com/onboarding");
+    expect(html).toContain("https://hosting.aireply.ai/onboarding");
   });
 });
 

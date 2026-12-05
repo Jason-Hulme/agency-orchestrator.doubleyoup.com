@@ -9,7 +9,7 @@
 // go green.
 export interface Env {
   // ── Public config (wrangler.toml [vars]) ──────────────────────────────────
-  // Our control-plane app base URL, e.g. "https://app.doubleyoup.com".
+  // Our control-plane app base URL, e.g. "https://hosting.aireply.ai".
   APP_BASE_URL: string;
 
   // ── Direction-B replay protection (Durable Object binding) ────────────────

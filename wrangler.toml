@@ -82,7 +82,7 @@ main = "src/index.ts"
 compatibility_date = "2026-01-01"
 
 [vars]
-APP_BASE_URL = "https://app.doubleyoup.com"
+APP_BASE_URL = "https://hosting.aireply.ai"
 # Optional branded-media vars (hub#133). Uncomment to override the defaults:
 # MEDIA_WORKER_SCRIPT = "doubleyoup-media"
 # MEDIA_HOSTMAP_KV_ID = "<32-hex id of your HOSTMAP namespace>"
