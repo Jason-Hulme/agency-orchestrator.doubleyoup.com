@@ -11,7 +11,7 @@
 // test suite pins the sha256 of the whole file (here: test/media-soft-delete.test.ts). Change both twins and both
 // pins together. That is why the file imports nothing: the same bytes must compile in both repos.
 //
-// Seven Direction-B ops:
+// Eight Direction-B ops:
 //   media-bucket-protect           the `trash/` lifecycle rule (expire after 31 days) and the `trash/` bucket lock
 //                                  (30 days) on ONE media bucket. Idempotent: it keeps every other rule.
 //   media-site-credential-install  write the Worker-mode wp-config constants (DOUBLEYOUP_MEDIA_WORKER_URL,
@@ -24,6 +24,9 @@
 //                                  bulk offload engine only.
 //   media-backup-read-credential   a short-lived R2 temporary credential, object-read-only, for ONE bucket and the
 //                                  site's live prefix and/or trash/, for the platform backup runner (infra#132).
+//   media-backup-drive-token       a short-lived Google Drive access token from the agency's OWN service-account key,
+//                                  for the backup runner's uploads to the agency's Shared Drive (agency-orchestrator#90).
+//                                  No params: the scope is fixed on the Worker, and the Drive ID lives in the app.
 //
 // Every bucket is `doubleyoup-media-<prefix>` (isR2MediaBucketName), and every live key is `<prefix>/...`, the shape
 // the mu-plugin writes (doubleyoup_r2_prefix() . '/' . <uploads-relative path>).
@@ -507,4 +510,23 @@ export function validateMediaBackupReadCredentialParams(raw: unknown): MediaPara
     };
   }
   return { ok: true, params: { bucket: raw.bucket, prefixes, ttlSeconds: ttl as number } };
+}
+
+// ── media-backup-drive-token (agency-orchestrator#90) ───────────────────────────────────────────────────
+
+/**
+ * No fields. The Worker fixes the Drive scope and uses the agency's own service account, so a job can not choose a
+ * scope, an identity or a destination. The Shared Drive ID is app config, not part of this op.
+ */
+export type MediaBackupDriveTokenParams = Record<string, never>;
+
+export function validateMediaBackupDriveTokenParams(raw: unknown): MediaParamsVerdict<MediaBackupDriveTokenParams> {
+  if (!isPlainObject(raw)) {
+    return { ok: false, reason: "params must be a JSON object" };
+  }
+  const unknownKey = unknownKeyReason(raw, [], "media-backup-drive-token");
+  if (unknownKey !== null) {
+    return { ok: false, reason: unknownKey };
+  }
+  return { ok: true, params: {} };
 }

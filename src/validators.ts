@@ -1142,6 +1142,10 @@ interface GoogleTokenResponse {
 export const GOOGLE_SCOPE_CLOUD_PLATFORM_READ_ONLY = "https://www.googleapis.com/auth/cloud-platform.read-only";
 export const GOOGLE_SCOPE_CLOUD_PLATFORM = "https://www.googleapis.com/auth/cloud-platform";
 export const GOOGLE_SCOPE_IAM = "https://www.googleapis.com/auth/iam";
+// agency-orchestrator#90: the media-backup-drive-token op (actuate-media.ts) mints with this scope, and only that op.
+// It is fixed in code: the job can not choose a scope. The token reaches only the Shared Drive the agency shared
+// with its service account.
+export const GOOGLE_SCOPE_DRIVE = "https://www.googleapis.com/auth/drive";
 
 // Mint a Google OAuth2 access token via the JWT-bearer grant (RFC 7523 /
 // Google's "server-to-server" flow): build a JWT signed with the service
