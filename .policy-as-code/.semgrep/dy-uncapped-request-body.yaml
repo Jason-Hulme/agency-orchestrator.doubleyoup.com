@@ -12,8 +12,9 @@
 # the Worker called) is not matched: its size is a separate question and the audit did not raise it.
 #
 # ERROR: a new uncapped read must fail CI. Three routes read their body whole on the day the rule landed
-# (/actuate, /enroll-host and the Drive broker's token route). Each carries a `nosemgrep` that cites the
-# open fix issue Jason-Hulme/doubleyoup#758; the fix PR removes them.
+# (/actuate, /enroll-host and the Drive broker's token route; agency-orchestrator#90 removed the broker).
+# Each remaining one carries a `nosemgrep` that cites the open fix issue Jason-Hulme/doubleyoup#758; the
+# fix PR removes them.
 rules:
   - id: dy-uncapped-request-body
     message: >-

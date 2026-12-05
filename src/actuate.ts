@@ -158,6 +158,7 @@ import type { EdgeGateDeployResult } from "./actuate-edge-gate.js";
 import type { GcpInstanceStartupScriptPinResult } from "./actuate-startup-script-pin.js";
 import type {
   MediaBucketProtectResult,
+  MediaBackupDriveTokenResult,
   MediaBackupReadCredentialResult,
   MediaBulkCredentialResult,
   MediaRestoreResult,
@@ -893,7 +894,9 @@ export type ActuateResult =
   | MediaTrashListResult
   | MediaRestoreResult
   | MediaBulkCredentialResult
-  | MediaBackupReadCredentialResult;
+  | MediaBackupReadCredentialResult
+  // agency-orchestrator#90: a Drive token from the agency's own service-account key, for media backups.
+  | MediaBackupDriveTokenResult;
 
 export interface CloudflareEnvelope {
   success?: boolean;
@@ -5038,12 +5041,17 @@ export type PinnedServiceAccountKey =
   | { ok: true; clientEmail: string; privateKeyPem: string; tokenUri: string }
   | { ok: false; detail: string };
 
+/** The agency's service-account key, parsed (no project pin) — or why it can not be used. */
+export type ParsedServiceAccountKey =
+  | { ok: true; clientEmail: string; privateKeyPem: string; tokenUri: string; projectId: string | undefined }
+  | { ok: false; detail: string };
+
 /**
- * Steps 1 and 2 of mintPinnedGcpAccessToken (read + parse GCP_SERVICE_ACCOUNT_KEY, then PIN `project`
- * to the key's OWN project_id), as one function so the access-token mint and the planning/49 ID-token
- * mint cannot drift apart on the agency-boundary check. Makes NO network call.
+ * Step 1 of readPinnedServiceAccountKey: read and parse GCP_SERVICE_ACCOUNT_KEY. Shared with the
+ * media-backup-drive-token op (agency-orchestrator#90), which needs the agency's own key but no project.
+ * Makes NO network call. A detail never carries the key's contents.
  */
-export function readPinnedServiceAccountKey(env: Env, project: string): PinnedServiceAccountKey {
+export function readServiceAccountKey(env: Env): ParsedServiceAccountKey {
   if (!env.GCP_SERVICE_ACCOUNT_KEY) {
     return { ok: false, detail: "GCP_SERVICE_ACCOUNT_KEY is not configured on this Worker." };
   }
@@ -5070,15 +5078,34 @@ export function readPinnedServiceAccountKey(env: Env, project: string): PinnedSe
         "GCP_SERVICE_ACCOUNT_KEY is missing client_email or private_key — use a service-account key, not an OAuth client ID.",
     };
   }
-  if (!key.project_id || project !== key.project_id) {
+  return {
+    ok: true,
+    clientEmail,
+    privateKeyPem,
+    tokenUri: key.token_uri || GOOGLE_DEFAULT_TOKEN_URI,
+    projectId: key.project_id,
+  };
+}
+
+/**
+ * Steps 1 and 2 of mintPinnedGcpAccessToken (read + parse GCP_SERVICE_ACCOUNT_KEY, then PIN `project`
+ * to the key's OWN project_id), as one function so the access-token mint and the planning/49 ID-token
+ * mint cannot drift apart on the agency-boundary check. Makes NO network call.
+ */
+export function readPinnedServiceAccountKey(env: Env, project: string): PinnedServiceAccountKey {
+  const key = readServiceAccountKey(env);
+  if (!key.ok) {
+    return key;
+  }
+  if (!key.projectId || project !== key.projectId) {
     return {
       ok: false,
       detail:
         `project "${project}" does not match the service-account key's own project` +
-        `${key.project_id ? ` ("${key.project_id}")` : ""} — a resource is only created in the agency's own project.`,
+        `${key.projectId ? ` ("${key.projectId}")` : ""} — a resource is only created in the agency's own project.`,
     };
   }
-  return { ok: true, clientEmail, privateKeyPem, tokenUri: key.token_uri || GOOGLE_DEFAULT_TOKEN_URI };
+  return { ok: true, clientEmail: key.clientEmail, privateKeyPem: key.privateKeyPem, tokenUri: key.tokenUri };
 }
 
 /** The outcome of minting a Google ID token for an op pinned to `project`. */
