@@ -1,7 +1,7 @@
 // hub#622 / planning/62 §9 — the six self-hosted session ops, Worker side (Node project; fetch mocked).
 //
 // What these tests pin:
-//   - the twin block is unchanged (the sha256 of planning/62 §9.8; app and the orchestrator pin the same value);
+//   - the twin block is the pinned one, with pwt (the sha256 of planning/62 §9.8; app and the orchestrator pin the same value);
 //   - the six op names are allowlisted and registered, exactly as planning/62 names them;
 //   - the §4.1 test vectors of sessionCidr and sessionGrantHost;
 //   - the env control-character refusals of §6.2 (LF, CR, CRLF and NUL in a value are refused, nothing is sent);
@@ -49,7 +49,7 @@ const hostSessionParamsSource: string = rawHostSessionParamsSource as string;
 const TWIN_BLOCK_START_MARKER = "// ── self-hosted session ops (hub#622): twin block start";
 const TWIN_BLOCK_END_MARKER = "// ── self-hosted session ops (hub#622): twin block end";
 // planning/62 §9.8.
-const TWIN_BLOCK_SHA256 = "60298df518ae9f656392705e3edb175b61c67c43351ec63eb5a9e378575a8a34";
+const TWIN_BLOCK_SHA256 = "6b8ab5b7a82c156b5552899dbcfba1655bb23f83149b6399dc8c607fdfe82df1";
 
 // Example values only (planning/62 "Example values").
 const CELL_ID = "clh622testcell000000000001";
@@ -143,6 +143,7 @@ describe("planning/62 §4.1 test vectors", () => {
     expect(hostSessionAnchorIpFor("10.67.5.0/24", "term")).toBe("10.67.5.2");
     expect(hostSessionAnchorIpFor("10.67.5.0/24", "pma")).toBe("10.67.5.3");
     expect(hostSessionAnchorIpFor("10.67.5.0/24", "staging")).toBe("10.67.5.4");
+    expect(hostSessionAnchorIpFor("10.67.5.0/24", "pwt")).toBe("10.67.5.5");
   });
 
   it("the regexes", () => {
@@ -186,6 +187,77 @@ describe("self-hosted session op params", () => {
     ]) {
       expect(validateHostContainerUpsertParams({ ...TERM_UPSERT, ...patch }).ok, JSON.stringify(patch)).toBe(false);
     }
+  });
+
+  describe("pwt- (the Playwright runner, planning/65)", () => {
+    const PWT_UPSERT = {
+      ...TERM_UPSERT,
+      name: "pwt-shop",
+      image: `${IMAGE_REPO}/dy-run-playwright@sha256:${DIGEST}`,
+      nfsVolumes: [{ name: "sites", server: "10.40.3.3", path: "/srv/dy-storage/sites/shop", mountPath: "/sites/shop" }],
+    };
+
+    it("accepts a valid upsert and returns it unchanged", () => {
+      expect(validateHostContainerUpsertParams(PWT_UPSERT)).toEqual({ ok: true, params: PWT_UPSERT });
+    });
+
+    it("refuses a wrong image, including another purpose's image", () => {
+      for (const image of [
+        `${IMAGE_REPO}/dy-run-terminal@sha256:${DIGEST}`,
+        `${IMAGE_REPO}/dy-run-playwright:latest`,
+        `evil.example/dy-run-playwright@sha256:${DIGEST}`,
+      ]) {
+        expect(validateHostContainerUpsertParams({ ...PWT_UPSERT, image }).ok, image).toBe(false);
+      }
+      // The playwright image is refused on the other purposes, too.
+      expect(validateHostContainerUpsertParams({ ...TERM_UPSERT, image: PWT_UPSERT.image }).ok).toBe(false);
+    });
+
+    it("refuses a volume other than sites/<slug>", () => {
+      const volumes = [
+        { name: "sites", server: "10.40.3.3", path: "/srv/dy-storage/sites/other", mountPath: "/sites/other" },
+        { name: "sites", server: "10.40.3.3", path: "/srv/dy-storage/sites/shop/staging", mountPath: "/sites/shop/staging" },
+        { name: "sites", server: "10.40.3.3", path: "/srv/dy-storage/sites", mountPath: "/sites" },
+      ];
+      for (const volume of volumes) {
+        expect(validateHostContainerUpsertParams({ ...PWT_UPSERT, nfsVolumes: [volume] }).ok, volume.path).toBe(false);
+      }
+      // No volume at all.
+      expect(validateHostContainerUpsertParams({ ...PWT_UPSERT, nfsVolumes: [] }).ok).toBe(false);
+    });
+
+    it("refuses a platform/<slug> volume, alone or next to sites/<slug>", () => {
+      const platformVolume = { name: "platform", server: "10.40.3.3", path: "/srv/dy-storage/platform/shop", mountPath: "/platform/shop" };
+      const sitesVolume = PWT_UPSERT.nfsVolumes[0];
+      expect(validateHostContainerUpsertParams({ ...PWT_UPSERT, nfsVolumes: [platformVolume] }).ok).toBe(false);
+      expect(validateHostContainerUpsertParams({ ...PWT_UPSERT, nfsVolumes: [sitesVolume, platformVolume] }).ok).toBe(false);
+    });
+
+    it("refuses a sites/<slug> volume with a mount path other than /sites/<slug>", () => {
+      const wrongMount = { name: "sites", server: "10.40.3.3", path: "/srv/dy-storage/sites/shop", mountPath: "/elsewhere" };
+      expect(validateHostContainerUpsertParams({ ...PWT_UPSERT, nfsVolumes: [wrongMount] }).ok).toBe(false);
+    });
+
+    it("has the anchor .5, and a wrong anchor is not the pwt anchor", () => {
+      const pwtAnchor = hostSessionAnchorIpFor("10.67.5.0/24", "pwt");
+      expect(pwtAnchor).toBe("10.67.5.5");
+      for (const other of ["term", "pma", "staging"] as const) {
+        expect(hostSessionAnchorIpFor("10.67.5.0/24", other)).not.toBe(pwtAnchor);
+      }
+    });
+
+    it("host-container-get and -delete accept pwt-<slug>", () => {
+      const target = { cellId: CELL_ID, hostAgentUrl: HOST_AGENT_URL, name: "pwt-shop" };
+      expect(validateHostContainerGetParams(target)).toEqual({ ok: true, params: target });
+      expect(validateHostContainerDeleteParams(target)).toEqual({ ok: true, params: target });
+      expect(validateHostContainerDeleteParams({ ...target, name: "pwt-shop-staging" }).ok).toBe(false);
+    });
+
+    it("has no route: host-session-route-upsert and -delete refuse a pwt host", () => {
+      const route = { cellId: CELL_ID, zone: ZONE, host: `pwt-shop.${ZONE}` };
+      expect(validateHostSessionRouteUpsertParams(route).ok).toBe(false);
+      expect(validateHostSessionRouteDeleteParams(route).ok).toBe(false);
+    });
   });
 
   it("a refusal of sessionHostKey names the rule, never the value", () => {

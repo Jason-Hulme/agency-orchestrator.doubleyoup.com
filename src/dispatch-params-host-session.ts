@@ -30,12 +30,13 @@ export const HOST_SESSION_OPS = [
 export type HostSessionOp = (typeof HOST_SESSION_OPS)[number];
 
 /** The session purposes a self-hosted cell builds: the host label prefix, and the image name of each. */
-export const HOST_SESSION_PREFIXES = ["term", "pma", "staging"] as const;
+export const HOST_SESSION_PREFIXES = ["term", "pma", "staging", "pwt"] as const;
 export type HostSessionPrefix = (typeof HOST_SESSION_PREFIXES)[number];
 export const HOST_SESSION_IMAGE_NAMES: Readonly<Record<HostSessionPrefix, string>> = {
   term: "dy-run-terminal",
   pma: "dy-run-pma",
   staging: "dy-run-wp",
+  pwt: "dy-run-playwright",
 };
 /** The platform's public session image repo (planning/49 §4.5). Equal to SESSION_IMAGE_REPO. */
 export const HOST_SESSION_IMAGE_REPO = "australia-southeast1-docker.pkg.dev/doubleyoup/dy-run-public";
@@ -167,7 +168,7 @@ export function sessionGrantHost(cellSubnet: string, slot: number): string | nul
   return cidr.slice(0, cidr.length - "0/24".length) + "%";
 }
 
-/** The fixed anchor address of a purpose in the site's session network: term .2, pma .3, staging .4. */
+/** The fixed anchor address of a purpose in the site's session network: term .2, pma .3, staging .4, pwt .5. */
 export function hostSessionAnchorIpFor(sessionCidr: string, prefix: HostSessionPrefix): string {
   const networkBase = sessionCidr.slice(0, sessionCidr.length - "0/24".length);
   if (prefix === "term") {
@@ -175,6 +176,9 @@ export function hostSessionAnchorIpFor(sessionCidr: string, prefix: HostSessionP
   }
   if (prefix === "pma") {
     return `${networkBase}3`;
+  }
+  if (prefix === "pwt") {
+    return `${networkBase}5`;
   }
   return `${networkBase}4`;
 }
@@ -275,6 +279,11 @@ export function hostSessionNfsPathsFor(prefix: HostSessionPrefix, slug: string):
       { path: platformPath, readOnly: true, required: true },
       { path: stagingPlatformPath, readOnly: true, required: false },
     ];
+  }
+  // The Playwright runner (planning/65) reads the specs and writes the report under the site's own _private.
+  // It gets no platform/<slug> mount, so it never sees the site's DB credentials.
+  if (prefix === "pwt") {
+    return [{ path: sitesPath, readOnly: false, required: true }];
   }
   return [
     { path: `${sitesPath}/staging`, readOnly: false, required: true },
@@ -431,7 +440,7 @@ export function validateHostContainerUpsertParams(raw: unknown): HostSessionPara
   }
   const session = splitHostSessionName(name);
   if (session === null) {
-    return { ok: false, reason: "name must be term-<slug>, pma-<slug> or staging-<slug> with a site slug" };
+    return { ok: false, reason: "name must be term-<slug>, pma-<slug>, staging-<slug> or pwt-<slug> with a site slug" };
   }
   const imagePrefix = `${HOST_SESSION_IMAGE_REPO}/${HOST_SESSION_IMAGE_NAMES[session.prefix]}@sha256:`;
   if (typeof image !== "string" || !image.startsWith(imagePrefix) || !HOST_SESSION_IMAGE_DIGEST_RE.test(image.slice(imagePrefix.length))) {
@@ -492,7 +501,7 @@ function validateHostContainerNameOnly(raw: unknown): HostSessionParamsVerdict<H
     return target;
   }
   if (splitHostSessionName(keys.object.name) === null) {
-    return { ok: false, reason: "name must be term-<slug>, pma-<slug> or staging-<slug> with a site slug" };
+    return { ok: false, reason: "name must be term-<slug>, pma-<slug>, staging-<slug> or pwt-<slug> with a site slug" };
   }
   return { ok: true, params: { ...target.params, name: keys.object.name as string } };
 }
@@ -550,7 +559,12 @@ function validateHostSessionRouteParams(raw: unknown): HostSessionParamsVerdict<
     return { ok: false, reason: hostRule };
   }
   const label = host.slice(0, host.length - zone.length - 1);
-  if (label.includes(".") || splitHostSessionName(label) === null) {
+  if (label.includes(".")) {
+    return { ok: false, reason: hostRule };
+  }
+  const session = splitHostSessionName(label);
+  // The Playwright runner (pwt) runs once and is never served: it has no host and no route (planning/65).
+  if (session === null || session.prefix === "pwt") {
     return { ok: false, reason: hostRule };
   }
   return { ok: true, params: { cellId, zone, host } };
