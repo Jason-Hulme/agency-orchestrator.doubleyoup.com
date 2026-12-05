@@ -9089,6 +9089,7 @@ describe("POST /actuate route", () => {
           name: "dy-file-australia-southeast1-1",
           status: "RUNNING",
           lastStartTimestamp: "2026-10-17T03:05:12.345-07:00",
+          machineType: "https://www.googleapis.com/compute/v1/projects/dy-agency-proof/zones/australia-southeast1-a/machineTypes/e2-standard-2",
           networkInterfaces: [
             {
               networkIP: "10.20.0.4",
@@ -9119,6 +9120,8 @@ describe("POST /actuate route", () => {
       externalIp: null,
       // planning/47 review N1: Google's RFC 3339 lastStartTimestamp, passed through as it is.
       lastStartTimestamp: "2026-10-17T03:05:12.345-07:00",
+      // Only the short name of Google's machineType URL, never the URL itself.
+      machineType: "e2-standard-2",
     });
 
     const [getCall] = computeCalls(calls);
@@ -9149,6 +9152,7 @@ describe("POST /actuate route", () => {
       metadata: null,
       externalIp: null,
       lastStartTimestamp: null,
+      machineType: null,
     });
   });
 
@@ -9173,6 +9177,8 @@ describe("POST /actuate route", () => {
         externalIp: null,
         // No lastStartTimestamp in Google's answer (a TERMINATED VM that never started) = null.
         lastStartTimestamp: null,
+        // No machineType in Google's answer = null.
+        machineType: null,
       });
       vi.restoreAllMocks();
     }
