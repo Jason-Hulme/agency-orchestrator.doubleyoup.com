@@ -62,6 +62,7 @@ import { renderSetupPage } from "./setup-page.js";
 import { errorMessage } from "./util.js";
 import { verifyDispatch, signingPublicKey } from "./dispatch-verify.js";
 import { DISPATCH_OP_REGISTRY, parseDispatchParams } from "./ops.js";
+import { readBodyCapped } from "./actuate.js";
 import { nonceExpiresAtMs } from "./nonce-store.js";
 import { handleMediaSiteRequest, isMediaSiteAction } from "./media-site-api.js";
 import { mintSessionGateIdToken, type SessionGateMintResult } from "./session-gate/minter.js";
@@ -215,6 +216,10 @@ async function handleComplete(env: Env): Promise<Response> {
   }
 }
 
+// The largest /actuate body. The biggest signed job carries up to two boot scripts of 256 KiB
+// (HOST_SCRIPT_MAX_BYTES), which are JSON-escaped twice (inside `params`, then inside the body).
+const ACTUATE_BODY_MAX_BYTES = 4 * 1024 * 1024;
+
 // POST /actuate — Direction-B signed dispatch. Body: { job, signature }. The job is
 // verified (ed25519 over the canonical bytes with the agency's own public key, a fresh
 // timestamp, an allowlisted op) BEFORE anything happens; a failed verification returns
@@ -223,10 +228,16 @@ async function handleComplete(env: Env): Promise<Response> {
 // validated for that op, and only then does the op's actuator run — with the agency's
 // OWN credentials, never a platform credential (there is none here).
 async function handleActuate(request: Request, env: Env): Promise<Response> {
+  // The route is public and the body is read BEFORE the signature is checked, so the caller picks the
+  // size. Stream it with a cap: a huge body is cut off and never buffered whole.
+  const read = await readBodyCapped(new Response(request.body), ACTUATE_BODY_MAX_BYTES);
+  if (!read.ok) {
+    console.warn("actuate: refused a body that is missing, unreadable or over the size cap");
+    return json({ ok: false, error: `body must be JSON of at most ${ACTUATE_BODY_MAX_BYTES} bytes` }, 400);
+  }
   let payload: unknown;
   try {
-    // nosemgrep: dy-uncapped-request-body -- known gap from the 2026-12-03 audit (agency-orchestrator#80); stream-cap fix: Jason-Hulme/doubleyoup#758.
-    payload = await request.json();
+    payload = JSON.parse(read.text);
   } catch {
     return json({ ok: false, error: "body must be JSON" }, 400);
   }

@@ -529,6 +529,28 @@ describe("/enroll-host", () => {
     expect(store.used.size).toBe(0);
   });
 
+  it("POST refuses a body over 8 KiB, also when it streams in chunks with no content-length, and burns no code", async () => {
+    const fetchSpy = mockTunnelToken();
+    const store = memoryStore();
+    const environment = env({ ...PIN, HOST_ENROLL_CODE: CODE, CF_DNS_API_TOKEN: "cf", NONCE_STORE: store.binding });
+    const chunk = new TextEncoder().encode("x".repeat(4096));
+    let chunksSent = 0;
+    // An endless chunked body: the handler must stop reading at the cap instead of buffering it whole.
+    const endless = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        chunksSent += 1;
+        controller.enqueue(chunk);
+      },
+    });
+    const request = new Request("https://agency-worker.example/enroll-host", { method: "POST", body: endless, duplex: "half" } as RequestInit);
+    const response = await worker.fetch(request, environment);
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({ code: "bad-request" });
+    expect(chunksSent).toBeLessThan(10);
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(store.used.size).toBe(0);
+  });
+
   it("validateEnrolFactsObject accepts the seven facts only", () => {
     expect(validateEnrolFactsObject(FACTS)).toEqual({ ok: true, facts: FACTS });
     expect(validateEnrolFactsObject({ ...FACTS, hostAgentToken: "x" }).ok).toBe(false);
