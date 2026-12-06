@@ -12,8 +12,9 @@
 // counts against the phase's own rule budget and is never written.
 //
 // COMMON EXCLUSIONS (neither rule counts these requests): the zone's infrastructure hosts
-// (`excludedHosts`), the per-site media hosts (`*-media.<zone>`), verified bots, a request carrying a
-// `wordpress_logged_in_` cookie, and static files (by path extension).
+// (`excludedHosts`), the per-site media hosts (`*-media.<zone>`), verified bots, and static files (by
+// path extension). A `wordpress_logged_in_` cookie is NOT an exclusion (doubleyoup#759): any client can
+// send that cookie, so on Enterprise it let a flood skip both rules. A logged-in editor's requests count.
 //
 // WHAT EACH PLAN ALLOWS — Cloudflare's docs, checked 2026-10-29
 // (https://developers.cloudflare.com/waf/rate-limiting-rules/#availability):
@@ -28,8 +29,8 @@
 //   counting period      Pro up to 60 s, Business up to 600 s, Enterprise up to 65,535 s
 //   mitigation timeout   Pro up to 1 h, Business and Enterprise up to 1 day
 // A clause whose field the zone's plan does not allow is LEFT OUT — never replaced by a wider or a
-// narrower test — and named in `omittedClauses`. On Pro and Business that is exactly one clause: the
-// logged-in cookie (Cookie is not in their field lists), so a logged-in editor's requests count too.
+// narrower test — and named in `omittedClauses`. On Pro and Business no clause is left out; on Free the
+// host and query clauses are.
 //
 // FIELD CHOICES, kept to the fields the availability table names for the plan:
 //   - verified bots: `cf.client.bot`. The table links "Verified Bot" to cf.bot_management.verified_bot,
@@ -38,9 +39,12 @@
 //   - static files: `ends_with(http.request.uri.path, ".css")` per extension — the Path field only.
 //     The table does not name http.request.uri.path.extension, so this module does not rely on it.
 //     ends_with is case-sensitive: an upper-case extension is COUNTED, never exempted (fails safe).
-//   - query arguments: the raw query string (Query), `starts_with(query, "s=") or query contains
-//     "&s="`. The table does not name the decoded argument-map fields. A percent-encoded argument name
-//     is not matched by the expensive rule; the origin rule still counts that request.
+//   - query arguments: the DECODED query string (Query), `starts_with(url_decode(query), "s=") or
+//     url_decode(query) contains "&s="` (doubleyoup#759). The table does not name the argument-map
+//     fields (http.request.uri.args), so this module stays on the Query field. Cloudflare does not
+//     decode the raw query, so without url_decode() a percent-encoded name (`%73=`) reached PHP as
+//     `s=` and skipped the expensive rule. One decode, as PHP does once. A decoded `%26s%3D` inside a
+//     value also counts: that only over-counts a request its sender crafted.
 //
 // CANONICAL TEXT. Hosts are sorted and de-duplicated, so a re-ordered host list renders the same rule
 // and a re-run writes nothing.
@@ -78,7 +82,7 @@ export const RATE_LIMIT_REQUESTS_MAX = 1_000_000;
 export const RATE_LIMIT_STATIC_EXTENSIONS: readonly string[] = ["css", "js", "jpg", "jpeg", "gif", "png", "webp", "svg", "woff", "woff2"];
 
 /** Cloudflare's rule-expression field groups this module uses (labels as in the availability table). */
-export type RateLimitField = "host" | "path" | "query" | "verifiedBot" | "cookie";
+export type RateLimitField = "host" | "path" | "query" | "verifiedBot";
 
 interface RateLimitPlanLimits {
   rules: number;
@@ -96,7 +100,7 @@ const RATE_LIMIT_PLAN_LIMITS: Readonly<Record<string, RateLimitPlanLimits>> = {
     rules: 100,
     maxPeriodSeconds: 65535,
     maxMitigationSeconds: 86400,
-    fields: ["host", "path", "query", "verifiedBot", "cookie"],
+    fields: ["host", "path", "query", "verifiedBot"],
   },
 };
 
@@ -165,10 +169,10 @@ function quotedSortedSet(values: readonly string[]): string {
   return `{${sorted.map((value) => `"${value}"`).join(" ")}}`;
 }
 
-/** True when the raw query string carries the argument `name` (first, or after an `&`). */
+/** True when the decoded query string carries the argument `name` (first, or after an `&`). */
 function queryArgumentTest(name: string): string {
-  // nosemgrep: dy-waf-raw-query-or-cookie-exemption -- known gap from the 2026-12-03 audit (agency-orchestrator#80): a percent-encoded argument name is not counted; fix (uri.args): Jason-Hulme/doubleyoup#759.
-  return `(starts_with(http.request.uri.query, "${name}=") or http.request.uri.query contains "&${name}=")`;
+  const decodedQuery = "url_decode(http.request.uri.query)";
+  return `(starts_with(${decodedQuery}, "${name}=") or ${decodedQuery} contains "&${name}=")`;
 }
 
 /** The exclusions both rules share, in a fixed order. */
@@ -182,7 +186,6 @@ function commonExclusionClauses(zone: string, excludedHosts: readonly string[]):
     // the front-end geo rule, edge-waf-rule.ts).
     { name: "mediaHosts", field: "host", text: `ends_with(http.host, "-media.${zone}")` },
     { name: "verifiedBots", field: "verifiedBot", text: "cf.client.bot" },
-    { name: "loggedInCookie", field: "cookie", text: 'http.cookie contains "wordpress_logged_in_"' },
     { name: "staticFiles", field: "path", text: staticTests.join(" or ") },
   ];
 }
