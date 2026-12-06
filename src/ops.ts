@@ -109,6 +109,9 @@
 // "already-absent"; `host-session-gate-deploy` leaves a matching gate unchanged; `host-session-route-upsert` creates
 // an absent route and leaves a correct one alone; `host-session-route-delete` treats an absent route as
 // "already-absent".
+// The three hub#817 Cloud Run Playwright-run ops (planning/65 §12.5) are all idempotent: `cloudrun-pwt-get` is a
+// read; `cloudrun-pwt-upsert` answers created:false for a managed service with the same dy-spec and replaces one
+// with another dy-spec; `cloudrun-pwt-delete` treats an absent service as "already-absent".
 
 import type { Env } from "./env.js";
 import { actuateZoneCacheStats, type ZoneCacheStatsResult } from "./actuate-zone-cache-stats.js";
@@ -278,6 +281,9 @@ import {
   actuateCloudRunServiceUpsert,
   readCloudRunService,
   actuateCloudRunServiceDelete,
+  actuateCloudRunPwtUpsert,
+  readCloudRunPwt,
+  actuateCloudRunPwtDelete,
   actuateCloudRunProbeInvoke,
   readComputeSubnetsList,
   actuateWorkersRouteUpsert,
@@ -390,6 +396,14 @@ import {
   validateHostSessionRouteDeleteParams,
   validateHostSessionRouteUpsertParams,
 } from "./dispatch-params-host-session.js";
+import {
+  validateCloudRunPwtUpsertParams,
+  validateCloudRunPwtGetParams,
+  validateCloudRunPwtDeleteParams,
+  type CloudRunPwtUpsertParams,
+  type CloudRunPwtGetParams,
+  type CloudRunPwtDeleteParams,
+} from "./dispatch-params-cloudrun-pwt.js";
 import {
   type HostSessionOpResult,
   actuateHostContainerDelete,
@@ -619,6 +633,19 @@ export const DISPATCH_OP_REGISTRY: Record<DispatchOp, RegisteredOp> = {
   "cloudrun-service-delete": defineOp<CloudRunServiceDeleteParams>({
     validateParams: validateCloudRunServiceDeleteParams,
     actuate: (params, env) => actuateCloudRunServiceDelete(params, env),
+  }),
+  // hub#817 / planning/65 §12.5 (params in dispatch-params-cloudrun-pwt.ts): a Playwright run on a GCP cell.
+  "cloudrun-pwt-upsert": defineOp<CloudRunPwtUpsertParams>({
+    validateParams: validateCloudRunPwtUpsertParams,
+    actuate: (params, env) => actuateCloudRunPwtUpsert(params, env),
+  }),
+  "cloudrun-pwt-get": defineOp<CloudRunPwtGetParams>({
+    validateParams: validateCloudRunPwtGetParams,
+    actuate: (params, env) => readCloudRunPwt(params, env),
+  }),
+  "cloudrun-pwt-delete": defineOp<CloudRunPwtDeleteParams>({
+    validateParams: validateCloudRunPwtDeleteParams,
+    actuate: (params, env) => actuateCloudRunPwtDelete(params, env),
   }),
   "cloudrun-probe-invoke": defineOp<CloudRunProbeInvokeParams>({
     validateParams: validateCloudRunProbeInvokeParams,
