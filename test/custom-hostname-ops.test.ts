@@ -50,7 +50,7 @@ const HOSTNAME = "www.ellissi.com.au";
 
 function envWith(overrides: Partial<Env> = {}): Env {
   return {
-    APP_BASE_URL: "https://app.doubleyoup.com",
+    APP_BASE_URL: "https://hosting.aireply.ai",
     DY_CLIENT_ID: "client",
     DY_CLIENT_SECRET: "secret",
     CF_DNS_API_TOKEN: CF_TOKEN,
