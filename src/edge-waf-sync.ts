@@ -6,6 +6,8 @@
 // WHAT THE OP OWNS in a zone's firewall-custom phase, matched by EXACT description:
 //   - the six baseline rules: the five of waf-rule-upsert (edge-waf-rule.ts, same descriptions, so a
 //     baseline that op wrote is patched in place) plus `doubleyoup-xmlrpc`;
+//   - the probe-path rule `doubleyoup-probe-paths` (hub#835), created only when `baseline.probePaths`
+//     is on, and then kept like a baseline rule (switched off in place, never deleted);
 //   - the chunk rules `doubleyoup-edge-block:<n>` (action block) and `doubleyoup-edge-challenge:<n>`
 //     (action managed_challenge), n = 1, 2, 3, ...
 // LEGACY rules (`doubleyoup-ban:*`, `doubleyoup-geo:*`, written by the platform's own token before this
@@ -55,13 +57,24 @@
 // patches, then lose patches, then deletes. A changed ban (a site that gained a domain) is in force
 // on its old hosts until its new clause has landed — there is never a gap.
 
-import { WAF_RULE_DESCRIPTIONS, type WafRule } from "./edge-waf-rule.js";
+import { PROBE_PATH_PATTERNS, type ProbePathPatterns } from "./edge-probe-paths-patterns.js";
+import { WAF_EXPRESSION_MAX_LENGTH, WAF_RULE_DESCRIPTIONS, type WafRule } from "./edge-waf-rule.js";
 
 /** The stable identity of the sixth baseline rule: block /xmlrpc.php zone-wide (spec decision D1). */
 export const WAF_XMLRPC_DESCRIPTION = "doubleyoup-xmlrpc";
 
-/** All six baseline descriptions. The op never deletes a rule carrying one of them (Amendment A2). */
-export const WAF_SYNC_BASELINE_DESCRIPTIONS: readonly string[] = [...WAF_RULE_DESCRIPTIONS, WAF_XMLRPC_DESCRIPTION];
+/** The stable identity of the probe-path rule (hub#835 Part B): an edge 404 for Tier 1 scanner paths. */
+export const WAF_PROBE_PATHS_DESCRIPTION = "doubleyoup-probe-paths";
+
+/**
+ * Every baseline description. The op never deletes a rule carrying one of them (Amendment A2). The
+ * probe-path rule is here too, so a switched-off copy stays ours and is never reported as foreign.
+ */
+export const WAF_SYNC_BASELINE_DESCRIPTIONS: readonly string[] = [
+  ...WAF_RULE_DESCRIPTIONS,
+  WAF_XMLRPC_DESCRIPTION,
+  WAF_PROBE_PATHS_DESCRIPTION,
+];
 
 /** Chunk rule descriptions are this prefix + the chunk number. */
 export const EDGE_BLOCK_CHUNK_PREFIX = "doubleyoup-edge-block:";
@@ -153,6 +166,119 @@ export function buildXmlrpcRule(enabled: boolean): WafRule {
     expression: wafXmlrpcExpression(),
     action: "block",
     enabled,
+  };
+}
+
+// ── the probe-path rule ─────────────────────────────────────────────────────────────────
+// hub#835 Part B. Scanners ask every host for `/.env`, `/.git/config`, `/backup.sql`, `/config.json`
+// and the like. No site has these files, so the origin answers 404, but only after PHP has run. This
+// rule gives the same 404 at the edge. The patterns are DATA (edge-probe-paths-patterns.ts); this
+// builder only turns them into clauses.
+//
+// PRO HAS NO REGEX, so every clause uses `contains`, `starts_with`, `in {}`, `eq` and `lower()`. The
+// path is compared lowercased, so `/.ENV` and `/Config.json` are caught too.
+// `http.request.uri.path` is the path after Cloudflare's URL normalization (on by default), which
+// decodes `%2e` to `.`, so an encoded dot segment like `/%2eenv` meets the dot-segment clause. A zone
+// with normalization switched off would see `%2e` as it came, so one more clause tests the RAW path
+// for `/%2e`. Real sites never encode a dot, and ACME clients ask for `/.well-known/` as it is.
+// The extension test uses `http.request.uri.path.extension`, which Cloudflare lowercases.
+//
+// CANONICAL: the clause order is fixed and every set is sorted, so the same patterns and the same
+// excludedHosts always render the same bytes, and a re-run finds nothing to patch.
+//
+// ONE RULE. The patterns take about 1,100 characters; the rest of the 4,096 is the excludedHosts set,
+// the same set the other baseline rules carry. When the expression does not fit, the builder refuses
+// and the actuator returns `invalid` before any write, the same as for an over-long baseline rule.
+// A pattern is never dropped to make it fit.
+
+/** The path as every probe clause compares it. */
+const PROBE_PATH_FIELD = "lower(http.request.uri.path)";
+
+/** `{"a" "b"}` — sorted and de-duplicated, so the text depends only on the set. */
+function quotedSortedSet(values: readonly string[]): string {
+  const quoted = sortedUnique(values).map((value) => `"${value}"`);
+  return `{${quoted.join(" ")}}`;
+}
+
+/** The probe clauses, in a fixed order. Each clause with an `and` is in parentheses. */
+export function probePathClauses(patterns: ProbePathPatterns): string[] {
+  const clauses: string[] = [];
+
+  const dotSegmentParts = [`${PROBE_PATH_FIELD} contains "${patterns.dotSegment.contains}"`];
+  for (const exception of sortedUnique(patterns.dotSegment.exceptContains)) {
+    dotSegmentParts.push(`not ${PROBE_PATH_FIELD} contains "${exception}"`);
+  }
+  clauses.push(`(${dotSegmentParts.join(" and ")})`);
+  clauses.push(`lower(raw.http.request.uri.path) contains "${patterns.dotSegment.encodedContains}"`);
+
+  for (const substring of sortedUnique(patterns.containsAnywhere)) {
+    clauses.push(`${PROBE_PATH_FIELD} contains "${substring}"`);
+  }
+
+  clauses.push(`http.request.uri.path.extension in ${quotedSortedSet(patterns.extensions)}`);
+
+  const foldersByPrefix = [...patterns.phpFolders].sort((left, right) => {
+    if (left.prefix < right.prefix) {
+      return -1;
+    }
+    if (left.prefix > right.prefix) {
+      return 1;
+    }
+    return 0;
+  });
+  for (const folder of foldersByPrefix) {
+    const folderParts = [
+      `starts_with(${PROBE_PATH_FIELD}, "${folder.prefix}")`,
+      'http.request.uri.path.extension eq "php"',
+    ];
+    if (folder.exceptPaths.length > 0) {
+      folderParts.push(`not ${PROBE_PATH_FIELD} in ${quotedSortedSet(folder.exceptPaths)}`);
+    }
+    clauses.push(`(${folderParts.join(" and ")})`);
+  }
+
+  clauses.push(`${PROBE_PATH_FIELD} in ${quotedSortedSet(patterns.rootFiles)}`);
+  return clauses;
+}
+
+/** The probe-path expression: every host but the zone's infrastructure, and any probe clause. */
+export function probePathsExpression(excludedHosts: readonly string[], patterns: ProbePathPatterns = PROBE_PATH_PATTERNS): string {
+  const anyProbe = probePathClauses(patterns).join(CLAUSE_SEPARATOR);
+  return `${globalHostTest(excludedHosts)} and (${anyProbe})`;
+}
+
+/** The custom response: the edge answers like a missing file, so a scanner learns nothing new. */
+export const PROBE_PATHS_RESPONSE = { status_code: 404, content: "Not Found", content_type: "text/plain" } as const;
+
+export type ProbePathsRuleVerdict = { ok: true; rule: WafRule } | { ok: false; reason: string };
+
+/**
+ * The probe-path rule. `enabled` false gives the same rule, switched off: the actuator writes that only
+ * over an existing copy (the switch is off, so it creates nothing).
+ */
+export function buildProbePathsRule(
+  excludedHosts: readonly string[],
+  enabled: boolean,
+  patterns: ProbePathPatterns = PROBE_PATH_PATTERNS,
+): ProbePathsRuleVerdict {
+  const expression = probePathsExpression(excludedHosts, patterns);
+  if (expression.length > WAF_EXPRESSION_MAX_LENGTH) {
+    return {
+      ok: false,
+      reason:
+        `rule "${WAF_PROBE_PATHS_DESCRIPTION}" would be ${expression.length} characters, over Cloudflare's ` +
+        `${WAF_EXPRESSION_MAX_LENGTH}-character expression limit — shorten baseline.excludedHosts`,
+    };
+  }
+  return {
+    ok: true,
+    rule: {
+      description: WAF_PROBE_PATHS_DESCRIPTION,
+      expression,
+      action: "block",
+      action_parameters: { response: { ...PROBE_PATHS_RESPONSE } },
+      enabled,
+    },
   };
 }
 
