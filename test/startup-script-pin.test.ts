@@ -10,9 +10,16 @@
 //     written and named;
 //   - an identical script is `unchanged` with no write; a stale fingerprint (V6) is `staleFingerprint`,
 //     written once, never retried, and every unrelated key is sent back verbatim;
-//   - the validator: four params, unknown params REFUSED (the app's twin carries the same cases).
+//   - the validator: four params, unknown params REFUSED (the app's twin carries the same cases);
+//   - hub#821: a fill of DY_UPDATE_CHANNEL / DY_DIST_DEPLOY_KEY_B64 only when asked AND the live line is
+//     empty or its placeholder; filled keys stay out of a refusal; compareOnly writes nothing and reports
+//     the same classes a write would. Every fixture value is fake.
 
 import { describe, it, expect, vi, afterEach } from "vitest";
+// Vite's `?raw` suffix: the Worker's own params source as text, for the twin-block pin (see the same
+// import in hub58-ops.test.ts for why it carries @ts-ignore).
+// @ts-ignore
+import rawDispatchParamsSource from "../src/dispatch-params.ts?raw";
 import type { Env } from "../src/env.js";
 import { validateGcpInstanceStartupScriptPinParams } from "../src/dispatch-params.js";
 import {
@@ -23,6 +30,13 @@ import {
 } from "../src/actuate-startup-script-pin.js";
 import { DISPATCH_OPS } from "../src/dispatch-verify.js";
 import { DISPATCH_OP_REGISTRY } from "../src/ops.js";
+
+// The app pins the SAME sha256 of its copy (app agency-dispatch-params-hub340.test.ts).
+const PIN_TWIN_BLOCK_START_MARKER = "// ── gcp-instance-startup-script-pin (hub#340): twin block start";
+const PIN_TWIN_BLOCK_END_MARKER = "// ── gcp-instance-startup-script-pin (hub#340): twin block end";
+const PIN_TWIN_BLOCK_SHA256 = "958b4d9418a2ce4d86f18a9c6178d9d98dabb535a4ddb3c46632bcd02826fc9e";
+
+const dispatchParamsSource: string = rawDispatchParamsSource as string;
 
 const PROJECT = "example-agency-project";
 const ZONE = "australia-southeast2-a";
@@ -63,6 +77,8 @@ interface ScriptParts {
   extraLines?: string[];
   /** Standard keys left out. */
   omit?: string[];
+  /** The DY_UPDATE_CHANNEL value; default "beta". */
+  updateChannel?: string;
 }
 
 /**
@@ -81,7 +97,7 @@ function fileScript(parts: ScriptParts, s3: { accessKeyId: string; secretAccessK
     ["DY_T2_S3_ENDPOINT", s3.endpoint],
     ["DY_T2_S3_BUCKET", s3.bucket],
     ["DY_T2_S3_REGION", s3.region],
-    ["DY_UPDATE_CHANNEL", "beta"],
+    ["DY_UPDATE_CHANNEL", parts.updateChannel ?? "beta"],
   ];
   const omit = parts.omit ?? [];
   const lines: string[] = [];
@@ -179,6 +195,8 @@ interface FakeComputeOptions {
   fingerprint?: string;
   /** The HTTP status the setMetadata POST answers. */
   writeStatus?: number;
+  /** The permissions testIamPermissions answers as held; default compute.instances.setMetadata. */
+  grantedPermissions?: string[];
 }
 
 /** A faked Compute API: the token mint, the instance read, setMetadata and its wait. Every console line is captured. */
@@ -201,6 +219,8 @@ async function fakeCompute(options: FakeComputeOptions, secret = SECRET_X) {
       } else {
         body = { name: "operation-1", status: "RUNNING" };
       }
+    } else if (call.url === `${INSTANCE_URL}/testIamPermissions` && call.method === "POST") {
+      body = { permissions: options.grantedPermissions ?? ["compute.instances.setMetadata"] };
     } else if (call.url.endsWith("/operations/operation-1/wait")) {
       body = { name: "operation-1", status: "DONE" };
     } else {
@@ -219,8 +239,14 @@ async function fakeCompute(options: FakeComputeOptions, secret = SECRET_X) {
   return { env, calls, googleCalls, writes, logged };
 }
 
-async function pin(env: Env, startupScript: string): Promise<GcpInstanceStartupScriptPinResult> {
-  return actuateGcpInstanceStartupScriptPin({ project: PROJECT, zone: ZONE, name: NODE, startupScript }, env);
+type FillKeyName = "DY_UPDATE_CHANNEL" | "DY_DIST_DEPLOY_KEY_B64";
+
+async function pin(
+  env: Env,
+  startupScript: string,
+  options: { fillKeys?: FillKeyName[]; compareOnly?: boolean } = {},
+): Promise<GcpInstanceStartupScriptPinResult> {
+  return actuateGcpInstanceStartupScriptPin({ project: PROJECT, zone: ZONE, name: NODE, startupScript, ...options }, env);
 }
 
 /** Neither secret, nor the sha256 of either, nor the sha256 of either readonly LINE, anywhere in `text`. */
@@ -299,6 +325,64 @@ describe("validateGcpInstanceStartupScriptPinParams (twin of the app's rules)", 
       }
     }
   });
+
+  it("hub#821 ACCEPTED: fillKeys with each name, both, an empty list; compareOnly true and false; an undefined optional param is not signed", () => {
+    const accepted: Array<Record<string, unknown>> = [
+      { fillKeys: ["DY_UPDATE_CHANNEL"] },
+      { fillKeys: ["DY_DIST_DEPLOY_KEY_B64"] },
+      { fillKeys: ["DY_DIST_DEPLOY_KEY_B64", "DY_UPDATE_CHANNEL"] },
+      { fillKeys: [] },
+      { compareOnly: true },
+      { compareOnly: false },
+      { fillKeys: ["DY_UPDATE_CHANNEL"], compareOnly: true },
+    ];
+    for (const extra of accepted) {
+      expect(validateGcpInstanceStartupScriptPinParams({ ...BASE, ...extra })).toEqual({ ok: true, params: { ...BASE, ...extra } });
+    }
+    // A known optional param sent as undefined was not sent: it is left out, so it is not signed.
+    for (const extra of [{ fillKeys: undefined }, { compareOnly: undefined }]) {
+      const verdict = validateGcpInstanceStartupScriptPinParams({ ...BASE, ...extra });
+      expect(verdict).toEqual({ ok: true, params: BASE });
+      if (verdict.ok) {
+        expect(Object.keys(verdict.params)).toEqual(Object.keys(BASE));
+      }
+    }
+  });
+
+  it("hub#821 REFUSED: a fill name outside the two, wrong case, the placeholder form, a duplicate, too many, a wrong type; compareOnly not a boolean", () => {
+    const refused: Array<[Record<string, unknown>, RegExp]> = [
+      [{ fillKeys: ["DY_RESTIC_PASSWORD"] }, /fillKeys must be an array of unique names/],
+      [{ fillKeys: ["DY_CELL_AGENT_TOKEN"] }, /fillKeys must be an array of unique names/],
+      [{ fillKeys: ["dy_update_channel"] }, /fillKeys must be an array of unique names/],
+      [{ fillKeys: ["@@DY_UPDATE_CHANNEL@@"] }, /fillKeys must be an array of unique names/],
+      [{ fillKeys: ["DY_UPDATE_CHANNEL", "DY_BUNDLE_URL"] }, /fillKeys must be an array of unique names/],
+      [{ fillKeys: ["DY_UPDATE_CHANNEL", "DY_UPDATE_CHANNEL"] }, /"DY_UPDATE_CHANNEL" is named more than once/],
+      [{ fillKeys: ["DY_UPDATE_CHANNEL", "DY_DIST_DEPLOY_KEY_B64", "DY_UPDATE_CHANNEL"] }, /fillKeys must be an array of unique names/],
+      [{ fillKeys: "DY_UPDATE_CHANNEL" }, /fillKeys must be an array of unique names/],
+      [{ fillKeys: { DY_UPDATE_CHANNEL: true } }, /fillKeys must be an array of unique names/],
+      [{ fillKeys: null }, /fillKeys must be an array of unique names/],
+      [{ fillKeys: [1] }, /fillKeys must be an array of unique names/],
+      [{ compareOnly: "true" }, /compareOnly must be a boolean/],
+      [{ compareOnly: 1 }, /compareOnly must be a boolean/],
+      [{ compareOnly: null }, /compareOnly must be a boolean/],
+      [{ force: undefined }, /unknown param "force"/],
+    ];
+    for (const [extra, reason] of refused) {
+      const verdict = validateGcpInstanceStartupScriptPinParams({ ...BASE, ...extra });
+      expect(verdict.ok).toBe(false);
+      if (!verdict.ok) {
+        expect(verdict.reason).toMatch(reason);
+      }
+    }
+  });
+
+  it("the hub#340 twin block is byte-identical with the app copy (pinned sha256: change BOTH twins and BOTH pins together)", async () => {
+    const start = dispatchParamsSource.indexOf(PIN_TWIN_BLOCK_START_MARKER);
+    const end = dispatchParamsSource.indexOf(PIN_TWIN_BLOCK_END_MARKER, start);
+    expect(start).toBeGreaterThan(-1);
+    expect(end).toBeGreaterThan(start);
+    expect(await sha256HexOf(dispatchParamsSource.slice(start, end))).toBe(PIN_TWIN_BLOCK_SHA256);
+  });
 });
 
 // ── The parser ───────────────────────────────────────────────────────────────────────
@@ -330,7 +414,7 @@ describe("compareReadonlyBlocks", () => {
       renderedScript: fileScript(NEW_PARTS, substitutedWith(SECRET_X)),
       templateScript: RENDER_R,
     });
-    expect(verdict).toEqual({ allowed: true, changedKeys: ["DY_BUNDLE_URL", "DY_BUNDLE_SHA256"], addedKeys: [], removedKeys: [] });
+    expect(verdict).toEqual({ allowed: true, changedKeys: ["DY_BUNDLE_URL", "DY_BUNDLE_SHA256"], addedKeys: [], removedKeys: [], filledKeys: [] });
   });
 });
 
@@ -377,6 +461,7 @@ describe("V7: credential preservation through the real comparison", () => {
       changedKeys: ["DY_BUNDLE_URL", "DY_BUNDLE_SHA256"],
       addedKeys: [],
       removedKeys: [],
+      filledKeys: [],
       placeholdersSubstituted: [
         "@@DY_T2_S3_ACCESS_KEY_ID@@",
         "@@DY_T2_S3_SECRET_ACCESS_KEY@@",
@@ -545,5 +630,243 @@ describe("V7: credential preservation through the real comparison", () => {
 
     const serverError = await fakeCompute({ items: [{ key: "startup-script", value: LIVE_SCRIPT }], writeStatus: 503 });
     expect(await pin(serverError.env, RENDER_R)).toMatchObject({ ok: false, outcome: "failed", unconfirmed: true });
+  });
+});
+
+// ── hub#821: fill of the two update lines, and compare-only ─────────────────────────
+
+// Fake values only: not a real deploy key, not a real restic password.
+const FAKE_DEPLOY_KEY_B64 = "ZmFrZS1kZXBsb3kta2V5LW5vdC1hLXJlYWwta2V5";
+const FAKE_OTHER_DEPLOY_KEY_B64 = "b3RoZXItZmFrZS1rZXktbm90LWEtcmVhbC1rZXk=";
+const FAKE_RESTIC_RENDER_PASSWORD = "fake-restic-render-password";
+const FAKE_RESTIC_LIVE_PASSWORD = "fake-restic-live-password";
+const BOTH_FILL_KEYS: FillKeyName[] = ["DY_UPDATE_CHANNEL", "DY_DIST_DEPLOY_KEY_B64"];
+
+/** A live script (release R-1) whose two update lines hold the given values. */
+function liveWithUpdateLines(channel: string, deployKey: string, extraLines: string[] = []): string {
+  const parts: ScriptParts = {
+    ...OLD_PARTS,
+    updateChannel: channel,
+    extraLines: [`readonly DY_DIST_DEPLOY_KEY_B64='${deployKey}'`, ...extraLines],
+  };
+  return fileScript(parts, substitutedWith(SECRET_X));
+}
+
+/** The platform's render of release R, carrying the registry's channel and deploy key. */
+function renderWithUpdateLines(extraLines: string[] = []): string {
+  const parts: ScriptParts = {
+    ...NEW_PARTS,
+    updateChannel: "alpha",
+    extraLines: [`readonly DY_DIST_DEPLOY_KEY_B64='${FAKE_DEPLOY_KEY_B64}'`, ...extraLines],
+  };
+  return fileScript(parts, PLACEHOLDERS);
+}
+
+/** No value of a key line in `text`: names only (the repo is public, and so are answers in logs). */
+function expectNoKeyLineValue(text: string): void {
+  expect(text).not.toContain(FAKE_DEPLOY_KEY_B64);
+  expect(text).not.toContain(FAKE_OTHER_DEPLOY_KEY_B64);
+  expect(text).not.toContain("'alpha'");
+  expect(text).not.toContain(FAKE_RESTIC_RENDER_PASSWORD);
+  expect(text).not.toContain(FAKE_RESTIC_LIVE_PASSWORD);
+}
+
+describe("hub#821: fill an empty DY_UPDATE_CHANNEL / DY_DIST_DEPLOY_KEY_B64 line", () => {
+  it("F1. fill ACCEPTED over EMPTY live lines: written, filledKeys names both, both lines carry the render's values", async () => {
+    const live = liveWithUpdateLines("", "");
+    const { env, writes, logged } = await fakeCompute({ items: [{ key: "startup-script", value: live }] });
+    const result = await pin(env, renderWithUpdateLines(), { fillKeys: BOTH_FILL_KEYS });
+
+    expect(result).toMatchObject({
+      ok: true,
+      outcome: "written",
+      changedKeys: ["DY_BUNDLE_URL", "DY_BUNDLE_SHA256"],
+      filledKeys: ["DY_UPDATE_CHANNEL", "DY_DIST_DEPLOY_KEY_B64"],
+    });
+    expect(writes()).toHaveLength(1);
+    const body = JSON.parse(writes()[0]!.body ?? "{}") as { items: Array<{ key: string; value: string }> };
+    const writtenScript = body.items.find((item) => item.key === "startup-script")!.value;
+    expect(writtenScript).toContain("readonly DY_UPDATE_CHANNEL='alpha'");
+    expect(writtenScript).toContain(`readonly DY_DIST_DEPLOY_KEY_B64='${FAKE_DEPLOY_KEY_B64}'`);
+    expectNoKeyLineValue(JSON.stringify(result));
+    expectNoKeyLineValue(logged.join("\n"));
+    await expectNoSecretTrace(JSON.stringify(result));
+  });
+
+  it("F2. fill ACCEPTED over the @@NAME@@ placeholder: written, filledKeys names the keys", async () => {
+    const live = liveWithUpdateLines("@@DY_UPDATE_CHANNEL@@", "@@DY_DIST_DEPLOY_KEY_B64@@");
+    const { env, writes } = await fakeCompute({ items: [{ key: "startup-script", value: live }] });
+    const result = await pin(env, renderWithUpdateLines(), { fillKeys: BOTH_FILL_KEYS });
+
+    expect(result).toMatchObject({ ok: true, outcome: "written", filledKeys: ["DY_UPDATE_CHANNEL", "DY_DIST_DEPLOY_KEY_B64"] });
+    expect(writes()).toHaveLength(1);
+    expectNoKeyLineValue(JSON.stringify(result));
+  });
+
+  it("F3. fill REFUSED when the live line holds a value, even when asked", async () => {
+    const live = liveWithUpdateLines("beta", FAKE_OTHER_DEPLOY_KEY_B64);
+    const { env, writes, logged } = await fakeCompute({ items: [{ key: "startup-script", value: live }] });
+    const result = await pin(env, renderWithUpdateLines(), { fillKeys: BOTH_FILL_KEYS });
+
+    expect(result).toMatchObject({
+      ok: false,
+      outcome: "refused",
+      refusals: [
+        { key: "DY_UPDATE_CHANNEL", reason: "changed", side: "render" },
+        { key: "DY_DIST_DEPLOY_KEY_B64", reason: "changed", side: "render" },
+      ],
+      refusedKeys: ["DY_UPDATE_CHANNEL:changed", "DY_DIST_DEPLOY_KEY_B64:changed"],
+      filledKeys: [],
+    });
+    expect(writes()).toEqual([]);
+    expectNoKeyLineValue(JSON.stringify(result));
+    expectNoKeyLineValue(logged.join("\n"));
+  });
+
+  it("F4. fill REFUSED when the name is not in fillKeys, although the live line is empty", async () => {
+    const live = liveWithUpdateLines("", "");
+    const partial = await fakeCompute({ items: [{ key: "startup-script", value: live }] });
+    const partialResult = await pin(partial.env, renderWithUpdateLines(), { fillKeys: ["DY_UPDATE_CHANNEL"] });
+    expect(partialResult).toMatchObject({
+      ok: false,
+      outcome: "refused",
+      refusals: [{ key: "DY_DIST_DEPLOY_KEY_B64", reason: "changed", side: "render" }],
+      refusedKeys: ["DY_DIST_DEPLOY_KEY_B64:changed"],
+      filledKeys: ["DY_UPDATE_CHANNEL"],
+    });
+    expect(partial.writes()).toEqual([]);
+    vi.restoreAllMocks();
+
+    const noFill = await fakeCompute({ items: [{ key: "startup-script", value: live }] });
+    const noFillResult = await pin(noFill.env, renderWithUpdateLines());
+    expect(noFillResult).toMatchObject({
+      ok: false,
+      outcome: "refused",
+      refusedKeys: ["DY_UPDATE_CHANNEL:changed", "DY_DIST_DEPLOY_KEY_B64:changed"],
+      filledKeys: [],
+    });
+    expect(noFill.writes()).toEqual([]);
+  });
+
+  it("F5. a name outside the two is refused by the validator, and the comparison never fills another key", () => {
+    const verdict = validateGcpInstanceStartupScriptPinParams({
+      project: PROJECT,
+      zone: ZONE,
+      name: NODE,
+      startupScript: RENDER_R,
+      fillKeys: ["DY_CELL_AGENT_TOKEN"],
+    });
+    expect(verdict.ok).toBe(false);
+
+    // Defence in depth: a list that skipped the validator still cannot fill another readonly key.
+    const comparison = compareReadonlyBlocks({
+      liveScript: fileScript({ ...OLD_PARTS, agentToken: "" }, substitutedWith(SECRET_X)),
+      renderedScript: fileScript(NEW_PARTS, substitutedWith(SECRET_X)),
+      templateScript: RENDER_R,
+      fillKeys: ["DY_CELL_AGENT_TOKEN"],
+    });
+    expect(comparison).toMatchObject({ allowed: false, refusals: [{ key: "DY_CELL_AGENT_TOKEN", reason: "changed" }], filledKeys: [] });
+  });
+
+  it("F6. a refusal on ANOTHER key lists the allowed fills in filledKeys, NOT in refusals / refusedKeys", async () => {
+    const resticLive = `readonly DY_RESTIC_PASSWORD='${FAKE_RESTIC_LIVE_PASSWORD}'`;
+    const resticRender = `readonly DY_RESTIC_PASSWORD='${FAKE_RESTIC_RENDER_PASSWORD}'`;
+    const withFills = await fakeCompute({ items: [{ key: "startup-script", value: liveWithUpdateLines("", "", [resticLive]) }] });
+    const withFillsResult = await pin(withFills.env, renderWithUpdateLines([resticRender]), { fillKeys: BOTH_FILL_KEYS });
+
+    expect(withFillsResult).toMatchObject({
+      ok: false,
+      outcome: "refused",
+      refusals: [{ key: "DY_RESTIC_PASSWORD", reason: "changed", side: "render" }],
+      refusedKeys: ["DY_RESTIC_PASSWORD:changed"],
+      filledKeys: ["DY_UPDATE_CHANNEL", "DY_DIST_DEPLOY_KEY_B64"],
+    });
+    expect(withFills.writes()).toEqual([]);
+    expectNoKeyLineValue(JSON.stringify(withFillsResult));
+    expectNoKeyLineValue(withFills.logged.join("\n"));
+    vi.restoreAllMocks();
+
+    // The same node with its update lines already in place: the refusal looks the same.
+    const alreadySet = liveWithUpdateLines("alpha", FAKE_DEPLOY_KEY_B64, [resticLive]);
+    const withoutFills = await fakeCompute({ items: [{ key: "startup-script", value: alreadySet }] });
+    const withoutFillsResult = await pin(withoutFills.env, renderWithUpdateLines([resticRender]), { fillKeys: BOTH_FILL_KEYS });
+    expect(withoutFillsResult).toMatchObject({ ok: false, outcome: "refused", filledKeys: [] });
+    if (!withFillsResult.ok && withFillsResult.outcome === "refused" && !withoutFillsResult.ok && withoutFillsResult.outcome === "refused") {
+      expect(withFillsResult.refusals).toEqual(withoutFillsResult.refusals);
+      expect(withFillsResult.refusedKeys).toEqual(withoutFillsResult.refusedKeys);
+      expect(withFillsResult.detail).toBe(withoutFillsResult.detail);
+    }
+  });
+});
+
+describe("hub#821: compareOnly", () => {
+  const LIVE_EMPTY = liveWithUpdateLines("", "");
+  const RENDER_FILLED = renderWithUpdateLines(["readonly DY_ROUTER_DEFAULT_TARGET='router'"]);
+
+  it("C1. compareOnly writes NOTHING: no setMetadata call, only the read and the permission test", async () => {
+    const { env, writes, googleCalls, logged } = await fakeCompute({ items: [{ key: "startup-script", value: LIVE_EMPTY }] });
+    const result = await pin(env, RENDER_FILLED, { fillKeys: BOTH_FILL_KEYS, compareOnly: true });
+
+    expect(result).toMatchObject({ ok: true, outcome: "compared", wouldAnswer: "written", wouldWrite: true, setMetadataPermission: "granted" });
+    expect(writes()).toEqual([]);
+    const callShapes = googleCalls().map((call) => `${call.method} ${call.url.slice(INSTANCE_URL.length)}`);
+    expect(callShapes).toEqual(["GET ", "POST /testIamPermissions"]);
+    expectNoKeyLineValue(JSON.stringify(result));
+    await expectNoSecretTrace(JSON.stringify(result));
+    await expectNoSecretTrace(logged.join("\n"));
+  });
+
+  it("C2. compareOnly reports the same classes a real write reports", async () => {
+    const compare = await fakeCompute({ items: [{ key: "startup-script", value: LIVE_EMPTY }] });
+    const compared = await pin(compare.env, RENDER_FILLED, { fillKeys: BOTH_FILL_KEYS, compareOnly: true });
+    expect(compare.writes()).toEqual([]);
+    vi.restoreAllMocks();
+
+    const write = await fakeCompute({ items: [{ key: "startup-script", value: LIVE_EMPTY }] });
+    const written = await pin(write.env, RENDER_FILLED, { fillKeys: BOTH_FILL_KEYS });
+    expect(write.writes()).toHaveLength(1);
+
+    expect(written).toMatchObject({ ok: true, outcome: "written" });
+    expect(compared).toMatchObject({ ok: true, outcome: "compared", refusedKeys: [], refusals: [] });
+    if (!(written.ok && written.outcome === "written" && compared.ok && compared.outcome === "compared")) {
+      throw new Error("expected a written and a compared answer");
+    }
+    expect(compared.changedKeys).toEqual(written.changedKeys);
+    expect(compared.addedKeys).toEqual(written.addedKeys);
+    expect(compared.removedKeys).toEqual(written.removedKeys);
+    expect(compared.filledKeys).toEqual(written.filledKeys);
+    expect(compared.valueSha256).toBe(written.valueSha256);
+    expect(compared.addedKeys).toEqual(["DY_ROUTER_DEFAULT_TARGET"]);
+    expect(compared.filledKeys).toEqual(["DY_UPDATE_CHANNEL", "DY_DIST_DEPLOY_KEY_B64"]);
+  });
+
+  it("C3. compareOnly of a refusal and of an identical script: wouldWrite false, the refusal's classes, no write", async () => {
+    const refusing = await fakeCompute({ items: [{ key: "startup-script", value: LIVE_SCRIPT }] }, SECRET_Y);
+    const refusedCompare = await pin(refusing.env, RENDER_R, { compareOnly: true });
+    expect(refusedCompare).toMatchObject({
+      ok: true,
+      outcome: "compared",
+      wouldAnswer: "refused",
+      wouldWrite: false,
+      refusals: [{ key: "DY_T2_S3_SECRET_ACCESS_KEY", reason: "changed", side: "render" }],
+      refusedKeys: ["DY_T2_S3_SECRET_ACCESS_KEY:changed"],
+      filledKeys: [],
+    });
+    expect(refusing.writes()).toEqual([]);
+    await expectNoSecretTrace(JSON.stringify(refusedCompare));
+    vi.restoreAllMocks();
+
+    const current = fileScript(NEW_PARTS, substitutedWith(SECRET_X));
+    const same = await fakeCompute({ items: [{ key: "startup-script", value: current }] });
+    const sameCompare = await pin(same.env, RENDER_R, { compareOnly: true });
+    expect(sameCompare).toMatchObject({ ok: true, outcome: "compared", wouldAnswer: "unchanged", wouldWrite: false });
+    expect(same.writes()).toEqual([]);
+  });
+
+  it("C4. compareOnly reports a missing compute.instances.setMetadata permission", async () => {
+    const { env, writes } = await fakeCompute({ items: [{ key: "startup-script", value: LIVE_EMPTY }], grantedPermissions: [] });
+    const result = await pin(env, RENDER_FILLED, { fillKeys: BOTH_FILL_KEYS, compareOnly: true });
+    expect(result).toMatchObject({ ok: true, outcome: "compared", wouldWrite: true, setMetadataPermission: "missing" });
+    expect(writes()).toEqual([]);
   });
 });
