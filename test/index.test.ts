@@ -97,6 +97,31 @@ describe("existing endpoints still work", () => {
     expect(html).toContain("Cloudflare DNS");
   });
 
+  it("POST /actuate refuses a chunked body over the cap before it reads the whole stream", async () => {
+    const chunk = new TextEncoder().encode("x".repeat(64 * 1024));
+    let chunksSent = 0;
+    // An endless chunked body with no content-length: the handler must stop reading at the cap.
+    const endless = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        chunksSent += 1;
+        controller.enqueue(chunk);
+      },
+    });
+    const actuateRequest = new Request("http://localhost/actuate", { method: "POST", body: endless, duplex: "half" } as RequestInit);
+    const response = await worker.fetch(actuateRequest, baseEnv);
+    expect(response.status).toBe(400);
+    const body = (await response.json()) as { ok: boolean; error: string };
+    expect(body.ok).toBe(false);
+    expect(body.error).toContain("at most");
+    // 4 MiB cap / 64 KiB chunks = 64 chunks, plus the one that crosses the cap and a little read-ahead.
+    expect(chunksSent).toBeLessThan(80);
+  });
+
+  it("POST /actuate refuses a request with no body", async () => {
+    const response = await worker.fetch(request("POST", "/actuate"), baseEnv);
+    expect(response.status).toBe(400);
+  });
+
   it("returns 404 for an unknown path", async () => {
     const response = await worker.fetch(request("GET", "/nope"), baseEnv);
     expect(response.status).toBe(404);

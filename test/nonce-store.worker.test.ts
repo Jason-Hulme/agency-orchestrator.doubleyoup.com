@@ -17,7 +17,9 @@ import { describe, it, expect, vi, beforeEach } from "vitest";
 // Mock BOTH actuators: the replay tests assert on how many times each runs, and we never want
 // a test to hit the real Cloudflare API. Hoisted above the imports by Vitest, so the op
 // registry (which imports "./actuate.js") also picks up these mocks.
-vi.mock("../src/actuate.js", () => ({
+// readBodyCapped stays real: /actuate reads its request body through it (hub#758).
+vi.mock("../src/actuate.js", async (importOriginal) => ({
+  readBodyCapped: (await importOriginal<typeof import("../src/actuate.js")>()).readBodyCapped,
   actuateProvisionR2: vi.fn(async (bucketName: string) => ({
     ok: true as const,
     op: "provision-r2" as const,
