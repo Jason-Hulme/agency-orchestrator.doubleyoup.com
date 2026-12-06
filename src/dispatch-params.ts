@@ -793,7 +793,8 @@ export interface WafEdgeSyncBlockEntry {
   ips: string[];
   uas: string[];
   /**
-   * hub#737: 1..20 query substrings (`http.request.uri.query contains`). With `ips` or `uas`, each
+   * hub#737: 1..20 query substrings, tested on the decoded query (`url_decode(http.request.uri.query)
+   * contains`, doubleyoup#759). With `ips` or `uas`, each
    * clause needs the IP or User-Agent AND the query. Present only when the job carries the key.
    */
   queries?: string[];
