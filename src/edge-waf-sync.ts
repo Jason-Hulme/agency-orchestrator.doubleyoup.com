@@ -20,9 +20,9 @@
 // one text, and a later run finds the clause again by that text:
 //   site ip   (ip.src in {1.2.3.4 10.0.0.0/8} and lower(http.host) in {"a.example.com" "b.example.com"})
 //   site ua   (http.user_agent contains "BadBot/1.0" and lower(http.host) in {"a.example.com"})
-//   site query (http.request.uri.query contains "add-to-cart=" and lower(http.host) in {"a.example.com"})
-//   ua+query  (http.user_agent contains "BadBot/1.0" and http.request.uri.query contains "add-to-cart=" and lower(http.host) in {"a.example.com"})
-//   ip+query  (ip.src in {1.2.3.4} and http.request.uri.query contains "add-to-cart=" and lower(http.host) in {"a.example.com"})
+//   site query (url_decode(http.request.uri.query) contains "add-to-cart=" and lower(http.host) in {"a.example.com"})
+//   ua+query  (http.user_agent contains "BadBot/1.0" and url_decode(http.request.uri.query) contains "add-to-cart=" and lower(http.host) in {"a.example.com"})
+//   ip+query  (ip.src in {1.2.3.4} and url_decode(http.request.uri.query) contains "add-to-cart=" and lower(http.host) in {"a.example.com"})
 //   countries any ip, ua or query clause above may end with ` and not ip.src.country in {"AU" "NZ"}`
 //             inside its parentheses, so the ban spares visitors from those countries (hub#737)
 //   site all  (lower(http.host) in {"a.example.com"} and not http.request.uri.path.extension in {"css" ...})
@@ -30,6 +30,12 @@
 // A QUERY IN AN ENTRY WITH IPS OR USER-AGENTS IS AND-ED (hub#737): one clause per (IP set or User-Agent,
 // query) pair, so a shop's own visitors who send `add-to-cart=` with a normal browser are not caught by a
 // ban on one bot's User-Agent. Without IPs and User-Agents, each query is its own clause.
+// A QUERY IS TESTED DECODED (doubleyoup#759). Cloudflare does not decode `http.request.uri.query`, so a
+// raw test let `add%2Dto-cart=` reach PHP as `add-to-cart=` and skip the ban. `url_decode()` decodes
+// once, as PHP does. The argument map (`http.request.uri.args`) is not used: it is not decoded either,
+// and a ban value is a free substring that may span `&` and `=`, not one argument name.
+// Chunks written with the old raw text no longer match the clause grammar, so the next run rewrites
+// each one in one patch to the decoded text (chunkClausesForPlanning).
 // SITE HOST TESTS IGNORE CASE (Amendment A10). Cloudflare does not lowercase `http.host` (its docs
 // match "WWW.cloudflare.com" with `lower(http.host) == "www.cloudflare.com"`), and hosts in the job
 // are lowercase, so `lower()` keeps a mixed-case Host header from slipping past a site ban. The
@@ -380,6 +386,14 @@ function countryExemption(countriesNotIn: readonly string[] | undefined): string
 }
 
 /**
+ * The query test of a ban: the DECODED query string contains `query` (doubleyoup#759). A raw test let a
+ * percent-encoded query skip the ban, because Cloudflare does not decode `http.request.uri.query`.
+ */
+function decodedQueryContains(query: string): string {
+  return `url_decode(http.request.uri.query) contains "${query}"`;
+}
+
+/**
  * The clause makers of one entry, each turning a host test into one clause: one for the IP set (when
  * there are IPs), one per User-Agent (or, with queries, one per User-Agent and query pair), one per
  * query when there is no User-Agent, and for `all` the host test minus static files (A9) and minus the
@@ -395,8 +409,7 @@ function clauseMakersFor(entry: EdgeClauseEntry, platformCheckIps: readonly stri
   // string. With no query, `queryTests` is [""], so an ip or User-Agent clause keeps its old text.
   const queryTests: string[] = [];
   for (const query of queries) {
-    // nosemgrep: dy-waf-raw-query-or-cookie-exemption -- known gap from the 2026-12-03 audit (agency-orchestrator#80): a percent-encoded query skips the ban; fix (uri.args): Jason-Hulme/doubleyoup#759.
-    queryTests.push(` and http.request.uri.query contains "${query}"`);
+    queryTests.push(` and ${decodedQueryContains(query)}`);
   }
   if (queryTests.length === 0) {
     queryTests.push("");
@@ -416,8 +429,7 @@ function clauseMakersFor(entry: EdgeClauseEntry, platformCheckIps: readonly stri
   // A query with no IP and no User-Agent is a ban of its own.
   if (ips.length === 0 && userAgents.length === 0) {
     for (const query of queries) {
-      // nosemgrep: dy-waf-raw-query-or-cookie-exemption -- known gap from the 2026-12-03 audit (agency-orchestrator#80): a percent-encoded query skips the ban; fix (uri.args): Jason-Hulme/doubleyoup#759.
-      makers.push((hostTest) => `(http.request.uri.query contains "${query}" and ${hostTest}${countries})`);
+      makers.push((hostTest) => `(${decodedQueryContains(query)} and ${hostTest}${countries})`);
     }
   }
   if (entry.all) {
@@ -529,7 +541,8 @@ const GRAMMAR_USER_AGENT = String.raw`"[\x20\x21\x23-\x5b\x5d-\x7e]+"`;
 // hub#737: a query has the same alphabet as a User-Agent.
 const GRAMMAR_QUERY = GRAMMAR_USER_AGENT;
 // hub#737: an ip or User-Agent clause may carry one query test after its matcher.
-const GRAMMAR_QUERY_TEST = String.raw`(?: and http\.request\.uri\.query contains ${GRAMMAR_QUERY})?`;
+const GRAMMAR_DECODED_QUERY_CONTAINS = String.raw`url_decode\(http\.request\.uri\.query\) contains ${GRAMMAR_QUERY}`;
+const GRAMMAR_QUERY_TEST = `(?: and ${GRAMMAR_DECODED_QUERY_CONTAINS})?`;
 // hub#737: an ip, User-Agent or query clause may end with a ban's country exemption.
 const GRAMMAR_COUNTRY_EXEMPTION = String.raw`(?: and not ip\.src\.country in \{"[A-Z]{2}"(?: "[A-Z]{2}")*\})?`;
 const GRAMMAR_STATIC_EXEMPTION = STATIC_FILE_EXEMPTION.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -542,7 +555,7 @@ const EDGE_CLAUSE_GRAMMAR: readonly RegExp[] = [
     String.raw`^\(http\.user_agent contains ${GRAMMAR_USER_AGENT}${GRAMMAR_QUERY_TEST} and ` +
       String.raw`${GRAMMAR_HOST_TEST}${GRAMMAR_COUNTRY_EXEMPTION}\)$`,
   ),
-  new RegExp(String.raw`^\(http\.request\.uri\.query contains ${GRAMMAR_QUERY} and ${GRAMMAR_HOST_TEST}${GRAMMAR_COUNTRY_EXEMPTION}\)$`),
+  new RegExp(String.raw`^\(${GRAMMAR_DECODED_QUERY_CONTAINS} and ${GRAMMAR_HOST_TEST}${GRAMMAR_COUNTRY_EXEMPTION}\)$`),
   new RegExp(String.raw`^\(${GRAMMAR_HOST_TEST} and ${GRAMMAR_STATIC_EXEMPTION}${GRAMMAR_PLATFORM_CHECK_EXEMPTION}\)$`),
 ];
 
