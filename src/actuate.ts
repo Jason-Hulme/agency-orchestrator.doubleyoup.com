@@ -144,6 +144,15 @@ import {
   type EdgeSyncRunLimits,
 } from "./edge-sync-budget.js";
 import type { CustomHostnameDeleteResult, CustomHostnameGetResult, CustomHostnameUpsertResult } from "./actuate-custom-hostname.js";
+import {
+  CLOUDRUN_PWT_CPU,
+  CLOUDRUN_PWT_MAX_INSTANCES,
+  CLOUDRUN_PWT_MEMORY,
+  cloudRunPwtSlugOf,
+  type CloudRunPwtDeleteParams,
+  type CloudRunPwtGetParams,
+  type CloudRunPwtUpsertParams,
+} from "./dispatch-params-cloudrun-pwt.js";
 import { type ServiceAccountKey, GOOGLE_SCOPE_CLOUD_PLATFORM, mintGoogleAccessToken, mintGoogleIdToken } from "./validators.js";
 import { errorMessage, stripTrailingSlash } from "./util.js";
 import { attemptsNote, fetchCloudflareWithRetry } from "./cloudflare-retry.js";
@@ -801,6 +810,23 @@ export type CloudRunServiceDeleteResult =
   | { ok: true; op: "cloudrun-service-delete"; serviceName: string; status: GcpDeleteStatus }
   | { ok: false; op: "cloudrun-service-delete"; serviceName: string; detail: string };
 
+// hub#817 / planning/65 §12.5 — the Cloud Run Playwright-run ops. `created` is false when a managed
+// service with the same dy-spec already ran (an idempotent re-run). `unconfirmed` means as for
+// cloudrun-service-upsert: Google accepted the create but the bounded wait did not see it finish.
+export type CloudRunPwtUpsertResult =
+  | { ok: true; op: "cloudrun-pwt-upsert"; serviceName: string; created: boolean; specLabel: string }
+  | { ok: false; op: "cloudrun-pwt-upsert"; serviceName: string; detail: string; unconfirmed?: boolean };
+
+// READ-ONLY. `ready` as for cloudrun-service-get: the TERMINAL condition is Ready AND succeeded.
+export type CloudRunPwtGetResult =
+  | { ok: true; op: "cloudrun-pwt-get"; serviceName: string; found: boolean; managed: boolean; ready: boolean; specLabel: string | null }
+  | { ok: false; op: "cloudrun-pwt-get"; serviceName: string; detail: string };
+
+// A delete CONVERGES: a 404 is "already-absent". A service WITHOUT the managed-by label is refused.
+export type CloudRunPwtDeleteResult =
+  | { ok: true; op: "cloudrun-pwt-delete"; serviceName: string; status: GcpDeleteStatus }
+  | { ok: false; op: "cloudrun-pwt-delete"; serviceName: string; detail: string };
+
 /** ONE probe result: "open" | "refused" | "timeout" | "error:<errno>". */
 export interface CloudRunProbeResultEntry {
   ip: string;
@@ -869,6 +895,9 @@ export type ActuateResult =
   | CloudRunServiceUpsertResult
   | CloudRunServiceGetResult
   | CloudRunServiceDeleteResult
+  | CloudRunPwtUpsertResult
+  | CloudRunPwtGetResult
+  | CloudRunPwtDeleteResult
   | CloudRunProbeInvokeResult
   | GcpSubnetsListResult
   | WorkersRouteUpsertResult
@@ -8868,33 +8897,59 @@ async function sessionSubnetBindRefusal(input: {
   if (sessionName === null) {
     return `"${params.serviceName}" is not a session service name`;
   }
-  const expectedRange = siteRunSubnetCidrForSlot(params.slot);
-
-  const read = await readComputeSubnetRaw({
+  return siteSubnetBindRefusal({
     project: params.project,
     region: params.region,
-    subnetName: params.subnet,
+    network: params.network,
+    subnet: params.subnet,
+    slot: params.slot,
+    slug: sessionName.slug,
+    accessToken,
+  });
+}
+
+/**
+ * The subnet half of sessionSubnetBindRefusal, for any Cloud Run service that runs on a site's own Run
+ * subnet (a session service, or a pwt-<slug> run of hub#817). Null when the subnet exists on `network`,
+ * has the range of `slot`, and its description names `slug`.
+ */
+async function siteSubnetBindRefusal(input: {
+  project: string;
+  region: string;
+  network: string;
+  subnet: string;
+  slot: number;
+  slug: string;
+  accessToken: string;
+}): Promise<string | null> {
+  const { project, region, network, subnet, slot, slug, accessToken } = input;
+  const expectedRange = siteRunSubnetCidrForSlot(slot);
+
+  const read = await readComputeSubnetRaw({
+    project,
+    region,
+    subnetName: subnet,
     accessToken,
   });
   if (read.kind === "failed") {
-    return `could not confirm that subnetwork "${params.subnet}" belongs to "${sessionName.slug}": ${read.detail}`;
+    return `could not confirm that subnetwork "${subnet}" belongs to "${slug}": ${read.detail}`;
   }
   if (read.kind === "absent") {
-    return `subnetwork "${params.subnet}" does not exist — create the site's subnet before its session service`;
+    return `subnetwork "${subnet}" does not exist — create the site's subnet before its session service`;
   }
-  if (!subnetIsOnNetwork(read.subnet, params.network)) {
+  if (!subnetIsOnNetwork(read.subnet, network)) {
     const foundNetwork = lastUrlSegment(read.subnet.network) ?? "(none)";
-    return `subnetwork "${params.subnet}" is on the network "${foundNetwork}", not "${params.network}" — refusing to deploy onto it`;
+    return `subnetwork "${subnet}" is on the network "${foundNetwork}", not "${network}" — refusing to deploy onto it`;
   }
   if (read.subnet.ipCidrRange !== expectedRange) {
     const foundRange = nonEmptyStringOrNull(read.subnet.ipCidrRange) ?? "(none)";
-    return `subnetwork "${params.subnet}" has the range ${foundRange}, not ${expectedRange} for slot ${params.slot} — refusing to deploy onto it`;
+    return `subnetwork "${subnet}" has the range ${foundRange}, not ${expectedRange} for slot ${slot} — refusing to deploy onto it`;
   }
   const boundSlug = siteSlugFromSubnetDescription(read.subnet.description);
-  if (boundSlug !== sessionName.slug) {
+  if (boundSlug !== slug) {
     const foundDescription = nonEmptyStringOrNull(read.subnet.description) ?? "(none)";
     return (
-      `subnetwork "${params.subnet}" is described "${foundDescription}", which does not bind it to "${sessionName.slug}" — ` +
+      `subnetwork "${subnet}" is described "${foundDescription}", which does not bind it to "${slug}" — ` +
       "refusing to deploy one site's session onto another site's subnet"
     );
   }
@@ -9141,6 +9196,287 @@ export async function actuateCloudRunServiceDelete(params: CloudRunServiceDelete
     return failure(waited.detail);
   }
   return { ok: true, op: "cloudrun-service-delete", serviceName, status: "deleted" };
+}
+
+// ── hub#817 / planning/65 §12: the Cloud Run Playwright-run ops (cloudrun-pwt-upsert / -get / -delete).
+// A `pwt-<slug>` service is one always-on instance that runs the site's specs once at start and then idles
+// until the orchestrator deletes it. It uses only the SESSION_GCP_PERMISSIONS the session ops already need.
+
+/** The `pwt-<slug>` service's container command: the image's service entry (planning/65 §12.4). */
+const CLOUD_RUN_PWT_SERVICE_ENTRYPOINT = "/opt/dy/service-entrypoint.sh";
+
+/**
+ * Build the Cloud Run v2 Service body of a `pwt-<slug>` run from the VALIDATED params plus fixed policy.
+ * PURE and exported so the tests can assert it. It differs from buildCloudRunServiceBody's session body
+ * in exactly these points (planning/65 §12.5): one instance always on (min = max = 1), CPU always
+ * allocated (cpuIdle false, so the run is not throttled between requests: nobody sends one), the
+ * service entry as the command, and internal-only ingress (nobody calls the service; no IAM is written).
+ */
+export function buildCloudRunPwtServiceBody(params: CloudRunPwtUpsertParams): Record<string, unknown> {
+  const env: Array<Record<string, unknown>> = [];
+  for (const entry of params.env) {
+    env.push({ name: entry.name, value: entry.value });
+  }
+
+  const volumes: Array<Record<string, unknown>> = [];
+  const volumeMounts: Array<Record<string, unknown>> = [];
+  for (const volume of params.nfsVolumes) {
+    volumes.push({ name: volume.name, nfs: { server: volume.server, path: volume.path, readOnly: false } });
+    volumeMounts.push({ name: volume.name, mountPath: volume.mountPath });
+  }
+
+  const container: Record<string, unknown> = {
+    image: params.image,
+    command: [CLOUD_RUN_PWT_SERVICE_ENTRYPOINT],
+    ports: [{ name: "http1", containerPort: CLOUD_RUN_CONTAINER_PORT }],
+    resources: { limits: { cpu: CLOUDRUN_PWT_CPU, memory: CLOUDRUN_PWT_MEMORY }, cpuIdle: false },
+    env,
+    volumeMounts,
+  };
+
+  const template: Record<string, unknown> = {
+    serviceAccount: params.runServiceAccount,
+    timeout: CLOUD_RUN_REQUEST_TIMEOUT,
+    executionEnvironment: "EXECUTION_ENVIRONMENT_GEN2",
+    scaling: { minInstanceCount: CLOUDRUN_PWT_MAX_INSTANCES, maxInstanceCount: CLOUDRUN_PWT_MAX_INSTANCES },
+    // Direct VPC egress onto the site's own Run subnet, only private ranges through it (the NFS server).
+    // Public traffic to BASE_URL leaves through Cloud Run's own internet egress.
+    vpcAccess: {
+      networkInterfaces: [{ network: params.network, subnetwork: params.subnet }],
+      egress: "PRIVATE_RANGES_ONLY",
+    },
+    containers: [container],
+    volumes,
+  };
+
+  const labels: Record<string, string> = {
+    [CLOUD_RUN_MANAGED_BY_LABEL_KEY]: CLOUD_RUN_MANAGED_BY_LABEL_VALUE,
+    [CLOUD_RUN_SPEC_LABEL_KEY]: params.specLabel,
+  };
+
+  return {
+    labels,
+    ingress: "INGRESS_TRAFFIC_INTERNAL_ONLY",
+    invokerIamDisabled: false,
+    template,
+  };
+}
+
+/** How a managed-service delete ended: gone (deleted now, or already absent), or a failure detail. */
+type CloudRunDeleteOutcome = { ok: true; status: GcpDeleteStatus } | { ok: false; detail: string };
+
+/**
+ * DELETE one Cloud Run service and wait for the operation. The caller has already checked that the
+ * service carries the managed-by label. A 404 converges to "already-absent".
+ */
+async function deleteCloudRunServiceAndWait(input: {
+  serviceUrl: string;
+  accessToken: string;
+  serviceName: string;
+  project: string;
+}): Promise<CloudRunDeleteOutcome> {
+  const { serviceUrl, accessToken, serviceName, project } = input;
+  const what = `Cloud Run service "${serviceName}"`;
+
+  let response: Response;
+  try {
+    response = await fetch(serviceUrl, { method: "DELETE", headers: gcpHeaders(accessToken) });
+  } catch (err) {
+    return { ok: false, detail: `could not reach Cloud Run to delete ${what}: ${errorMessage(err)}` };
+  }
+  const body = (await response.json().catch(() => null)) as CloudRunOperation | null;
+
+  if (response.status === 404) {
+    return { ok: true, status: "already-absent" };
+  }
+  if (response.status === 401 || response.status === 403) {
+    return {
+      ok: false,
+      detail:
+        `Google Cloud denied the ${what} delete (HTTP ${response.status})${cloudRunErrorMessage(body)} — the service account ` +
+        `needs run.services.delete (e.g. roles/run.admin) on project "${project}".`,
+    };
+  }
+  if (!response.ok) {
+    return { ok: false, detail: `${what} delete failed with HTTP ${response.status}${cloudRunErrorMessage(body)}.` };
+  }
+  const operationName = body?.name;
+  if (!operationName) {
+    return { ok: false, detail: `Cloud Run returned HTTP ${response.status} but no operation — cannot confirm the ${what} delete was accepted.` };
+  }
+  const waited = await waitForCloudRunOperation({ operationName, accessToken, what, verb: "delete" });
+  if (waited.kind !== "done") {
+    return { ok: false, detail: waited.detail };
+  }
+  return { ok: true, status: "deleted" };
+}
+
+export async function actuateCloudRunPwtUpsert(params: CloudRunPwtUpsertParams, env: Env): Promise<CloudRunPwtUpsertResult> {
+  const { project, region, serviceName, specLabel } = params;
+  const failure = (detail: string): CloudRunPwtUpsertResult => ({ ok: false, op: "cloudrun-pwt-upsert", serviceName, detail });
+
+  // The validator already checked the name, so the slug is present; the guard keeps the type honest.
+  const slug = cloudRunPwtSlugOf(serviceName);
+  if (slug === null) {
+    return failure(`"${serviceName}" is not a pwt-<slug> service name`);
+  }
+
+  const token = await mintPinnedGcpAccessToken(env, project);
+  if (!token.ok) {
+    return failure(token.detail);
+  }
+  const accessToken = token.accessToken;
+  const collectionUrl = cloudRunServicesUrl(project, region);
+  const serviceUrl = `${collectionUrl}/${encodeURIComponent(serviceName)}`;
+  const what = `Cloud Run service "${serviceName}"`;
+
+  // The run mounts the site's tree read-write, so it is bound to the site's own subnet on THIS side too,
+  // exactly as a session service is (hub#93 D7): the Worker cannot see the platform's database.
+  const bindRefusal = await siteSubnetBindRefusal({
+    project,
+    region,
+    network: params.network,
+    subnet: params.subnet,
+    slot: params.slot,
+    slug,
+    accessToken,
+  });
+  if (bindRefusal !== null) {
+    return failure(bindRefusal);
+  }
+
+  const existing = await readCloudRunServiceRaw({ url: serviceUrl, accessToken, serviceName, project });
+  if (existing.kind === "failed") {
+    return failure(existing.detail);
+  }
+
+  if (existing.kind === "found") {
+    // The existing patch-refusal rules: never touch a service this platform did not label, nor a public one.
+    if (!isManagedByPlatform(existing.service)) {
+      return failure(
+        `${what} exists but does not carry the ${CLOUD_RUN_MANAGED_BY_LABEL_KEY}=${CLOUD_RUN_MANAGED_BY_LABEL_VALUE} ` +
+          "label, so this platform did not create it. It is left alone, not taken over.",
+      );
+    }
+    const iam = await readCloudRunPublicMembers({ serviceUrl, accessToken, serviceName, project });
+    if (!iam.ok) {
+      return failure(iam.detail);
+    }
+    if (iam.publicMembers.length > 0) {
+      return failure(
+        `${what} has a public IAM binding (${iam.publicMembers.join(", ")}). This platform never replaces a public ` +
+          "service. Remove the binding first.",
+      );
+    }
+
+    // The same dy-spec is this run, already created (a re-run of the same job): nothing to do.
+    const existingSpecLabel = existing.service.labels?.[CLOUD_RUN_SPEC_LABEL_KEY];
+    if (existingSpecLabel === specLabel) {
+      return { ok: true, op: "cloudrun-pwt-upsert", serviceName, created: false, specLabel };
+    }
+
+    // Another dy-spec is a previous run of the site: a new run replaces it (planning/65 §12.9).
+    const removed = await deleteCloudRunServiceAndWait({ serviceUrl, accessToken, serviceName, project });
+    if (!removed.ok) {
+      return failure(`could not replace the previous run: ${removed.detail}`);
+    }
+  }
+
+  const createUrl = `${collectionUrl}?${new URLSearchParams({ serviceId: serviceName }).toString()}`;
+  let response: Response;
+  try {
+    response = await fetch(createUrl, { method: "POST", headers: gcpHeaders(accessToken), body: JSON.stringify(buildCloudRunPwtServiceBody(params)) });
+  } catch (err) {
+    return failure(`could not reach Cloud Run to create ${what}: ${errorMessage(err)}`);
+  }
+  const createBody = (await response.json().catch(() => null)) as CloudRunOperation | null;
+
+  if (response.status === 401 || response.status === 403) {
+    return failure(
+      `Google Cloud denied the ${what} create (HTTP ${response.status})${cloudRunErrorMessage(createBody)} — the service ` +
+        `account needs run.services.create (e.g. roles/run.admin) on project "${project}", and iam.serviceAccounts.actAs ` +
+        `on "${params.runServiceAccount}".`,
+    );
+  }
+  if (!response.ok) {
+    return failure(`${what} create failed with HTTP ${response.status}${cloudRunErrorMessage(createBody)}.`);
+  }
+  const operationName = createBody?.name;
+  if (!operationName) {
+    return failure(`Cloud Run returned HTTP ${response.status} but no operation — cannot confirm the ${what} create was accepted.`);
+  }
+  const waited = await waitForCloudRunOperation({ operationName, accessToken, what, verb: "create" });
+  if (waited.kind === "unconfirmed") {
+    return { ok: false, op: "cloudrun-pwt-upsert", serviceName, detail: waited.detail, unconfirmed: true };
+  }
+  if (waited.kind === "failed") {
+    return failure(waited.detail);
+  }
+  return { ok: true, op: "cloudrun-pwt-upsert", serviceName, created: true, specLabel };
+}
+
+export async function readCloudRunPwt(params: CloudRunPwtGetParams, env: Env): Promise<CloudRunPwtGetResult> {
+  const { project, region, serviceName } = params;
+  const failure = (detail: string): CloudRunPwtGetResult => ({ ok: false, op: "cloudrun-pwt-get", serviceName, detail });
+
+  const token = await mintPinnedGcpAccessToken(env, project);
+  if (!token.ok) {
+    return failure(token.detail);
+  }
+  const serviceUrl = `${cloudRunServicesUrl(project, region)}/${encodeURIComponent(serviceName)}`;
+
+  const outcome = await readCloudRunServiceRaw({ url: serviceUrl, accessToken: token.accessToken, serviceName, project });
+  if (outcome.kind === "failed") {
+    return failure(outcome.detail);
+  }
+  if (outcome.kind === "absent") {
+    return { ok: true, op: "cloudrun-pwt-get", serviceName, found: false, managed: false, ready: false, specLabel: null };
+  }
+  const service = outcome.service;
+  const condition = service.terminalCondition;
+  const ready = condition?.type === "Ready" && condition?.state === "CONDITION_SUCCEEDED";
+  return {
+    ok: true,
+    op: "cloudrun-pwt-get",
+    serviceName,
+    found: true,
+    managed: isManagedByPlatform(service),
+    ready,
+    specLabel: nonEmptyStringOrNull(service.labels?.[CLOUD_RUN_SPEC_LABEL_KEY]),
+  };
+}
+
+export async function actuateCloudRunPwtDelete(params: CloudRunPwtDeleteParams, env: Env): Promise<CloudRunPwtDeleteResult> {
+  const { project, region, serviceName } = params;
+  const failure = (detail: string): CloudRunPwtDeleteResult => ({ ok: false, op: "cloudrun-pwt-delete", serviceName, detail });
+
+  const token = await mintPinnedGcpAccessToken(env, project);
+  if (!token.ok) {
+    return failure(token.detail);
+  }
+  const accessToken = token.accessToken;
+  const serviceUrl = `${cloudRunServicesUrl(project, region)}/${encodeURIComponent(serviceName)}`;
+
+  // Read first: delete ONLY a service this platform labelled. Absent already = success.
+  const existing = await readCloudRunServiceRaw({ url: serviceUrl, accessToken, serviceName, project });
+  if (existing.kind === "failed") {
+    return failure(existing.detail);
+  }
+  if (existing.kind === "absent") {
+    return { ok: true, op: "cloudrun-pwt-delete", serviceName, status: "already-absent" };
+  }
+  if (!isManagedByPlatform(existing.service)) {
+    return failure(
+      `Cloud Run service "${serviceName}" does not carry the ${CLOUD_RUN_MANAGED_BY_LABEL_KEY}=${CLOUD_RUN_MANAGED_BY_LABEL_VALUE} ` +
+        "label, so this platform did not create it. It is left in place.",
+    );
+  }
+
+  const removed = await deleteCloudRunServiceAndWait({ serviceUrl, accessToken, serviceName, project });
+  if (!removed.ok) {
+    return failure(removed.detail);
+  }
+  return { ok: true, op: "cloudrun-pwt-delete", serviceName, status: removed.status };
 }
 
 /** Wait `ms` milliseconds (the probe invoke's retry gap). */

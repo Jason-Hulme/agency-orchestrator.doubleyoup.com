@@ -177,6 +177,10 @@ export const DISPATCH_OPS = [
   "host-session-gate-deploy",
   "host-session-route-upsert",
   "host-session-route-delete",
+  // hub#817 / planning/65 §12 — a Playwright run on a GCP cell: one pwt-<slug> Cloud Run service per run.
+  "cloudrun-pwt-upsert",
+  "cloudrun-pwt-get",
+  "cloudrun-pwt-delete",
 ] as const;
 export type DispatchOp = (typeof DISPATCH_OPS)[number];
 
