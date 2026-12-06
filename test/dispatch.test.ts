@@ -270,8 +270,8 @@ function wafRuleJob(overrides: Partial<DispatchJob> = {}): DispatchJob {
 }
 
 // THE LIVE syd RULES, copied verbatim from doubleyoup.com's http_request_firewall_custom phase
-// (re-read 2026-10-07). For syd-equivalent hosts the builder renders three of them byte-for-byte and
-// differs from the other two ONLY in the two deliberate ways pinned below.
+// (re-read 2026-10-07). For syd-equivalent hosts the builder renders the country block byte-for-byte
+// and differs from the other four ONLY in the four deliberate ways pinned below.
 const SYD_LIVE_LOGIN_GATE_EXPRESSION =
   '(http.request.uri.path eq "/wp-login.php") or (starts_with(http.request.uri.path, "/wp-admin/") and not (http.request.uri.path eq "/wp-admin/admin-ajax.php") and not (http.cookie contains "wordpress_logged_in_"))';
 const SYD_LIVE_COUNTRY_BLOCK_EXPRESSION = 'ip.geoip.country in {"RU" "CN" "KP"}';
@@ -1683,8 +1683,7 @@ describe("per-op params validation (Worker side — twin of the app's rules)", (
   const EXPECTED_LOGIN_GATE_EXPRESSION =
     '(http.request.uri.path eq "/wp-login.php") ' +
     'or (starts_with(http.request.uri.path, "/wp-admin/") ' +
-    'and not (http.request.uri.path eq "/wp-admin/admin-ajax.php") ' +
-    'and not (http.cookie contains "wordpress_logged_in_"))';
+    'and not (http.request.uri.path eq "/wp-admin/admin-ajax.php"))';
 
   // The front-end rule for WAF_RULE_PARAMS (example.com, two excluded hosts).
   const EXPECTED_FRONTEND_GEO_EXPRESSION =
@@ -1710,10 +1709,15 @@ describe("per-op params validation (Worker side — twin of the app's rules)", (
     return built.rules;
   }
 
-  it("waf-rule-upsert: syd-equivalent hosts render the LIVE syd rules — byte-identical except the three deliberate changes", () => {
+  it("waf-rule-upsert: syd-equivalent hosts render the LIVE syd rules — byte-identical except the four deliberate changes", () => {
     const rules = builtWafRules(SYD_EQUIVALENT_INPUT);
+    // Deliberate change 4 (doubleyoup#759): the forgeable logged-in cookie exemption is dropped; the
+    // rest of the live text is unchanged.
+    expect(rules.loginGate.expression).toBe(
+      SYD_LIVE_LOGIN_GATE_EXPRESSION.replace(' and not (http.cookie contains "wordpress_logged_in_"))', ")"),
+    );
+    expect(rules.loginGate.expression).toBe(EXPECTED_LOGIN_GATE_EXPRESSION);
     // Byte-identical to live.
-    expect(rules.loginGate.expression).toBe(SYD_LIVE_LOGIN_GATE_EXPRESSION);
     expect(rules.countryBlock.expression).toBe(SYD_LIVE_COUNTRY_BLOCK_EXPRESSION);
     expect(rules.execSkip.description).toBe(SYD_LIVE_EXEC_SKIP_DESCRIPTION);
     // Deliberate change 3 (review H1): the skip covers every path on the agent host, not only /exec.
@@ -2204,15 +2208,16 @@ describe("per-op params validation (Worker side — twin of the app's rules)", (
     expect(edgeVerdict({ ...ANON_PAGE, country: "DE", path: "/wp-administrator/" })).toBe("block");
   });
 
-  it("waf-rule-upsert: the login gate challenges an ALLOWED country's login surface, with its two exemptions", () => {
+  it("waf-rule-upsert: the login gate challenges an ALLOWED country's login surface, with its one exemption", () => {
     expect(edgeVerdict({ ...ANON_PAGE, path: "/wp-login.php" })).toBe("managed_challenge");
     // A forged logged-in cookie must NOT bypass the login endpoint itself.
     expect(edgeVerdict({ ...ANON_PAGE, path: "/wp-login.php", cookie: "wordpress_logged_in_x=a" })).toBe("managed_challenge");
     expect(edgeVerdict({ ...ANON_PAGE, path: "/wp-admin/" })).toBe("managed_challenge");
     expect(edgeVerdict({ ...ANON_PAGE, path: "/wp-admin/options-general.php" })).toBe("managed_challenge");
-    // ...except admin-ajax and a genuine logged-in session.
+    // ...except admin-ajax.
     expect(edgeVerdict({ ...ANON_PAGE, path: "/wp-admin/admin-ajax.php" })).toBe("reaches-origin");
-    expect(edgeVerdict({ ...ANON_PAGE, path: "/wp-admin/", cookie: "_ga=1; wordpress_logged_in_abc=a%7C1" })).toBe("reaches-origin");
+    // doubleyoup#759: a logged-in cookie is NOT an exemption any more; anyone can send (forge) it.
+    expect(edgeVerdict({ ...ANON_PAGE, path: "/wp-admin/", cookie: "_ga=1; wordpress_logged_in_abc=a%7C1" })).toBe("managed_challenge");
     // The login gate's prefix DOES carry a trailing slash, so bare /wp-admin is not challenged —
     // it is a 301 into /wp-admin/, which is. The geo rule above covers the bare path.
     expect(edgeVerdict({ ...ANON_PAGE, path: "/wp-admin" })).toBe("reaches-origin");
@@ -6279,7 +6284,7 @@ describe("POST /actuate route", () => {
     expect(body.managedRuleset).toBe("already-deployed");
   });
 
-  it("waf-rule-upsert: the live syd rule set converges IN PLACE — three deliberate changes PATCHed, the login gate MOVED, nothing added", async () => {
+  it("waf-rule-upsert: the live syd rule set converges IN PLACE — four deliberate changes PATCHed, the login gate MOVED, nothing added", async () => {
     vi.setSystemTime(new Date(FREEZE_MS));
     const sydParams = {
       zone: "doubleyoup.com",
@@ -6326,7 +6331,8 @@ describe("POST /actuate route", () => {
         { description: "doubleyoup-country-block", action: "unchanged", ruleId: "live-country" },
         { description: "doubleyoup-wpadmin-geo", action: "updated", ruleId: "live-wpadmin" },
         // Live order is login gate FIRST; documented order puts it after the wp-admin geo block (L1).
-        { description: "doubleyoup-login-gate", action: "moved", ruleId: "live-login" },
+        // doubleyoup#759: its text changes too (the cookie exemption is dropped), so it reports "updated".
+        { description: "doubleyoup-login-gate", action: "updated", ruleId: "live-login" },
         { description: "doubleyoup-frontend-geo", action: "updated", ruleId: "live-frontend" },
         { description: SYD_LIVE_EXEC_SKIP_DESCRIPTION, action: "updated", ruleId: "live-exec" },
       ],
@@ -6344,14 +6350,14 @@ describe("POST /actuate route", () => {
     // The three definition changes carry NO position: each already sits after its predecessor.
     expect(writes[0]?.body?.expression).toBe(EXPECTED_WPADMIN_GEO_EXPRESSION);
     expect(writes[0]?.body?.position).toBeUndefined();
-    // The login gate's definition is right, so only its position changes, but the PATCH still carries
-    // the full definition: the result must not depend on how Cloudflare merges a partial body.
+    // The login gate moves AND loses its cookie exemption (doubleyoup#759): one PATCH with the full
+    // new definition and its position.
     expect(writes[1]?.body).toMatchObject({
       description: "doubleyoup-login-gate",
       action: "managed_challenge",
+      expression: SYD_LIVE_LOGIN_GATE_EXPRESSION.replace(' and not (http.cookie contains "wordpress_logged_in_"))', ")"),
       position: { after: "live-wpadmin" },
     });
-    expect(typeof writes[1]?.body?.expression).toBe("string");
     expect(writes[2]?.body?.expression).toBe(
       `${SYD_LIVE_FRONTEND_GEO_EXPRESSION} and not ends_with(http.host, "-media.doubleyoup.com")`,
     );

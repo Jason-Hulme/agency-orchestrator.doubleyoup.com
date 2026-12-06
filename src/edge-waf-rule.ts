@@ -15,7 +15,7 @@
 //                                for everyone outside the allow-list (AU/US/GB/NZ/FR/IE/TH).
 //   3. doubleyoup-login-gate     MANAGED-CHALLENGE what is left of the login surface, so brute force
 //                                dies at the edge: /wp-login.php unconditionally, and /wp-admin/
-//                                except admin-ajax.php and an already-logged-in session.
+//                                except admin-ajax.php.
 //   4. doubleyoup-frontend-geo   MANAGED-CHALLENGE everything else from outside the allow-list, except
 //                                verified search-engine crawlers, the zone's infrastructure hosts
 //                                (`excludedHosts`) and its per-site media hosts (`*-media.<zone>`),
@@ -59,8 +59,10 @@
 //
 // THE LIVE syd RULES. doubleyoup.com carries these five rules today (applied with the orchestrator's
 // own token). The descriptions here are IDENTICAL, so this op finds them and PATCHes them in place.
-// For syd-equivalent hosts the rendered text is byte-identical to the live rules EXCEPT three
-// deliberate changes, so the first run against syd updates exactly three rules' text:
+// For syd-equivalent hosts the rendered text is byte-identical to the live rules EXCEPT four
+// deliberate changes, so the first run against syd updates exactly four rules' text:
+//   - login gate: the `wordpress_logged_in_` cookie exemption is gone (doubleyoup#759, see
+//     wafLoginGateExpression). The new text is the live text without its cookie clause;
 //   - wp-admin geo: `starts_with` + the admin-ajax.php exemption (the 2026-10-04 fix, see below);
 //   - front-end geo: one clause APPENDED, `and not ends_with(http.host, "-media.<zone>")` (the media
 //     hosts, Jason 2026-10-07). The live text is an exact prefix of the new text;
@@ -346,11 +348,11 @@ export function wafWpAdminGeoExpression(codes: readonly string[]): string | null
  * forgeable by an attacker and would defeat the whole gate. So:
  *
  *  - /wp-login.php  -> challenge with NO exemptions (the unbypassable brute-force gate).
- *  - /wp-admin/*    -> challenge, EXCEPT admin-ajax.php and an already-logged-in session
- *    (`wordpress_logged_in_*` cookie). A forged-cookie bypass HERE is harmless: /wp-admin/ without a
- *    real session just 302s back to the gated /wp-login.php, so the exemption only spares genuine
- *    logged-in admins (and the post-SSO redirect, which lands on /wp-admin/ already carrying the
- *    cookie) from re-friction.
+ *  - /wp-admin/*    -> challenge, EXCEPT admin-ajax.php (front-end AJAX for most themes and plugins).
+ *    There is NO logged-in-cookie exemption any more (doubleyoup#759): anyone can send a
+ *    `wordpress_logged_in_*` cookie, so it spared forgers as well as admins. A logged-in admin now
+ *    meets the managed challenge on /wp-admin/ too; Cloudflare's clearance cookie then spares them
+ *    for its lifetime, so the cost is one challenge per session, not one per page.
  *
  * THE PREFIX HAS A TRAILING SLASH — `starts_with(path, "/wp-admin/")` — and that DIFFERS from the
  * admin geo rule above, which uses `"/wp-admin"` WITHOUT it. Do NOT "harmonise" them: this rule
@@ -362,12 +364,10 @@ export function wafLoginGateExpression(): string {
     // The login endpoint itself: challenged unconditionally (no forgeable exemption).
     '(http.request.uri.path eq "/wp-login.php")',
     "or",
-    // The admin area: challenged, but spare AJAX and genuine logged-in sessions. The admin-ajax
-    // clause is the SAME builder the geo rule uses, so the two exemptions cannot drift apart.
+    // The admin area: challenged, but spare AJAX. The admin-ajax clause is the SAME builder the geo
+    // rule uses, so the two exemptions cannot drift apart.
     '(starts_with(http.request.uri.path, "/wp-admin/")',
-    `and ${wpAdminAjaxExemptionClause()}`,
-    // nosemgrep: dy-waf-raw-query-or-cookie-exemption -- known gap from the 2026-12-03 audit (agency-orchestrator#80): a forged cookie skips the challenge (WordPress login still applies); fix: Jason-Hulme/doubleyoup#759.
-    'and not (http.cookie contains "wordpress_logged_in_"))',
+    `and ${wpAdminAjaxExemptionClause()})`,
   ].join(" ");
 }
 

@@ -548,6 +548,11 @@ function hostTestMatches(hostTest: string, host: string): boolean {
   throw new Error(`not a host test the evaluator knows: ${hostTest}`);
 }
 
+/** Cloudflare's url_decode() without options: one pass, `%XX` and `+` decode, a bad escape stays. */
+function urlDecodeOnce(text: string): string {
+  return text.replace(/\+/g, " ").replace(/%([0-9a-fA-F]{2})/g, (_escape, hex: string) => String.fromCharCode(parseInt(hex, 16)));
+}
+
 /**
  * True when one of OUR canonical clause forms matches the request. A tiny evaluator for exactly the
  * forms buildEdgeClauses renders (single IPs only); any other text throws, so a test cannot pass by
@@ -560,14 +565,16 @@ function clauseMatches(clause: string, request: ExampleRequest): boolean {
     if (quotedValues(countryClause[2] as string).includes(request.country ?? "")) return false;
     return clauseMatches(`${countryClause[1] as string})`, request);
   }
-  // hub#737: a query alone, or a query AND-ed after an ip set or a User-Agent.
-  const queryOnlyClause = /^\(http\.request\.uri\.query contains "([^"]*)" and (.*)\)$/.exec(clause);
+  // hub#737: a query alone, or a query AND-ed after an ip set or a User-Agent. doubleyoup#759: the
+  // query is tested decoded, so the evaluator decodes it once as Cloudflare's url_decode() does.
+  const decodedQuery = urlDecodeOnce(request.query ?? "");
+  const queryOnlyClause = /^\(url_decode\(http\.request\.uri\.query\) contains "([^"]*)" and (.*)\)$/.exec(clause);
   if (queryOnlyClause !== null) {
-    return (request.query ?? "").includes(queryOnlyClause[1] as string) && hostTestMatches(queryOnlyClause[2] as string, request.host);
+    return decodedQuery.includes(queryOnlyClause[1] as string) && hostTestMatches(queryOnlyClause[2] as string, request.host);
   }
-  const andQueryClause = /^\((.*?) and http\.request\.uri\.query contains "([^"]*)" and (.*)\)$/.exec(clause);
+  const andQueryClause = /^\((.*?) and url_decode\(http\.request\.uri\.query\) contains "([^"]*)" and (.*)\)$/.exec(clause);
   if (andQueryClause !== null) {
-    if (!(request.query ?? "").includes(andQueryClause[2] as string)) return false;
+    if (!decodedQuery.includes(andQueryClause[2] as string)) return false;
     return clauseMatches(`(${andQueryClause[1] as string} and ${andQueryClause[3] as string})`, request);
   }
   const ipClause = /^\(ip\.src in \{([^}]*)\} and (.*)\)$/.exec(clause);
@@ -1315,15 +1322,18 @@ describe("waf-edge-sync: queries and countriesNotIn (hub#737)", () => {
     expect(built).toEqual({
       ok: true,
       clauses: [
-        `(http.request.uri.query contains "add-to-cart=" and ${SITE_TEST})`,
-        `(http.request.uri.query contains "product-page=" and ${SITE_TEST})`,
-        `(http.user_agent contains "BadBot/1.0" and http.request.uri.query contains "add-to-cart=" and ${SITE_TEST}${COUNTRY_EXEMPTION})`,
+        `(http.user_agent contains "BadBot/1.0" and url_decode(http.request.uri.query) contains "add-to-cart=" and ${SITE_TEST}${COUNTRY_EXEMPTION})`,
         `(http.user_agent contains "EvilCrawler/9" and ${GLOBAL_TEST}${COUNTRY_EXEMPTION})`,
-        `(ip.src in {192.0.2.7} and http.request.uri.query contains "s=" and ${GLOBAL_TEST})`,
+        `(ip.src in {192.0.2.7} and url_decode(http.request.uri.query) contains "s=" and ${GLOBAL_TEST})`,
+        `(url_decode(http.request.uri.query) contains "add-to-cart=" and ${SITE_TEST})`,
+        `(url_decode(http.request.uri.query) contains "product-page=" and ${SITE_TEST})`,
       ],
     });
     if (!built.ok) throw new Error(built.reason);
     for (const clause of built.clauses) expect(isCanonicalEdgeClause(clause), clause).toBe(true);
+    // doubleyoup#759: the old raw-query text is no longer canonical, so a chunk holding it is rewritten.
+    const rawQueryText = ["http.request.uri.query", "contains"].join(" ");
+    expect(isCanonicalEdgeClause(`(${rawQueryText} "add-to-cart=" and ${SITE_TEST})`)).toBe(false);
     const expression = joinChunkClauses(built.clauses);
     expect(splitChunkExpression(expression)).toEqual(built.clauses);
     expect(chunkClausesForPlanning(expression, built.clauses)).toEqual({ clauses: built.clauses, canonical: true });
@@ -1357,6 +1367,8 @@ describe("waf-edge-sync: queries and countriesNotIn (hub#737)", () => {
     // AND: a normal browser with the same query, or the bot without it, is not matched.
     expect(anyClauseMatches(built.clauses, { ...bot, userAgent: "Mozilla/5.0 (example)" })).toBe(false);
     expect(anyClauseMatches(built.clauses, { ...bot, query: "p=1" })).toBe(false);
+    // doubleyoup#759: a percent-encoded query (PHP decodes it to add-to-cart=12) is still matched.
+    expect(anyClauseMatches(built.clauses, { ...bot, query: "add%2Dto%2dcart%3D12" })).toBe(true);
     // The country exemption spares AU only.
     expect(anyClauseMatches(built.clauses, { ...bot, country: "AU" })).toBe(false);
     // Global query ban: every host but the zone's infrastructure.
@@ -1467,7 +1479,7 @@ describe("waf-edge-sync: queries and countriesNotIn (hub#737)", () => {
     expect(writeLog(fake)).toEqual(["POST doubleyoup-edge-block:1"]);
     expect(presentClauses(fake.customRules ?? [])).toEqual(
       new Set([
-        `block|(http.user_agent contains "BadBot/1.0" and http.request.uri.query contains "add-to-cart=" and ${SITE_TEST} and not ip.src.country in {"AU"})`,
+        `block|(http.user_agent contains "BadBot/1.0" and url_decode(http.request.uri.query) contains "add-to-cart=" and ${SITE_TEST} and not ip.src.country in {"AU"})`,
       ]),
     );
     const writesAfterFirst = fake.writes.length;
@@ -2207,12 +2219,11 @@ describe("waf-edge-sync: rate limiting (Amendment A7)", () => {
     .join(" or ");
   const HOSTS_TEXT = 'not (http.host in {"cell-x.example.com" "host.example.com"}) and not (ends_with(http.host, "-media.example.com"))';
   const PRO_EXCLUSIONS = `${HOSTS_TEXT} and not (cf.client.bot) and not (${STATIC_TEXT})`;
-  const ENTERPRISE_EXCLUSIONS = `${HOSTS_TEXT} and not (cf.client.bot) and not (http.cookie contains "wordpress_logged_in_") and not (${STATIC_TEXT})`;
   const EXPENSIVE_INCLUSIONS =
     '(starts_with(http.request.uri.path, "/wp-json/") or http.request.uri.path eq "/wp-admin/admin-ajax.php" or ' +
-    '(starts_with(http.request.uri.query, "s=") or http.request.uri.query contains "&s=") or ' +
-    '(starts_with(http.request.uri.query, "rest_route=") or http.request.uri.query contains "&rest_route=") or ' +
-    '(starts_with(http.request.uri.query, "wc-ajax=") or http.request.uri.query contains "&wc-ajax="))';
+    '(starts_with(url_decode(http.request.uri.query), "s=") or url_decode(http.request.uri.query) contains "&s=") or ' +
+    '(starts_with(url_decode(http.request.uri.query), "rest_route=") or url_decode(http.request.uri.query) contains "&rest_route=") or ' +
+    '(starts_with(url_decode(http.request.uri.query), "wc-ajax=") or url_decode(http.request.uri.query) contains "&wc-ajax="))';
   const ban1 = { key: "ban1", hosts: ["a.example.com"], ips: ["192.0.2.7"], uas: [] };
 
   function expectedRule(description: string, expression: string, threshold: typeof ORIGIN_THRESHOLD, enabled = true) {
@@ -2244,7 +2255,7 @@ describe("waf-edge-sync: rate limiting (Amendment A7)", () => {
     };
   }
 
-  it("builds both rules for the plan (golden text); Pro and Business leave out ONLY the cookie clause, and name it", () => {
+  it("builds both rules for the plan (golden text); Pro, Business and Enterprise render the same text and leave nothing out", () => {
     const input = {
       zone: ZONE,
       excludedHosts: [...EXCLUDED_HOSTS].reverse(),
@@ -2256,13 +2267,14 @@ describe("waf-edge-sync: rate limiting (Amendment A7)", () => {
       ok: true,
       origin: PRO_ORIGIN,
       expensive: PRO_EXPENSIVE,
-      omittedClauses: ["loggedInCookie"],
+      omittedClauses: [],
     });
-    expect(buildRateLimitRules({ ...input, planLegacyId: "business" })).toMatchObject({ ok: true, omittedClauses: ["loggedInCookie"] });
+    expect(buildRateLimitRules({ ...input, planLegacyId: "business" })).toMatchObject({ ok: true, omittedClauses: [] });
+    // doubleyoup#759: no `wordpress_logged_in_` exemption on Enterprise either; anyone can send that cookie.
     expect(buildRateLimitRules({ ...input, planLegacyId: "enterprise", enabled: false })).toEqual({
       ok: true,
-      origin: expectedRule(RATE_LIMIT_ORIGIN_DESCRIPTION, ENTERPRISE_EXCLUSIONS, ORIGIN_THRESHOLD, false),
-      expensive: expectedRule(RATE_LIMIT_EXPENSIVE_DESCRIPTION, `${EXPENSIVE_INCLUSIONS} and ${ENTERPRISE_EXCLUSIONS}`, EXPENSIVE_THRESHOLD, false),
+      origin: expectedRule(RATE_LIMIT_ORIGIN_DESCRIPTION, PRO_EXCLUSIONS, ORIGIN_THRESHOLD, false),
+      expensive: expectedRule(RATE_LIMIT_EXPENSIVE_DESCRIPTION, `${EXPENSIVE_INCLUSIONS} and ${PRO_EXCLUSIONS}`, EXPENSIVE_THRESHOLD, false),
       omittedClauses: [],
     });
     // A block over Pro's 1 h maximum is refused; Business allows a day.
@@ -2327,7 +2339,7 @@ describe("waf-edge-sync: rate limiting (Amendment A7)", () => {
       created: [RATE_LIMIT_ORIGIN_DESCRIPTION, RATE_LIMIT_EXPENSIVE_DESCRIPTION],
       patched: [],
       deleted: [],
-      omittedClauses: ["loggedInCookie"],
+      omittedClauses: [],
     });
     expect((fake.rateLimitRules ?? []).map((rule) => rule.expression ?? "").some((expression) => expression.includes("http.cookie"))).toBe(false);
 
@@ -2357,7 +2369,7 @@ describe("waf-edge-sync: rate limiting (Amendment A7)", () => {
       RATE_LIMIT_ORIGIN_DESCRIPTION,
       RATE_LIMIT_EXPENSIVE_DESCRIPTION,
     ]);
-    expect(result.rateLimit).toMatchObject({ ok: true, omittedClauses: ["loggedInCookie"] });
+    expect(result.rateLimit).toMatchObject({ ok: true, omittedClauses: [] });
   });
 
   it("refuses capExceeded for rate limiting ALONE: writes neither rule, still applies the custom rules", async () => {
@@ -2370,7 +2382,7 @@ describe("waf-edge-sync: rate limiting (Amendment A7)", () => {
     fake.install();
     const result = await actuateWafEdgeSync(validParams({ block: [ban1], rateLimit: RATE_LIMIT_ON }), envWithToken());
     if (!result.ok) throw new Error(result.detail);
-    expect(result.rateLimit).toMatchObject({ ok: false, code: "capExceeded", created: [], patched: [], deleted: [], omittedClauses: ["loggedInCookie"] });
+    expect(result.rateLimit).toMatchObject({ ok: false, code: "capExceeded", created: [], patched: [], deleted: [], omittedClauses: [] });
     expect(result.rateLimit.detail).toMatch(/2 rate-limit rules/);
     // The custom rules were applied all the same.
     expect(result.created).toEqual(["doubleyoup-edge-block:1"]);
@@ -2418,7 +2430,7 @@ describe("waf-edge-sync: rate limiting (Amendment A7)", () => {
     const bare = new FakeCloudflare(baselineRulesInOrder()).install();
     const bareResult = await actuateWafEdgeSync(validParams({ rateLimit: { enabled: false, origin: ORIGIN_THRESHOLD, expensive: EXPENSIVE_THRESHOLD } }), envWithToken());
     expect(bare.writes).toEqual([]);
-    expect(bareResult).toMatchObject({ ok: true, rateLimit: { ok: true, created: [], patched: [], omittedClauses: ["loggedInCookie"] } });
+    expect(bareResult).toMatchObject({ ok: true, rateLimit: { ok: true, created: [], patched: [], omittedClauses: [] } });
     bare.rateLimitRules = [foreignRateLimitRule("f9")];
     await actuateWafEdgeSync(validParams(), envWithToken());
     expect(bare.writes).toEqual([]);
@@ -2474,7 +2486,7 @@ describe("waf-edge-sync: rate limiting (Amendment A7)", () => {
       created: [RATE_LIMIT_EXPENSIVE_DESCRIPTION],
       patched: [RATE_LIMIT_ORIGIN_DESCRIPTION],
       deleted: [RATE_LIMIT_ORIGIN_DESCRIPTION],
-      omittedClauses: ["loggedInCookie"],
+      omittedClauses: [],
     });
     expect((fake.rateLimitRules ?? []).map((rule) => rule.id)).toEqual(["r-origin-first", "new-1"]);
   });
@@ -3102,8 +3114,9 @@ describe("waf-rule-upsert: unchanged by the waf-edge-sync run limits", () => {
     const transcript = transcripts.join("\n=====\n");
     expect(transcript).not.toContain("signal");
     // Recorded from the code before the run limits existed (commit 910cc49); re-recorded when TH
-    // joined the allow-list (hub#594) — the country list rides in the rule bodies of this transcript.
-    expect(await sha256Hex(transcript)).toBe("4d15ad2b3cdd982af563bf7b3af4ab796d25885db2a28d10afff3aedb6f01913");
+    // joined the allow-list (hub#594) — the country list rides in the rule bodies of this transcript;
+    // re-recorded when the login gate dropped its forgeable cookie exemption (doubleyoup#759).
+    expect(await sha256Hex(transcript)).toBe("db42336dee3cf0fb730b7c3dccf5a018f0fe04458dfa6ab8e6e2bf76501775a9");
   });
 });
 
