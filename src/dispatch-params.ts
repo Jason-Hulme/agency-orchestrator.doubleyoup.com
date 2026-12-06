@@ -570,12 +570,17 @@ const WAF_AGENT_HOSTS_MAX = 30;
 /**
  * Validate one host list: an array of `min`..`max` distinct lowercase hostnames, each the zone apex or
  * inside the zone. Returns a FRESH array, never the caller's.
+ *
+ * `allowedOutsideZone` (hub#842) names hosts that may lie outside the zone: only the waf-edge-sync
+ * `baseline.excludedHosts` passes it (the zone's custom hostnames, which app signs). It is empty by
+ * default, so agentHosts and waf-rule-upsert keep the in-zone-only rule.
  */
 function cleanWafHostList(
   value: unknown,
   zone: string,
   label: string,
   max: number,
+  allowedOutsideZone: readonly string[] = [],
 ): { ok: true; hosts: string[] } | { ok: false; reason: string } {
   const rule = `${label} must be an array of 1-${max} distinct lowercase hostnames, each the zone apex or inside the zone`;
   if (!Array.isArray(value) || value.length < 1 || value.length > max) {
@@ -587,7 +592,7 @@ function cleanWafHostList(
       return { ok: false, reason: rule };
     }
     const insideZone = entry === zone || entry.endsWith(`.${zone}`);
-    if (!insideZone) {
+    if (!insideZone && !allowedOutsideZone.includes(entry)) {
       return { ok: false, reason: `${label} entry "${entry}" is not the zone apex or inside the zone ${zone}` };
     }
     if (hosts.includes(entry)) {
@@ -784,6 +789,12 @@ export interface WafEdgeSyncBaseline {
    * switch is on.
    */
   probePaths?: true;
+  /**
+   * hub#842: 1..10 custom hostnames of the zone (Cloudflare for SaaS), strictly ascending in code-unit
+   * order. Each lies OUTSIDE the zone and is also in excludedHosts. This list is the only way an
+   * excludedHosts entry may lie outside the zone. Present only when the job carries the key.
+   */
+  customHostnames?: string[];
 }
 
 /** One ban-like entry of the `block` list. `hosts: []` = the whole zone except excludedHosts. */
@@ -881,6 +892,7 @@ const WAF_EDGE_SYNC_BASELINE_KEYS: readonly string[] = [
   "xmlrpc",
   "frontendGeoExemptions",
   "probePaths",
+  "customHostnames",
 ];
 const WAF_EDGE_SYNC_BLOCK_ENTRY_KEYS: readonly string[] = ["key", "hosts", "ips", "uas", "queries", "countriesNotIn"];
 const WAF_EDGE_SYNC_CHALLENGE_ENTRY_KEYS: readonly string[] = ["key", "hosts", "all", "ips", "uas", "queries", "countriesNotIn"];
@@ -1598,6 +1610,53 @@ function addOptionalMatchers(cleanEntry: WafEdgeSyncBlockEntry | WafEdgeSyncChal
   }
 }
 
+const WAF_CUSTOM_HOSTNAMES_MAX = 10;
+
+/**
+ * The optional `baseline.customHostnames` key (hub#842). Absent => `hostnames: undefined`. Present =>
+ * 1..10 lowercase hostnames, each NOT the zone apex and NOT inside the zone, strictly ascending in
+ * code-unit order (which also refuses a duplicate). The check that each is in excludedHosts runs after
+ * excludedHosts is cleaned. Returns a FRESH array.
+ */
+function cleanWafCustomHostnames(
+  value: unknown,
+  zone: string,
+): { ok: true; hostnames: string[] | undefined } | { ok: false; reason: string } {
+  if (value === undefined) {
+    return { ok: true, hostnames: undefined };
+  }
+  // An empty list is refused, not read as "none": app leaves the key out when it has none.
+  if (!Array.isArray(value) || value.length === 0 || value.length > WAF_CUSTOM_HOSTNAMES_MAX) {
+    return {
+      ok: false,
+      reason: `baseline.customHostnames, when present, must be an array of 1-${WAF_CUSTOM_HOSTNAMES_MAX} lowercase hostnames (leave the key out for none)`,
+    };
+  }
+  const hostnames: string[] = [];
+  for (let index = 0; index < value.length; index += 1) {
+    const entry: unknown = value[index];
+    if (typeof entry !== "string" || entry.length > DNS_NAME_MAX_LENGTH || !DNS_ZONE_RE.test(entry)) {
+      return { ok: false, reason: `baseline.customHostnames[${index}] must be a lowercase hostname` };
+    }
+    const insideZone = entry === zone || entry.endsWith(`.${zone}`);
+    if (insideZone) {
+      return {
+        ok: false,
+        reason: `baseline.customHostnames[${index}] "${entry}" is the zone apex or inside the zone ${zone} (only a host outside the zone is a custom hostname)`,
+      };
+    }
+    const previous = hostnames[hostnames.length - 1];
+    if (previous !== undefined && previous >= entry) {
+      return {
+        ok: false,
+        reason: `baseline.customHostnames must be strictly ascending in code-unit order, with no duplicate (at baseline.customHostnames[${index}])`,
+      };
+    }
+    hostnames.push(entry);
+  }
+  return { ok: true, hostnames };
+}
+
 export function validateWafEdgeSyncParams(raw: unknown): ParamsVerdict<WafEdgeSyncParams> {
   if (!isPlainObject(raw)) {
     return { ok: false, reason: "params must be a JSON object" };
@@ -1622,10 +1681,30 @@ export function validateWafEdgeSyncParams(raw: unknown): ParamsVerdict<WafEdgeSy
   if (typeof baseline.enabled !== "boolean") {
     return { ok: false, reason: "baseline.enabled must be true or false" };
   }
+  const customHostnames = cleanWafCustomHostnames(baseline.customHostnames, zone);
+  if (!customHostnames.ok) {
+    return customHostnames;
+  }
   // The same host rules as waf-rule-upsert: both lists lie in the zone, and every agent host is excluded.
-  const excluded = cleanWafHostList(baseline.excludedHosts, zone, "baseline.excludedHosts", WAF_EXCLUDED_HOSTS_MAX);
+  // The one exception (hub#842): an excludedHosts entry outside the zone that customHostnames lists.
+  const customHostnameList = customHostnames.hostnames ?? [];
+  const excluded = cleanWafHostList(
+    baseline.excludedHosts,
+    zone,
+    "baseline.excludedHosts",
+    WAF_EXCLUDED_HOSTS_MAX,
+    customHostnameList,
+  );
   if (!excluded.ok) {
     return excluded;
+  }
+  for (const customHostname of customHostnameList) {
+    if (!excluded.hosts.includes(customHostname)) {
+      return {
+        ok: false,
+        reason: `baseline.customHostnames entry "${customHostname}" must also be in baseline.excludedHosts`,
+      };
+    }
   }
   const agents = cleanWafHostList(baseline.agentHosts, zone, "baseline.agentHosts", WAF_AGENT_HOSTS_MAX);
   if (!agents.ok) {
@@ -1723,6 +1802,10 @@ export function validateWafEdgeSyncParams(raw: unknown): ParamsVerdict<WafEdgeSy
   // Only a present switch rides along, so a job without the key validates to the same params as before.
   if (baseline.probePaths === true) {
     cleanBaseline.probePaths = true;
+  }
+  // Only a present list rides along, as a fresh array, so a job without the key validates as before.
+  if (customHostnames.hostnames !== undefined) {
+    cleanBaseline.customHostnames = [...customHostnames.hostnames];
   }
   const cleanParams: WafEdgeSyncParams = {
     zone,
