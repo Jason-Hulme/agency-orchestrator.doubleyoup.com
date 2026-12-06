@@ -339,6 +339,15 @@ export function adminIpList(env: Env): IpNetwork[] {
   return parseIpList(env.ALLOWED_ADMIN_IPS, "admin");
 }
 
+/** True when ALLOWED_ADMIN_IPS holds any text, valid or not. Unset or blank means setup is not done. */
+export function isAdminIpSecretConfigured(env: Env): boolean {
+  const secretText = env.ALLOWED_ADMIN_IPS;
+  if (secretText === undefined) {
+    return false;
+  }
+  return secretText.trim().length > 0;
+}
+
 // ── the cell list in KV ─────────────────────────────────────────────────────────────────────────
 
 /** The one KV key that holds the cell list. One value, so a write replaces the whole list at once. */
@@ -451,8 +460,11 @@ export async function checkIpLock(request: Request, env: Env, path: string): Pro
   if (listNames === null) {
     return null;
   }
-  const adminList = adminIpList(env);
-  if (listNames.includes("admin") && adminList.length === 0) {
+  // Skip the lock on the admin routes only while the secret is not configured at all. A secret that is
+  // set but holds only bad entries parses to an empty list and stays locked: a typo must never open
+  // the setup page and /enroll-host to everyone.
+  const adminSecretConfigured = isAdminIpSecretConfigured(env);
+  if (listNames.includes("admin") && !adminSecretConfigured) {
     return null;
   }
 
@@ -468,7 +480,7 @@ export async function checkIpLock(request: Request, env: Env, path: string): Pro
       if (listName === "platform") {
         list = platformIpList(env);
       } else if (listName === "admin") {
-        list = adminList;
+        list = adminIpList(env);
       } else {
         list = await cellIpList(env);
       }

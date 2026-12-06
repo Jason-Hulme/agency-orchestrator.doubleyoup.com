@@ -212,9 +212,11 @@ Cloudflare's `CF-Connecting-IP` header.
 
 Each entry is an IPv4 or IPv6 address or a CIDR range of either family,
 separated by commas. A bad entry is dropped with a log line; it never widens a
-list. Until `ALLOWED_ADMIN_IPS` holds a valid entry, the routes that take the
-admin list stay open (each still needs its own proof), so you can finish setup;
-`/complete` refuses until it is set.
+list. Until `ALLOWED_ADMIN_IPS` is set, the routes that take the admin list
+stay open (each still needs its own proof), so you can finish setup;
+`/complete` refuses until it holds a valid entry. A secret that is set but holds
+only bad entries does not open these routes: every caller outside the platform
+list misses. Fix the secret in your Cloudflare dashboard to get back in.
 
 `IP_LOCK_MODE` (in `[vars]`) decides what a miss does:
 

@@ -399,10 +399,31 @@ describe("setup without ALLOWED_ADMIN_IPS", () => {
   it("an admin list of only bad entries counts as empty", async () => {
     vi.spyOn(console, "warn").mockImplementation(() => undefined);
     const response = await worker.fetch(
-      requestFrom(STRANGER_IP, "POST", "/complete", { authorization: `Bearer ${SETUP_SECRET}` }),
+      requestFrom(PLATFORM_IP, "POST", "/complete", { authorization: `Bearer ${SETUP_SECRET}` }),
       envWith({ ALLOWED_ADMIN_IPS: "not-an-ip" }),
     );
     expect(response.status).toBe(409);
+  });
+
+  it("enforce: an admin list of only bad entries never opens the admin routes", async () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const env = envWith({ ALLOWED_ADMIN_IPS: "203.0.113.5x, office" });
+    const setupPage = await worker.fetch(requestFrom(STRANGER_IP, "GET", "/"), env);
+    expect(setupPage.status).toBe(404);
+    expect(await setupPage.text()).toBe("");
+    const enroll = await worker.fetch(requestFrom(STRANGER_IP, "GET", ENROLL_HOST_PATH), env);
+    expect(enroll.status).toBe(404);
+    const complete = await worker.fetch(
+      requestFrom(STRANGER_IP, "POST", "/complete", { authorization: `Bearer ${SETUP_SECRET}` }),
+      env,
+    );
+    expect(complete.status).toBe(404);
+    expect(missLines(warnSpy)).toContain(`ip-lock: miss ip=${STRANGER_IP} route=GET / lists=admin mode=enforce`);
+  });
+
+  it("enforce: a blank ALLOWED_ADMIN_IPS leaves the setup page open", async () => {
+    const response = await worker.fetch(requestFrom(STRANGER_IP, "GET", "/"), envWith({ ALLOWED_ADMIN_IPS: "  " }));
+    expect(response.status).toBe(200);
   });
 });
 
