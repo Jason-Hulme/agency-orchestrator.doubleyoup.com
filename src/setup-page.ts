@@ -12,6 +12,7 @@
 
 import type { Env } from "./env.js";
 import { stripTrailingSlash } from "./util.js";
+import { formatIpNetwork, parseIpAddress } from "./ip-lock.js";
 
 // Escape a value for safe interpolation into HTML text or a double-quoted
 // attribute. APP_BASE_URL is agency-controlled config rather than untrusted
@@ -42,9 +43,10 @@ const INLINE_SCRIPT = `
     stripe: "Stripe",
     ai: "AI providers",
     r2Provision: "R2 provisioning (media buckets)",
-    cfDns: "Cloudflare DNS (zone records)"
+    cfDns: "Cloudflare DNS (zone records)",
+    adminIps: "Admin IP allow list (ALLOWED_ADMIN_IPS)"
   };
-  var orderedKeys = ["gcp", "s3", "stripe", "ai", "r2Provision", "cfDns"];
+  var orderedKeys = ["gcp", "s3", "stripe", "ai", "r2Provision", "cfDns", "adminIps"];
 
   function renderResult(key, result) {
     var ok = !!(result && result.ok === true);
@@ -131,11 +133,28 @@ const INLINE_SCRIPT = `
 })();
 `;
 
+// hub#837: the IP the visitor's browser comes from (CF-Connecting-IP), shown pre-filled in the
+// ALLOWED_ADMIN_IPS command. A missing header shows a placeholder the agency replaces.
+function adminIpCommandValue(visitorIp: string | null): string {
+  const placeholder = "<your office IP>";
+  if (visitorIp === null) {
+    return placeholder;
+  }
+  // Only a parsed address goes into the shell command, never the raw header text.
+  const address = parseIpAddress(visitorIp);
+  if (address === null) {
+    return placeholder;
+  }
+  return formatIpNetwork(address);
+}
+
 // Build the whole self-contained HTML page. `env` supplies APP_BASE_URL (the
 // onboarding link); we fall back to the public app host if it's unset.
-export function renderSetupPage(env: Env): string {
+// `visitorIp` is the CF-Connecting-IP of the request, for the admin IP allow list instruction.
+export function renderSetupPage(env: Env, visitorIp: string | null = null): string {
   const appBaseUrl = stripTrailingSlash(env.APP_BASE_URL || "https://hosting.aireply.ai");
   const onboardingUrl = escapeHtml(`${appBaseUrl}/onboarding`);
+  const adminIpCommand = escapeHtml(`echo "${adminIpCommandValue(visitorIp)}" | npx wrangler secret put ALLOWED_ADMIN_IPS`);
 
   return `<!doctype html>
 <html lang="en">
@@ -231,6 +250,14 @@ export function renderSetupPage(env: Env): string {
     .overall { margin-top: 14px; font-weight: 600; }
     .overall-ok { color: var(--ok); }
     .overall-bad { color: var(--bad); }
+    pre#admin-ip-command {
+      background: var(--card);
+      border: 1px solid var(--line);
+      border-radius: 8px;
+      padding: 10px 12px;
+      overflow-x: auto;
+      font-size: 0.9rem;
+    }
     footer { margin-top: 44px; color: var(--muted); font-size: 0.85rem; }
   </style>
 </head>
@@ -252,6 +279,16 @@ export function renderSetupPage(env: Env): string {
       they're always current.
     </p>
     <a class="cta" href="${onboardingUrl}" target="_blank" rel="noopener noreferrer">Set up credentials &amp; finish onboarding &rarr;</a>
+
+    <h2>Lock this Worker to your admin IPs</h2>
+    <p class="lead">
+      This Worker answers only the doubleyoup platform, your cell servers and the
+      IPs on your admin list. Setup cannot complete until the
+      <code>ALLOWED_ADMIN_IPS</code> Worker secret is set. Your IP right now is
+      filled in below; add more IPs or CIDR ranges with commas between them. To
+      change the list later, edit the secret in your Cloudflare dashboard.
+    </p>
+    <pre id="admin-ip-command"><code>${adminIpCommand}</code></pre>
 
     <div class="check-block">
       <h2>Check my setup</h2>

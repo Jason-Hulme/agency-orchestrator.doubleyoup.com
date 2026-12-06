@@ -47,6 +47,20 @@ export interface Env {
   // control-plane job (src/onboarding-auth.ts).
   DY_SETUP_SECRET?: string;
 
+  // ── hub#837: the IP lock (src/ip-lock.ts) ─────────────────────────────────
+  // The platform's egress IPs, comma separated (wrangler.toml [vars]). /actuate, /health and the
+  // onboarding routes accept these callers.
+  PLATFORM_IPS?: string;
+  // The agency's own admin IPs (secret): IPv4, IPv6 or CIDR, comma separated. The setup page, its
+  // onboarding calls and /enroll-host accept these callers. Setup cannot complete while it is empty.
+  ALLOWED_ADMIN_IPS?: string;
+  // `log` (default; also for an unset or unknown value) only logs a miss. `enforce` answers a miss with a bare 404.
+  IP_LOCK_MODE?: string;
+  // Holds one value: the cell egress IPs with a version and an update time, written by the signed op
+  // ip-lock-cell-ips-set. /media/* accepts these callers. Declared in wrangler.toml without an id, so
+  // `wrangler deploy` provisions it in each agency account.
+  IP_LOCK?: KVNamespace;
+
   // ── Agency service credentials (secrets) ──────────────────────────────────
   // Google Cloud service-account key — the entire downloaded JSON as one string.
   // Probed read-only by /validate (validators.ts::validateGCP), and used by the
