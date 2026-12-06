@@ -57,6 +57,7 @@ export default defineConfig({
             "test/media-soft-delete.test.ts",
             "test/host-ops.test.ts",
             "test/host-session-ops.test.ts",
+            "test/cloudrun-pwt-ops.test.ts",
             "test/enroll-host-installer.test.ts",
             "test/provision-ssh-keys.test.ts",
             "test/ip-lock.test.ts",
