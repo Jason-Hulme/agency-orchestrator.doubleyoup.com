@@ -18,6 +18,12 @@
 //      its template line carried no Worker placeholder (the platform rendered the value, so it is no
 //      agency value); a key the render REMOVES is allowed (dropping a line rewrites no value). Anything
 //      else is `refused`, naming the keys and a reason class, with nothing written.
+//      FILL (hub#821): a changed DY_UPDATE_CHANNEL / DY_DIST_DEPLOY_KEY_B64 line is allowed ONLY when the
+//      caller named the key in `fillKeys` AND the live value is empty or exactly `@@<NAME>@@` (a line an
+//      old republish left empty, hub#344). Such a key is reported in `filledKeys`, also in a refusal
+//      caused by another key, so the pin job can tell "refused only because of restic" apart.
+//   COMPARE ONLY (hub#821, the pin job's dry run): `compareOnly: true` stops after step 4 and answers
+//      `compared` with what a write would do. Nothing is written.
 //   5. WRITE `startup-script` only, merged with every other key verbatim (mergeMetadataItems), under the
 //      fingerprint of step 2, ONCE (postInstanceMetadata). A stale fingerprint is `staleFingerprint`,
 //      never retried here: the next run reads and compares again.
@@ -31,6 +37,7 @@ import type { Env } from "./env.js";
 import type { GcpInstanceStartupScriptPinParams } from "./dispatch-params.js";
 import {
   GCP_COMPUTE_API,
+  gcpHeaders,
   mergeMetadataItems,
   mintPinnedGcpAccessToken,
   postInstanceMetadata,
@@ -49,6 +56,12 @@ const STARTUP_SCRIPT_URL_KEY = "startup-script-url";
  * the platform's own public bundle pin (cell-bootstrap.ts CELL_BUNDLE_URL / CELL_BUNDLE_SHA256).
  */
 export const PIN_BUMP_CHANGEABLE_KEYS: readonly string[] = ["DY_BUNDLE_URL", "DY_BUNDLE_SHA256"];
+
+/**
+ * The readonly keys a caller may ask to FILL (params `fillKeys`). The validator already refuses any other
+ * name; this list is the actuator's own copy so the guard does not depend on the validator alone.
+ */
+export const PIN_FILLABLE_KEYS: readonly string[] = ["DY_UPDATE_CHANNEL", "DY_DIST_DEPLOY_KEY_B64"];
 
 /** The sigil every Worker placeholder starts with (actuate.ts METADATA_PLACEHOLDER_NAMES). */
 const PLACEHOLDER_SIGIL = "@@";
@@ -136,8 +149,19 @@ export interface StartupScriptPinRefusal {
 
 /** What the comparison of the two readonly blocks decided. */
 export type ReadonlyBlockVerdict =
-  | { allowed: true; changedKeys: string[]; addedKeys: string[]; removedKeys: string[] }
-  | { allowed: false; refusals: StartupScriptPinRefusal[] };
+  | { allowed: true; changedKeys: string[]; addedKeys: string[]; removedKeys: string[]; filledKeys: string[] }
+  | { allowed: false; refusals: StartupScriptPinRefusal[]; filledKeys: string[] };
+
+/**
+ * True when the readonly line of a fillable key holds no value: `readonly KEY=''` or the unfilled
+ * placeholder `readonly KEY='@@KEY@@'`. Compared as whole lines, so no value is unquoted or inspected.
+ */
+function isEmptyFillableLine(key: string, line: string): boolean {
+  if (line === `readonly ${key}=''`) {
+    return true;
+  }
+  return line === `readonly ${key}='${PLACEHOLDER_SIGIL}${key}${PLACEHOLDER_SIGIL}'`;
+}
 
 /**
  * Compare the live block with the substituted render's block, by key (design §5.3). PURE and exported
@@ -149,7 +173,10 @@ export function compareReadonlyBlocks(input: {
   liveScript: string;
   renderedScript: string;
   templateScript: string;
+  /** The keys the caller asked to fill (params `fillKeys`). Absent = no fill. */
+  fillKeys?: readonly string[];
 }): ReadonlyBlockVerdict {
+  const requestedFillKeys = input.fillKeys ?? [];
   const live = parseReadonlyBlock(input.liveScript);
   const rendered = parseReadonlyBlock(input.renderedScript);
   const template = parseReadonlyBlock(input.templateScript);
@@ -171,13 +198,14 @@ export function compareReadonlyBlocks(input: {
     faultRefusals.push({ key: null, reason: "no-readonly-block", side: "render" });
   }
   if (faultRefusals.length > 0) {
-    return { allowed: false, refusals: faultRefusals };
+    return { allowed: false, refusals: faultRefusals, filledKeys: [] };
   }
 
   const refusals: StartupScriptPinRefusal[] = [];
   const changedKeys: string[] = [];
   const addedKeys: string[] = [];
   const removedKeys: string[] = [];
+  const filledKeys: string[] = [];
 
   for (const key of rendered.keys) {
     const renderedLine = rendered.linesByKey.get(key) as string;
@@ -202,6 +230,16 @@ export function compareReadonlyBlocks(input: {
       changedKeys.push(key);
       continue;
     }
+    // A fill: only a key the caller asked for, only over an empty or placeholder live line. A live line
+    // that holds a value is a real change and stays refused, whatever the caller asked.
+    // The render must carry a value: "filling" an empty line with another empty form is no fill.
+    const fillRequested = PIN_FILLABLE_KEYS.includes(key) && requestedFillKeys.includes(key);
+    const liveIsEmpty = isEmptyFillableLine(key, liveLine);
+    const renderHasValue = !isEmptyFillableLine(key, renderedLine);
+    if (fillRequested && liveIsEmpty && renderHasValue) {
+      filledKeys.push(key);
+      continue;
+    }
     refusals.push({ key, reason: "changed", side: "render" });
   }
 
@@ -211,10 +249,21 @@ export function compareReadonlyBlocks(input: {
     }
   }
 
+  // A refusal still names the keys that met the fill conditions, in filledKeys and never in refusals, so
+  // a refusal caused by another key alone looks the same with or without the allowed fills.
   if (refusals.length > 0) {
-    return { allowed: false, refusals };
+    return { allowed: false, refusals, filledKeys };
   }
-  return { allowed: true, changedKeys, addedKeys, removedKeys };
+  return { allowed: true, changedKeys, addedKeys, removedKeys, filledKeys };
+}
+
+/** One refusal as `KEY:reason` (the pin job's report form); a refusal with no key reads `(node)`. */
+function refusedKeyLabel(refusal: StartupScriptPinRefusal): string {
+  let subject = "(node)";
+  if (refusal.key !== null) {
+    subject = refusal.key;
+  }
+  return `${subject}:${refusal.reason}`;
 }
 
 /** One refusal as a phrase for the detail string: names, classes and line numbers only. */
@@ -246,6 +295,8 @@ function describeRefusal(refusal: StartupScriptPinRefusal): string {
 //   staleFingerprint — the metadata changed between this op's read and its write; nothing written, and
 //                      the op does not retry: the next run reads and compares again.
 //   failed           — anything else (token, read, write). `unconfirmed` when the write may be in place.
+//   compared         — compareOnly: what a write would do (wouldAnswer / wouldWrite and the key classes);
+//                      nothing written. ok:true, because the comparison itself succeeded.
 // `refused`, `staleFingerprint` and `failed` are ok:false, so a pin that did not move never reads as a
 // success.
 export type GcpInstanceStartupScriptPinResult =
@@ -264,6 +315,8 @@ export type GcpInstanceStartupScriptPinResult =
       addedKeys: string[];
       /** Keys the render removed. */
       removedKeys: string[];
+      /** Fillable keys whose empty or placeholder live line the write filled (names only). */
+      filledKeys: string[];
       placeholdersSubstituted: string[];
       operationName: string;
     }
@@ -282,7 +335,32 @@ export type GcpInstanceStartupScriptPinResult =
       outcome: "refused";
       fingerprint: string;
       refusals: StartupScriptPinRefusal[];
+      /** `KEY:reason` for each refusal (names and classes only). */
+      refusedKeys: string[];
+      /** Keys that met the fill conditions; never in `refusals` or `refusedKeys`. */
+      filledKeys: string[];
       detail: string;
+    }
+  | {
+      ok: true;
+      op: "gcp-instance-startup-script-pin";
+      instanceName: string;
+      outcome: "compared";
+      /** The answer a real run would give now. */
+      wouldAnswer: "written" | "unchanged" | "refused";
+      wouldWrite: boolean;
+      fingerprint: string;
+      /** sha256 hex of the WHOLE substituted render (what a write would put in place). */
+      valueSha256: string;
+      changedKeys: string[];
+      addedKeys: string[];
+      removedKeys: string[];
+      filledKeys: string[];
+      /** `KEY:reason` for each refusal (names and classes only). */
+      refusedKeys: string[];
+      refusals: StartupScriptPinRefusal[];
+      /** Whether the Worker's service account holds compute.instances.setMetadata on the instance. */
+      setMetadataPermission: SetMetadataPermission;
     }
   | {
       ok: false;
@@ -300,6 +378,40 @@ export type GcpInstanceStartupScriptPinResult =
       detail: string;
       unconfirmed?: true;
     };
+
+/** testIamPermissions' answer for compute.instances.setMetadata; `unknown` when the check itself failed. */
+export type SetMetadataPermission = "granted" | "missing" | "unknown";
+
+const SET_METADATA_PERMISSION = "compute.instances.setMetadata";
+
+/**
+ * Ask Google whether the caller may write the instance's metadata (instances.testIamPermissions). Only the
+ * dry run asks, so a missing grant shows before APPLY. A failed check is `unknown`, never `granted`.
+ */
+async function testSetMetadataPermission(instanceUrl: string, accessToken: string): Promise<SetMetadataPermission> {
+  let response: Response;
+  try {
+    response = await fetch(`${instanceUrl}/testIamPermissions`, {
+      method: "POST",
+      headers: gcpHeaders(accessToken),
+      body: JSON.stringify({ permissions: [SET_METADATA_PERMISSION] }),
+    });
+  } catch {
+    return "unknown";
+  }
+  if (!response.ok) {
+    return "unknown";
+  }
+  const body = (await response.json().catch(() => null)) as { permissions?: unknown } | null;
+  if (body === null) {
+    return "unknown";
+  }
+  // Google leaves `permissions` out when the caller holds none of the asked permissions.
+  if (Array.isArray(body.permissions) && body.permissions.includes(SET_METADATA_PERMISSION)) {
+    return "granted";
+  }
+  return "missing";
+}
 
 export async function actuateGcpInstanceStartupScriptPin(
   params: GcpInstanceStartupScriptPinParams,
@@ -338,17 +450,57 @@ export async function actuateGcpInstanceStartupScriptPin(
   }
   const existingItems = current.instance.metadata?.items ?? [];
 
-  const refuse = (refusals: StartupScriptPinRefusal[]): GcpInstanceStartupScriptPinResult => ({
-    ok: false,
-    op,
-    instanceName,
-    outcome: "refused",
-    fingerprint,
-    refusals,
-    detail:
-      `refusing to move the boot pin of ${what}: ${refusals.map(describeRefusal).join("; ")} — nothing was written. ` +
-      "A change of a readonly value other than the bundle lines goes through the deliberate hand publish.",
-  });
+  const compareOnly = params.compareOnly === true;
+  const valueSha256 = await utf8Sha256Hex(renderedScript);
+
+  // compareOnly: the same classes a write would report, and nothing written.
+  const compared = async (input: {
+    wouldAnswer: "written" | "unchanged" | "refused";
+    changedKeys?: string[];
+    addedKeys?: string[];
+    removedKeys?: string[];
+    filledKeys?: string[];
+    refusals?: StartupScriptPinRefusal[];
+  }): Promise<GcpInstanceStartupScriptPinResult> => {
+    const refusals = input.refusals ?? [];
+    return {
+      ok: true,
+      op,
+      instanceName,
+      outcome: "compared",
+      wouldAnswer: input.wouldAnswer,
+      wouldWrite: input.wouldAnswer === "written",
+      fingerprint,
+      valueSha256,
+      changedKeys: input.changedKeys ?? [],
+      addedKeys: input.addedKeys ?? [],
+      removedKeys: input.removedKeys ?? [],
+      filledKeys: input.filledKeys ?? [],
+      refusedKeys: refusals.map(refusedKeyLabel),
+      refusals,
+      setMetadataPermission: await testSetMetadataPermission(instanceUrl, accessToken),
+    };
+  };
+
+  const refuse = async (refusals: StartupScriptPinRefusal[], filledKeys: string[] = []): Promise<GcpInstanceStartupScriptPinResult> => {
+    if (compareOnly) {
+      return compared({ wouldAnswer: "refused", refusals, filledKeys });
+    }
+    return {
+      ok: false,
+      op,
+      instanceName,
+      outcome: "refused",
+      fingerprint,
+      refusals,
+      refusedKeys: refusals.map(refusedKeyLabel),
+      filledKeys,
+      detail:
+        `refusing to move the boot pin of ${what}: ${refusals.map(describeRefusal).join("; ")} — nothing was written. ` +
+        "A change of a readonly value other than the bundle lines (or an empty update line the caller asked to fill) " +
+        "goes through the deliberate hand publish.",
+    };
+  };
 
   // A boot that also runs startup-script-url would run a script this guard never saw.
   const urlEntry = existingItems.find((entry) => entry.key === STARTUP_SCRIPT_URL_KEY);
@@ -361,17 +513,32 @@ export async function actuateGcpInstanceStartupScriptPin(
   }
   const liveScript = liveEntry.value;
 
-  const valueSha256 = await utf8Sha256Hex(renderedScript);
-
   // Step 3 — already in place: nothing to write.
   if (liveScript === renderedScript) {
+    if (compareOnly) {
+      return compared({ wouldAnswer: "unchanged" });
+    }
     return { ok: true, op, instanceName, outcome: "unchanged", fingerprint, valueSha256 };
   }
 
   // Step 4 — the guard.
-  const verdict = compareReadonlyBlocks({ liveScript, renderedScript, templateScript: params.startupScript });
+  const verdict = compareReadonlyBlocks({
+    liveScript,
+    renderedScript,
+    templateScript: params.startupScript,
+    fillKeys: params.fillKeys,
+  });
   if (!verdict.allowed) {
-    return refuse(verdict.refusals);
+    return refuse(verdict.refusals, verdict.filledKeys);
+  }
+  if (compareOnly) {
+    return compared({
+      wouldAnswer: "written",
+      changedKeys: verdict.changedKeys,
+      addedKeys: verdict.addedKeys,
+      removedKeys: verdict.removedKeys,
+      filledKeys: verdict.filledKeys,
+    });
   }
 
   // Step 5 — `startup-script` only; every other key survives verbatim and in place.
@@ -398,6 +565,7 @@ export async function actuateGcpInstanceStartupScriptPin(
     changedKeys: verdict.changedKeys,
     addedKeys: verdict.addedKeys,
     removedKeys: verdict.removedKeys,
+    filledKeys: verdict.filledKeys,
     placeholdersSubstituted: rendered.placeholdersSubstituted,
     operationName: written.operationName,
   };

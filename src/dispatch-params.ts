@@ -3201,46 +3201,110 @@ export function validateGcpInstanceSetMetadataParams(raw: unknown): ParamsVerdic
   return { ok: true, params };
 }
 
-// ── gcp-instance-startup-script-pin (hub#340, boot-state design §5.3) ────────────────
-// The GUARDED boot-pin write of a release: the Worker substitutes its placeholders into the platform's
-// render, reads the node's live `startup-script`, and writes the new one ONLY when every readonly line
-// other than DY_BUNDLE_URL / DY_BUNDLE_SHA256 stays byte-identical (actuate-startup-script-pin.ts).
+// ── gcp-instance-startup-script-pin (hub#340): twin block start ──────────────────────
+// The GUARDED boot-pin write (planning boot-state-migrations-and-pin-bumps §5.3). The orchestrator's release
+// pin job sends ONE node's rendered startup script (with the Worker's placeholders). The Worker substitutes
+// the placeholders, reads the live `startup-script` and its fingerprint, and writes only when every
+// `readonly` line of the two scripts is byte-identical except the Worker's FIXED list (DY_BUNDLE_URL,
+// DY_BUNDLE_SHA256). So a pin bump can move the bundle and the script body, and can never rewrite an agency
+// secret or a platform value.
 //
-// A separate op (not a flag on set-metadata) on purpose: an app or Worker that predates it REFUSES the
-// op name, where an unknown flag would be dropped by set-metadata's validator and the call would write
-// WITHOUT the guard.
+// FOUR REQUIRED params: `project`, `zone`, `name` (the grammar of gcp-instance-set-metadata) and
+// `startupScript` (the grammar and the 256 KB cap of one `startup-script` item). TWO OPTIONAL params
+// (hub#821):
+//   - `fillKeys`: a unique array of at most 2 names, each exactly DY_UPDATE_CHANNEL or
+//     DY_DIST_DEPLOY_KEY_B64. It asks the Worker to FILL that line, and the Worker fills it ONLY when the
+//     live value is empty or exactly its `@@<NAME>@@` placeholder (a line an old republish left empty,
+//     hub#344). Any other difference stays refused. The orchestrator asks for a fill only with proof from
+//     the node's own report, so a fill never changes what the node already uses. The names are fixed HERE,
+//     so a caller cannot widen the list to another key.
+//   - `compareOnly`: a boolean. `true` makes the Worker compare and answer (would write, would fill,
+//     refused) and write NOTHING: the pin job's dry run.
+// No `expectedFingerprint`: the op compares and writes against its OWN read. An optional param is signed
+// only when the caller sent it, so a request without it signs exactly as before.
 //
-// FOUR REQUIRED params and nothing else: `project`, `zone`, `name` (the set-metadata grammar) and
-// `startupScript` (the render, with placeholders; the grammar and the 256 KB cap of a `startup-script`
-// item). An UNKNOWN param is REFUSED, never dropped: there is no list of keys that may change and no
-// expectedFingerprint, so a caller cannot widen the guard, and a param this Worker does not know means the
-// caller expects behaviour this Worker does not have.
+// AN UNKNOWN PARAM IS REFUSED, NOT DROPPED. This op exists as its own name (not a flag on set-metadata)
+// because an older signer or Worker would drop an unknown flag and write WITHOUT the guard. The same
+// reasoning holds inside this op: a param that a later version adds must fail closed on an older side,
+// never be silently ignored. (An older side refuses `compareOnly`, so a dry run can never write by mistake.)
 //
-// IDEMPOTENT: a re-run reads again and answers `unchanged` once the write is in place.
+// IDEMPOTENT: a re-run converges on the same value (the Worker answers `unchanged`). The orchestrator
+// registers it `true` in AGENCY_OP_IDEMPOTENT.
+//
+// THIS BLOCK IS A PINNED TWIN. The app and the agency Worker carry it byte for byte, and each repo's
+// test suite pins the sha256 of the block (from this marker up to the twin block end marker). A change on
+// one side only fails that side's suite. Change both twins and both pins together.
+
+/** A readonly line of the startup script that the Worker may fill when its live value is empty. */
+export type GcpStartupScriptPinFillKey = "DY_UPDATE_CHANNEL" | "DY_DIST_DEPLOY_KEY_B64";
 
 export interface GcpInstanceStartupScriptPinParams {
+  /** The agency's GCP project id the VM lives in. */
   project: string;
+  /** The Compute Engine zone of the VM, e.g. "australia-southeast1-a". */
   zone: string;
+  /** The instance's resource name. */
   name: string;
-  /** The platform's render of the node's startup script. May carry the allowlisted `@@DY_*@@` placeholders. */
+  /** The orchestrator's render of the node's startup script, with the Worker's placeholders. */
   startupScript: string;
+  /** The lines the Worker may fill when their live value is empty or the placeholder. Unique, at most 2. */
+  fillKeys?: GcpStartupScriptPinFillKey[];
+  /** true = compare and answer, write nothing (the dry run). */
+  compareOnly?: boolean;
 }
 
-const GCP_INSTANCE_STARTUP_SCRIPT_PIN_KEYS: readonly string[] = ["project", "zone", "name", "startupScript"];
+/** The ONLY params this op takes. Anything else is refused. */
+const GCP_STARTUP_SCRIPT_PIN_PARAM_KEYS = ["project", "zone", "name", "startupScript", "fillKeys", "compareOnly"];
+/** A param name that is safe to repeat in a refusal reason; any other unknown name is not echoed. */
+const GCP_STARTUP_SCRIPT_PIN_ECHO_KEY_RE = /^[A-Za-z0-9_-]{1,40}$/;
+/** The ONLY names `fillKeys` may hold. The list is fixed here so a caller cannot widen it. */
+const GCP_STARTUP_SCRIPT_PIN_FILL_KEYS: readonly GcpStartupScriptPinFillKey[] = ["DY_UPDATE_CHANNEL", "DY_DIST_DEPLOY_KEY_B64"];
+const GCP_STARTUP_SCRIPT_PIN_FILL_KEYS_RULE =
+  "fillKeys must be an array of unique names, each DY_UPDATE_CHANNEL or DY_DIST_DEPLOY_KEY_B64 (at most 2)";
+
+type FillKeysVerdict = { ok: true; fillKeys: GcpStartupScriptPinFillKey[] | undefined } | { ok: false; reason: string };
+
+/** Validate the optional `fillKeys`. The reason never echoes a caller value. */
+function startupScriptPinFillKeysVerdict(raw: unknown): FillKeysVerdict {
+  if (raw === undefined) {
+    return { ok: true, fillKeys: undefined };
+  }
+  if (!Array.isArray(raw) || raw.length > GCP_STARTUP_SCRIPT_PIN_FILL_KEYS.length) {
+    return { ok: false, reason: GCP_STARTUP_SCRIPT_PIN_FILL_KEYS_RULE };
+  }
+  // Build a FRESH array, never the caller's, so a later change to the caller's array cannot reach the
+  // signed params.
+  const fillKeys: GcpStartupScriptPinFillKey[] = [];
+  for (const entry of raw) {
+    const known = GCP_STARTUP_SCRIPT_PIN_FILL_KEYS.find((fillKey) => fillKey === entry);
+    if (known === undefined) {
+      return { ok: false, reason: GCP_STARTUP_SCRIPT_PIN_FILL_KEYS_RULE };
+    }
+    if (fillKeys.includes(known)) {
+      return { ok: false, reason: `${GCP_STARTUP_SCRIPT_PIN_FILL_KEYS_RULE}; "${known}" is named more than once` };
+    }
+    fillKeys.push(known);
+  }
+  return { ok: true, fillKeys };
+}
 
 export function validateGcpInstanceStartupScriptPinParams(raw: unknown): ParamsVerdict<GcpInstanceStartupScriptPinParams> {
   if (!isPlainObject(raw)) {
     return { ok: false, reason: "params must be a JSON object" };
   }
   for (const key of Object.keys(raw)) {
-    if (!GCP_INSTANCE_STARTUP_SCRIPT_PIN_KEYS.includes(key)) {
+    if (GCP_STARTUP_SCRIPT_PIN_PARAM_KEYS.includes(key)) {
+      continue;
+    }
+    if (GCP_STARTUP_SCRIPT_PIN_ECHO_KEY_RE.test(key)) {
       return {
         ok: false,
-        reason: `unknown param "${key}" — gcp-instance-startup-script-pin takes only ${GCP_INSTANCE_STARTUP_SCRIPT_PIN_KEYS.join(", ")}`,
+        reason: `unknown param "${key}": this op takes only project, zone, name, startupScript, fillKeys and compareOnly`,
       };
     }
+    return { ok: false, reason: "unknown param: this op takes only project, zone, name, startupScript, fillKeys and compareOnly" };
   }
-  const { project, zone, name, startupScript } = raw;
+  const { project, zone, name, startupScript, compareOnly } = raw;
 
   if (typeof project !== "string" || !GCP_PROJECT_ID_RE.test(project)) {
     return { ok: false, reason: GCP_PROJECT_ID_RULE };
@@ -3256,12 +3320,31 @@ export function validateGcpInstanceStartupScriptPinParams(raw: unknown): ParamsV
     startupScript.length === 0 ||
     new TextEncoder().encode(startupScript).length > GCP_METADATA_VALUE_MAX_LENGTH
   ) {
-    return { ok: false, reason: `startupScript must be a non-empty string of at most ${GCP_METADATA_VALUE_MAX_LENGTH} bytes` };
+    return {
+      ok: false,
+      reason: `startupScript must be a non-empty string of at most ${GCP_METADATA_VALUE_MAX_LENGTH} bytes`,
+    };
+  }
+  const fill = startupScriptPinFillKeysVerdict(raw.fillKeys);
+  if (!fill.ok) {
+    return { ok: false, reason: fill.reason };
+  }
+  if (compareOnly !== undefined && typeof compareOnly !== "boolean") {
+    return { ok: false, reason: "compareOnly must be a boolean" };
   }
 
-  // A FRESH object of only the known keys — never the caller's object.
-  return { ok: true, params: { project, zone, name, startupScript } };
+  // A FRESH object of only the known keys — never the caller's object. An optional param is signed only
+  // when the caller sent it.
+  const params: GcpInstanceStartupScriptPinParams = { project, zone, name, startupScript };
+  if (fill.fillKeys !== undefined) {
+    params.fillKeys = fill.fillKeys;
+  }
+  if (compareOnly !== undefined) {
+    params.compareOnly = compareOnly;
+  }
+  return { ok: true, params };
 }
+// ── gcp-instance-startup-script-pin (hub#340): twin block end ────────────────────────
 
 // ── gcp-instance-restart ─────────────────────────────────────────────────────────────
 // GRACEFULLY restart ONE VM in the AGENCY's own project: instances.stop (an ACPI shutdown the guest
