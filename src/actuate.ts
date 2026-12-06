@@ -112,6 +112,8 @@ import {
   buildEdgeClauses,
   chunkClausesForPlanning,
   buildXmlrpcRule,
+  buildProbePathsRule,
+  WAF_PROBE_PATHS_DESCRIPTION,
   classifyWafRuleDescription,
   edgeChunkDescription,
   planStickyChunks,
@@ -2834,7 +2836,8 @@ export async function actuateWafRuleUpsert(params: WafRuleUpsertParams, env: Env
 
 // ── waf-edge-sync ──────────────────────────────────────────────────────────────────────
 // hub#44 phase 2 (specs/edge-security-via-worker.md): ONE op owns every platform rule in an agency
-// zone's firewall-custom phase — the six baseline rules and the packed ban chunk rules — and writes
+// zone's firewall-custom phase — the six baseline rules, the probe-path rule when its switch is on
+// (hub#835), and the packed ban chunk rules — and writes
 // them in one pass with one budget check, with the agency's own CF_DNS_API_TOKEN. The rule texts are
 // built by edge-waf-sync.ts and edge-waf-rule.ts; the job carries hosts, IP values and User-Agents.
 //
@@ -3249,6 +3252,16 @@ async function syncCustomRules(
   // `xmlrpc: "off"` keeps the rule, disabled, so positions and the cap maths never change (A2).
   const xmlrpcEnabled = params.baseline.enabled && params.baseline.xmlrpc === "block";
   const xmlrpcRule = buildXmlrpcRule(xmlrpcEnabled);
+  // hub#835 Part B: the probe-path rule is on only when the job carries `probePaths: true` and the
+  // baseline is on. Off, it is written only over an existing copy (disabled in place, A2), so a zone
+  // that never had the switch on gets no extra rule and its cap maths stay as before.
+  const probePathsEnabled = params.baseline.enabled && params.baseline.probePaths === true;
+  const builtProbePaths = buildProbePathsRule(params.baseline.excludedHosts, probePathsEnabled);
+  // Switched on, an over-long rule is refused here, before any read. Switched off, it matters only when
+  // the zone holds a copy to disable; that is checked once the rules are read (still before any write).
+  if (!builtProbePaths.ok && probePathsEnabled) {
+    return wafEdgeSyncRefusal(zoneName, "invalid", builtProbePaths.reason);
+  }
 
   // hub#737: queries and countriesNotIn become more clauses (or longer ones), so the chunk packing and
   // both cap refusals below count them with no extra step.
@@ -3369,13 +3382,20 @@ async function syncCustomRules(
     const existing = existingBaseline.get(definition.description);
     desiredRules.push({ description: definition.description, definition, ruleId: existing?.id ?? null });
   };
-  // Top to bottom (spec step 6): block chunks, the two baseline blocks, xmlrpc, challenge chunks, the
-  // two baseline challenges, the agent skip. A ban block therefore beats every challenge, and the
-  // agent skip (a skip of a LATER phase, not a terminating action) can sit last.
+  // Top to bottom (spec step 6): block chunks, the two baseline blocks, xmlrpc, the probe paths,
+  // challenge chunks, the two baseline challenges, the agent skip. A ban block therefore beats every
+  // challenge, and the agent skip (a skip of a LATER phase, not a terminating action) can sit last.
   addChunkRules("block");
   addBaselineRule(builtBaseline.rules.countryBlock);
   addBaselineRule(builtBaseline.rules.wpAdminGeo);
   addBaselineRule(xmlrpcRule);
+  const probePathsRuleExists = existingBaseline.has(WAF_PROBE_PATHS_DESCRIPTION);
+  if (probePathsEnabled || probePathsRuleExists) {
+    if (!builtProbePaths.ok) {
+      return wafEdgeSyncRefusal(zoneName, "invalid", builtProbePaths.reason);
+    }
+    addBaselineRule(builtProbePaths.rule);
+  }
   addChunkRules("challenge");
   addBaselineRule(builtBaseline.rules.loginGate);
   addBaselineRule(builtBaseline.rules.frontendGeo);
@@ -3444,12 +3464,19 @@ async function syncCustomRules(
     const usableSlots = cap - params.reservedSlots;
     const rulesAfterRun = foreignCount + platformAfter;
     if (rulesAfterRun > usableSlots) {
+      let baselineRuleCount = 0;
+      for (const desired of desiredRules) {
+        if (classifyWafRuleDescription(desired.description).owner === "baseline") {
+          baselineRuleCount += 1;
+        }
+      }
+      const banChunkCount = desiredRules.length - baselineRuleCount;
       return wafEdgeSyncRefusal(
         zoneName,
         "capExceeded",
         `refusing to change anything: zone ${zoneName} (plan "${plan}") allows ${cap} custom rules and this op keeps ` +
           `${params.reservedSlots} free when it grows, so ${usableSlots} are usable. The run would leave ${rulesAfterRun}: ` +
-          `${foreignCount} foreign + ${desiredRules.length} of ours (6 baseline, ${desiredRules.length - 6} ban chunks) + ` +
+          `${foreignCount} foreign + ${desiredRules.length} of ours (${baselineRuleCount} baseline, ${banChunkCount} ban chunks) + ` +
           `${legacyAfterRun} legacy. Free slots, retire the legacy rules, or upgrade the zone.`,
       );
     }
