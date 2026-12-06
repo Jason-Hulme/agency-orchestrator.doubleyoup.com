@@ -191,8 +191,11 @@ export interface WafRule {
   description: string;
   expression: string;
   action: "block" | "managed_challenge" | "skip";
-  /** Only the agent skip rule carries action parameters; the key is ABSENT on the other four. */
-  action_parameters?: { phases: string[] };
+  /**
+   * The agent skip rule carries `phases`; waf-edge-sync's probe-path rule carries a custom block
+   * `response` (hub#835). The key is ABSENT on every other rule.
+   */
+  action_parameters?: { phases: string[] } | { response: { status_code: number; content: string; content_type: string } };
   enabled: boolean;
 }
 

@@ -63,9 +63,11 @@ import {
   EDGE_CHUNK_MAX_LENGTH,
   EDGE_STATIC_EXTENSIONS,
   WAF_SYNC_BASELINE_DESCRIPTIONS,
+  WAF_PROBE_PATHS_DESCRIPTION,
   WAF_XMLRPC_DESCRIPTION,
   buildEdgeChunkRule,
   buildEdgeClauses,
+  buildProbePathsRule,
   buildXmlrpcRule,
   chunkClausesForPlanning,
   classifyWafRuleDescription,
@@ -76,6 +78,7 @@ import {
   wafXmlrpcExpression,
   type EdgeClauseEntry,
 } from "../src/edge-waf-sync.js";
+import { PROBE_PATH_PATTERNS } from "../src/edge-probe-paths-patterns.js";
 import {
   CLOUDFLARE_MANAGED_RULESET_ID,
   MANAGED_RULESET_RULE_DESCRIPTION,
@@ -747,6 +750,7 @@ describe("waf-edge-sync: golden rule text", () => {
       WAF_FRONTEND_GEO_DESCRIPTION,
       WAF_EXEC_SKIP_DESCRIPTION,
       WAF_XMLRPC_DESCRIPTION,
+      WAF_PROBE_PATHS_DESCRIPTION,
     ]);
     expect(classifyWafRuleDescription("doubleyoup-edge-block:12")).toEqual({ owner: "chunk", kind: "block", chunkNumber: 12 });
     expect(classifyWafRuleDescription("doubleyoup-edge-challenge:1")).toEqual({ owner: "chunk", kind: "challenge", chunkNumber: 1 });
@@ -4433,3 +4437,251 @@ function edgeWafRulesOrderWithXmlrpc(): string[] {
   const five = edgeWafRulesInOrder(built.rules).map((rule) => rule.description);
   return [five[0] as string, five[1] as string, WAF_XMLRPC_DESCRIPTION, five[2] as string, five[3] as string, five[4] as string];
 }
+
+// ── the probe-path rule (hub#835 Part B) ───────────────────────────────────────────────
+
+/** The probe-path rule's golden text for the fixture hosts and the repo's pattern data. */
+const PROBE_PATHS_GOLDEN =
+  'not http.host in {"cell-x.example.com" "host.example.com"} and (' +
+  '(lower(http.request.uri.path) contains "/." and not lower(http.request.uri.path) contains "/../"' +
+  ' and not lower(http.request.uri.path) contains "/./"' +
+  ' and not lower(http.request.uri.path) contains "/.well-known/")' +
+  ' or lower(raw.http.request.uri.path) contains "/%2e"' +
+  ' or lower(http.request.uri.path) contains "wp-config"' +
+  ' or http.request.uri.path.extension in {"7z" "backup" "bak" "gz" "old" "orig" "phar" "php5" "php7" "phtml" "rar" "save" "sql" "swp" "tar" "tgz" "zip"}' +
+  ' or (starts_with(lower(http.request.uri.path), "/wp-content/uploads/") and http.request.uri.path.extension eq "php")' +
+  ' or (starts_with(lower(http.request.uri.path), "/wp-includes/") and http.request.uri.path.extension eq "php"' +
+  ' and not lower(http.request.uri.path) in {"/wp-includes/js/tinymce/wp-tinymce.php" "/wp-includes/ms-files.php"})' +
+  ' or lower(http.request.uri.path) in {"/-wpe-cdncheck-" "/appsettings.json" "/composer.json" "/composer.lock"' +
+  ' "/config.json" "/config.yml" "/docker-compose.yml" "/dockerfile" "/meta.json" "/package.json" "/procfile"' +
+  ' "/server-status" "/swagger.json" "/trace.axd" "/web.config"})';
+
+/**
+ * Evaluates one probe-path expression for a request, as Cloudflare would (URL normalization on, so the
+ * decoded path is also the raw path here). It knows only the forms the builder writes, so a new form
+ * fails the test instead of passing unchecked.
+ */
+function probeExpressionMatches(expression: string, host: string, rawPath: string): boolean {
+  const outer = /^(not http\.host in \{[^}]*\}) and \((.*)\)$/.exec(expression);
+  if (outer === null) throw new Error(`not a probe expression: ${expression}`);
+  if (!hostTestMatches(outer[1] as string, host)) return false;
+  const path = decodeURIComponent(rawPath);
+  const lowerPath = path.toLowerCase();
+  const extension = pathExtension(path);
+  const field = "lower\\(http\\.request\\.uri\\.path\\)";
+  const atoms: Array<[RegExp, (match: RegExpExecArray) => boolean]> = [
+    [new RegExp(`^${field} contains "([^"]*)"$`), (match) => lowerPath.includes(match[1] as string)],
+    [new RegExp(`^not ${field} contains "([^"]*)"$`), (match) => !lowerPath.includes(match[1] as string)],
+    [/^lower\(raw\.http\.request\.uri\.path\) contains "([^"]*)"$/, (match) => rawPath.toLowerCase().includes(match[1] as string)],
+    [/^http\.request\.uri\.path\.extension in \{([^}]*)\}$/, (match) => quotedValues(match[1] as string).includes(extension)],
+    [/^http\.request\.uri\.path\.extension eq "([^"]*)"$/, (match) => extension === match[1]],
+    [new RegExp(`^starts_with\\(${field}, "([^"]*)"\\)$`), (match) => lowerPath.startsWith(match[1] as string)],
+    [new RegExp(`^${field} in \\{([^}]*)\\}$`), (match) => quotedValues(match[1] as string).includes(lowerPath)],
+    [new RegExp(`^not ${field} in \\{([^}]*)\\}$`), (match) => !quotedValues(match[1] as string).includes(lowerPath)],
+  ];
+  const atomMatches = (atom: string): boolean => {
+    for (const [pattern, test] of atoms) {
+      const match = pattern.exec(atom);
+      if (match !== null) return test(match);
+    }
+    throw new Error(`not a probe atom the evaluator knows: ${atom}`);
+  };
+  // The clauses are split on " or " at the top level; no pattern value contains " or ".
+  for (const clause of (outer[2] as string).split(" or ")) {
+    const andParts = clause.startsWith("(") ? clause.slice(1, -1).split(" and ") : [clause];
+    if (andParts.every(atomMatches)) return true;
+  }
+  return false;
+}
+
+describe("waf-edge-sync: probe-path rule (hub#835 Part B)", () => {
+  const baselineWithProbePaths = (): Record<string, unknown> => ({ ...(rawParams().baseline as object), probePaths: true });
+
+  it("golden text: canonical, and the same input gives the same bytes in any order", () => {
+    const built = buildProbePathsRule(EXCLUDED_HOSTS, true);
+    if (!built.ok) throw new Error(built.reason);
+    expect(built.rule).toEqual({
+      description: WAF_PROBE_PATHS_DESCRIPTION,
+      expression: PROBE_PATHS_GOLDEN,
+      action: "block",
+      action_parameters: { response: { status_code: 404, content: "Not Found", content_type: "text/plain" } },
+      enabled: true,
+    });
+    expect(built.rule.expression.length).toBeLessThan(WAF_EXPRESSION_MAX_LENGTH);
+
+    const shuffled = {
+      ...PROBE_PATH_PATTERNS,
+      extensions: [...PROBE_PATH_PATTERNS.extensions].reverse(),
+      rootFiles: [...PROBE_PATH_PATTERNS.rootFiles, "/config.json"].reverse(),
+      phpFolders: [...PROBE_PATH_PATTERNS.phpFolders].reverse(),
+    };
+    const again = buildProbePathsRule([...EXCLUDED_HOSTS].reverse(), true, shuffled);
+    expect(again).toEqual(built);
+  });
+
+  it("blocks every Tier 1 acceptance path and leaves every real path open", () => {
+    const built = buildProbePathsRule(EXCLUDED_HOSTS, true);
+    if (!built.ok) throw new Error(built.reason);
+    const mustBlock = [
+      "/.env",
+      "/.git/config",
+      "/x/.vscode/sftp.json",
+      "/backup.sql",
+      "/wp-includes/load.php",
+      "/config.json",
+      "/Config.JSON",
+      "/wp-config.php.bak",
+      "/wp-config.php",
+      "/site.tar.gz",
+      "/shell.phtml",
+      "/wp-content/uploads/2024/01/x.php",
+      "/%2eenv",
+      "/-wpe-cdncheck-",
+    ];
+    const mustNotBlock = [
+      "/wp-content/themes/t/./x.js",
+      "/wp-content/themes/t/../x.js",
+      "/wp-includes/js/tinymce/wp-tinymce.php",
+      "/wp-includes/ms-files.php",
+      "/wp-includes/js/jquery/jquery.min.js",
+      "/sitemap_index.xml",
+      "/manifest.json",
+      "/robots.txt",
+      "/.well-known/acme-challenge/x",
+      "/.well-known/cf-custom-hostname-challenge/x",
+      "/",
+      "/wp-login.php",
+      "/index.php",
+      "/wp-content/uploads/2024/01/photo.jpg",
+      "/api/v1/x",
+      "/ads.txt",
+      "/llms.txt",
+      "/apple-touch-icon.png",
+      "/wp-content/plugins/x/config.json",
+    ];
+    for (const path of mustBlock) {
+      expect(probeExpressionMatches(built.rule.expression, "www.example.com", path), path).toBe(true);
+    }
+    for (const path of mustNotBlock) {
+      expect(probeExpressionMatches(built.rule.expression, "www.example.com", path), path).toBe(false);
+    }
+    // An excluded host is never matched, even on a probe path.
+    for (const host of EXCLUDED_HOSTS) {
+      for (const path of mustBlock) {
+        expect(probeExpressionMatches(built.rule.expression, host, path), `${host}${path}`).toBe(false);
+      }
+    }
+  });
+
+  it("the pattern data holds no quote or backslash, uses only Pro operators, and no Tier 2 pattern", () => {
+    const values = [
+      PROBE_PATH_PATTERNS.dotSegment.contains,
+      PROBE_PATH_PATTERNS.dotSegment.encodedContains,
+      ...PROBE_PATH_PATTERNS.dotSegment.exceptContains,
+      ...PROBE_PATH_PATTERNS.containsAnywhere,
+      ...PROBE_PATH_PATTERNS.extensions,
+      ...PROBE_PATH_PATTERNS.phpFolders.flatMap((folder) => [folder.prefix, ...folder.exceptPaths]),
+      ...PROBE_PATH_PATTERNS.rootFiles,
+    ];
+    for (const value of values) {
+      expect(value, value).not.toMatch(/["\\]/);
+      expect(value, value).toBe(value.toLowerCase());
+    }
+    expect(PROBE_PATHS_GOLDEN).not.toMatch(/ matches | wildcard | ~ /);
+    for (const tierTwo of ["/api/", "/graphql", "/_next/", "/wordpress", "/wp", "/old", "/backup", "/admin", "/ads.txt", "/llms.txt"]) {
+      expect(PROBE_PATHS_GOLDEN).not.toContain(`"${tierTwo}"`);
+    }
+  });
+
+  it("refuses an expression over the limit, naming the size, and never drops a pattern to fit", () => {
+    const manyHosts = longHosts("infra", 20, 200).map((host) => host.replace("example.net", "example.com"));
+    const refused = buildProbePathsRule(manyHosts, true);
+    expect(refused.ok).toBe(false);
+    if (refused.ok) return;
+    expect(refused.reason).toContain(WAF_PROBE_PATHS_DESCRIPTION);
+    expect(refused.reason).toContain(`${WAF_EXPRESSION_MAX_LENGTH}-character`);
+
+    // Switched off, the same rule is refused too: a disable patch would also send the expression.
+    expect(buildProbePathsRule(manyHosts, false).ok).toBe(false);
+  });
+
+  it("params: only the literal true is kept; absent keeps the params as before", () => {
+    const withSwitch = validateWafEdgeSyncParams(rawParams({ baseline: baselineWithProbePaths() }));
+    if (!withSwitch.ok) throw new Error(withSwitch.reason);
+    expect(withSwitch.params.baseline.probePaths).toBe(true);
+
+    const without = validateWafEdgeSyncParams(rawParams());
+    if (!without.ok) throw new Error(without.reason);
+    expect("probePaths" in without.params.baseline).toBe(false);
+
+    for (const bad of [false, "true", 1, null, {}, []]) {
+      const verdict = validateWafEdgeSyncParams(rawParams({ baseline: { ...(rawParams().baseline as object), probePaths: bad } }));
+      expect(verdict.ok, JSON.stringify(bad)).toBe(false);
+      if (verdict.ok) continue;
+      expect(verdict.reason).toContain("baseline.probePaths");
+    }
+  });
+
+  it("switch on: creates the rule after xmlrpc, with the 404 response; a re-run writes nothing", async () => {
+    const fake = new FakeCloudflare(baselineRulesInOrder()).install();
+    const params = validParams({ baseline: baselineWithProbePaths() });
+    const result = await actuateWafEdgeSync(params, envWithToken());
+    if (!result.ok) throw new Error(result.detail);
+    expect(writeLog(fake)).toEqual([`POST ${WAF_PROBE_PATHS_DESCRIPTION}`]);
+    expect(result.created).toEqual([WAF_PROBE_PATHS_DESCRIPTION]);
+    expect(result.foreign).toEqual([]);
+    expect(fake.customDescriptions()).toEqual([
+      WAF_COUNTRY_BLOCK_DESCRIPTION,
+      WAF_WPADMIN_GEO_DESCRIPTION,
+      WAF_XMLRPC_DESCRIPTION,
+      WAF_PROBE_PATHS_DESCRIPTION,
+      WAF_LOGIN_GATE_DESCRIPTION,
+      WAF_FRONTEND_GEO_DESCRIPTION,
+      WAF_EXEC_SKIP_DESCRIPTION,
+    ]);
+    expect(fake.customRules?.[3]).toMatchObject({
+      expression: PROBE_PATHS_GOLDEN,
+      action: "block",
+      action_parameters: { response: { status_code: 404, content: "Not Found", content_type: "text/plain" } },
+      enabled: true,
+    });
+
+    fake.writes = [];
+    const again = await actuateWafEdgeSync(params, envWithToken());
+    expect(again.ok).toBe(true);
+    expect(fake.writes).toEqual([]);
+  });
+
+  it("switch off: an existing rule is disabled IN PLACE, never deleted; with no rule, nothing is created", async () => {
+    const fake = new FakeCloudflare(baselineRulesInOrder()).install();
+    await actuateWafEdgeSync(validParams({ baseline: baselineWithProbePaths() }), envWithToken());
+    const orderWithRule = fake.customDescriptions();
+    fake.writes = [];
+
+    const off = await actuateWafEdgeSync(validParams(), envWithToken());
+    if (!off.ok) throw new Error(off.detail);
+    expect(writeLog(fake)).toEqual([`PATCH ${WAF_PROBE_PATHS_DESCRIPTION}`]);
+    expect(off.deleted).toEqual([]);
+    expect(fake.customDescriptions()).toEqual(orderWithRule);
+    expect(fake.customRules?.find((rule) => rule.description === WAF_PROBE_PATHS_DESCRIPTION)).toMatchObject({
+      enabled: false,
+      expression: PROBE_PATHS_GOLDEN,
+    });
+
+    // baseline.enabled false switches it off too, even with the key present.
+    fake.writes = [];
+    const baselineOff = await actuateWafEdgeSync(
+      validParams({ baseline: { ...baselineWithProbePaths(), enabled: false } }),
+      envWithToken(),
+    );
+    expect(baselineOff.ok).toBe(true);
+    expect(fake.customRules?.find((rule) => rule.description === WAF_PROBE_PATHS_DESCRIPTION)?.enabled).toBe(false);
+
+    vi.restoreAllMocks();
+    const fresh = new FakeCloudflare(baselineRulesInOrder()).install();
+    const nothing = await actuateWafEdgeSync(validParams(), envWithToken());
+    expect(nothing.ok).toBe(true);
+    expect(fresh.writes).toEqual([]);
+    expect(fresh.customDescriptions()).not.toContain(WAF_PROBE_PATHS_DESCRIPTION);
+  });
+});

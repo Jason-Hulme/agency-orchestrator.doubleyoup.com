@@ -740,7 +740,8 @@ export function validateWafRuleUpsertParams(raw: unknown): ParamsVerdict<WafRule
 // ── waf-edge-sync ────────────────────────────────────────────────────────────────────
 // hub#44 phase 2 (specs/edge-security-via-worker.md). ONE op owns every platform rule in an agency
 // zone's firewall-custom phase: the six baseline rules (the five of waf-rule-upsert, with the same
-// descriptions so they are patched in place, plus `doubleyoup-xmlrpc`) and the packed ban "chunk"
+// descriptions so they are patched in place, plus `doubleyoup-xmlrpc`), the optional probe-path rule
+// `doubleyoup-probe-paths` (hub#835, behind `baseline.probePaths`) and the packed ban "chunk"
 // rules (`doubleyoup-edge-block:<n>`, `doubleyoup-edge-challenge:<n>`). Every run carries the zone's
 // WHOLE desired state, never a diff, so a re-run converges.
 //
@@ -776,6 +777,13 @@ export interface WafEdgeSyncBaseline {
   xmlrpc: "block" | "off";
   /** The waf-rule-upsert meaning (hub#598): 0..5 front-end geo exemptions. Present only when non-empty. */
   frontendGeoExemptions?: WafFrontendGeoExemption[];
+  /**
+   * hub#835 Part B: `true` switches the `doubleyoup-probe-paths` rule on (an edge 404 for Tier 1
+   * scanner paths), when `enabled` is also true. Absent = off: an existing copy is disabled in place,
+   * and none is created. Only the literal `true` is allowed, so app sends the key only when the zone's
+   * switch is on.
+   */
+  probePaths?: true;
 }
 
 /** One ban-like entry of the `block` list. `hosts: []` = the whole zone except excludedHosts. */
@@ -871,6 +879,7 @@ const WAF_EDGE_SYNC_BASELINE_KEYS: readonly string[] = [
   "includeManagedRuleset",
   "xmlrpc",
   "frontendGeoExemptions",
+  "probePaths",
 ];
 const WAF_EDGE_SYNC_BLOCK_ENTRY_KEYS: readonly string[] = ["key", "hosts", "ips", "uas", "queries", "countriesNotIn"];
 const WAF_EDGE_SYNC_CHALLENGE_ENTRY_KEYS: readonly string[] = ["key", "hosts", "all", "ips", "uas", "queries", "countriesNotIn"];
@@ -1635,6 +1644,11 @@ export function validateWafEdgeSyncParams(raw: unknown): ParamsVerdict<WafEdgeSy
   if (baseline.xmlrpc !== "block" && baseline.xmlrpc !== "off") {
     return { ok: false, reason: 'baseline.xmlrpc must be "block" or "off"' };
   }
+  // Only `true`: app leaves the key out when the switch is off, so `false` (or anything else) is a
+  // job that app did not build, and one canonical form keeps one meaning per job.
+  if (baseline.probePaths !== undefined && baseline.probePaths !== true) {
+    return { ok: false, reason: "baseline.probePaths, when present, must be true (leave the key out to switch the rule off)" };
+  }
   const exemptions = cleanWafFrontendGeoExemptions(
     baseline.frontendGeoExemptions,
     zone,
@@ -1704,6 +1718,10 @@ export function validateWafEdgeSyncParams(raw: unknown): ParamsVerdict<WafEdgeSy
   // Only a non-empty list rides along, so a job without exemptions validates to the same params as before.
   if (exemptions.exemptions.length > 0) {
     cleanBaseline.frontendGeoExemptions = exemptions.exemptions;
+  }
+  // Only a present switch rides along, so a job without the key validates to the same params as before.
+  if (baseline.probePaths === true) {
+    cleanBaseline.probePaths = true;
   }
   const cleanParams: WafEdgeSyncParams = {
     zone,

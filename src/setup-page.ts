@@ -134,7 +134,7 @@ const INLINE_SCRIPT = `
 // Build the whole self-contained HTML page. `env` supplies APP_BASE_URL (the
 // onboarding link); we fall back to the public app host if it's unset.
 export function renderSetupPage(env: Env): string {
-  const appBaseUrl = stripTrailingSlash(env.APP_BASE_URL || "https://app.doubleyoup.com");
+  const appBaseUrl = stripTrailingSlash(env.APP_BASE_URL || "https://hosting.aireply.ai");
   const onboardingUrl = escapeHtml(`${appBaseUrl}/onboarding`);
 
   return `<!doctype html>
