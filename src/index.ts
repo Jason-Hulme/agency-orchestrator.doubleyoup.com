@@ -57,7 +57,7 @@
 import { WorkerEntrypoint } from "cloudflare:workers";
 import type { Env } from "./env.js";
 import { callApp } from "./app-client.js";
-import { validateAll, type AllValidations } from "./validators.js";
+import { validateAll, type AllValidations, type ValidationResult } from "./validators.js";
 import { renderSetupPage } from "./setup-page.js";
 import { errorMessage } from "./util.js";
 import { verifyDispatch, signingPublicKey } from "./dispatch-verify.js";
@@ -68,6 +68,7 @@ import { handleMediaSiteRequest, isMediaSiteAction } from "./media-site-api.js";
 import { mintSessionGateIdToken, type SessionGateMintResult } from "./session-gate/minter.js";
 import { ENROLL_HOST_PATH, handleEnrollHostPage, handleEnrollHostPost } from "./enroll-host.js";
 import { gateOnboardingRequest } from "./onboarding-auth.js";
+import { adminIpList, checkIpLock, MEDIA_ROUTE_PREFIX } from "./ip-lock.js";
 
 // Re-exported so wrangler can bind the Durable Object class declared in wrangler.toml. The
 // DO must be an export of the configured `main` worker script.
@@ -102,8 +103,9 @@ function json(body: unknown, status = 200): Response {
 // GET / — the guided, browser-only setup page. Instructs a non-terminal agency
 // owner how to generate each credential and add it as a Cloudflare secret via
 // the dashboard, and lets them validate live (the page's button calls /validate).
-function handleSetupPage(env: Env): Response {
-  return new Response(renderSetupPage(env), {
+function handleSetupPage(request: Request, env: Env): Response {
+  const visitorIp = request.headers.get("CF-Connecting-IP");
+  return new Response(renderSetupPage(env, visitorIp), {
     headers: { "content-type": "text/html; charset=utf-8" },
   });
 }
@@ -119,11 +121,25 @@ function allGreen(results: AllValidations): boolean {
   );
 }
 
+// hub#837: setup is complete only with an admin IP allow list. Without it the setup page would stay
+// open to everyone, so /validate reports this row red and /complete refuses.
+const ADMIN_IPS_MISSING_DETAIL =
+  "ALLOWED_ADMIN_IPS is not set. Set it to your office IP (the setup page shows the command), then check again.";
+
+function adminIpsResult(env: Env): ValidationResult {
+  const adminList = adminIpList(env);
+  if (adminList.length === 0) {
+    return { ok: false, detail: ADMIN_IPS_MISSING_DETAIL };
+  }
+  return { ok: true, detail: `Admin IP allow list set (${adminList.length} valid entries).` };
+}
+
 // POST /validate — run all validators and return each {ok, detail} plus an
 // aggregate. This is the endpoint the agency polls while fixing red items.
 async function handleValidate(env: Env): Promise<Response> {
   const results = await validateAll(env);
-  return json({ ok: allGreen(results), ...results });
+  const adminIps = adminIpsResult(env);
+  return json({ ok: allGreen(results) && adminIps.ok, ...results, adminIps });
 }
 
 // GET /whoami — proves the Direction-A token exchange end-to-end by calling our
@@ -153,6 +169,10 @@ async function handleWhoami(env: Env): Promise<Response> {
 // 404/non-200 is handled gracefully and reported — this Worker is
 // forward-compatible: the callback simply flips to ok once the app route ships.
 async function handleComplete(env: Env): Promise<Response> {
+  const adminIps = adminIpsResult(env);
+  if (!adminIps.ok) {
+    return json({ ok: false, validation: null, callback: null, detail: ADMIN_IPS_MISSING_DETAIL }, 409);
+  }
   const results = await validateAll(env);
   if (!allGreen(results)) {
     return json(
@@ -301,8 +321,6 @@ async function handleActuate(request: Request, env: Env): Promise<Response> {
   return json(result, 200);
 }
 
-const MEDIA_ROUTE_PREFIX = "/media/";
-
 // The onboarding routes that need a proof (src/onboarding-auth.ts).
 function isOnboardingRoute(method: string, path: string): boolean {
   // nosemgrep: dy-public-route-allowlist -- agency-orchestrator#79: gateOnboardingRequest (proof + rate limit) runs before the handler.
@@ -327,8 +345,15 @@ export default {
     const path = url.pathname.replace(/\/+$/, "") || "/";
     const method = request.method;
 
+    // hub#837: the IP lock runs before any route. In `log` mode it only logs a miss; in `enforce`
+    // mode a miss gets a bare 404 here.
+    const ipLockRefusal = await checkIpLock(request, env, path);
+    if (ipLockRefusal !== null) {
+      return ipLockRefusal;
+    }
+
     if (method === "GET" && path === "/") {
-      return handleSetupPage(env);
+      return handleSetupPage(request, env);
     }
     if (method === "GET" && path === "/health") {
       return json({ ok: true, service: "agency-orchestrator" });

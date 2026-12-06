@@ -158,6 +158,7 @@ npm install
 wrangler secret put DY_CLIENT_ID
 wrangler secret put DY_CLIENT_SECRET
 wrangler secret put DY_SETUP_SECRET           # at least 32 characters, e.g. openssl rand -hex 32; typed on the setup page
+wrangler secret put ALLOWED_ADMIN_IPS         # your office/home IPs or CIDRs, comma separated; setup cannot complete without it
 wrangler secret put GCP_SERVICE_ACCOUNT_KEY   # paste the whole service-account JSON
 wrangler secret put S3_ACCESS_KEY_ID
 wrangler secret put S3_SECRET_ACCESS_KEY
@@ -181,15 +182,59 @@ npm run deploy
 | --- | --- |
 | `GET /` | thin landing page (HTML): intro, onboarding-wizard link, and a live **Check my setup** self-check button |
 | `GET /health` | liveness — `{ok:true, service:"agency-orchestrator"}` |
-| `POST /validate` | needs proof (see `DY_SETUP_SECRET`). Runs every validator; returns `{ok, gcp, s3, stripe, ai, r2Provision, cfDns}`, each `{ok, detail}` |
+| `POST /validate` | needs proof (see `DY_SETUP_SECRET`). Runs every validator; returns `{ok, gcp, s3, stripe, ai, r2Provision, cfDns, adminIps}`, each `{ok, detail}` |
 | `GET /whoami` | needs proof. Exercise Direction-A end-to-end; returns `{ok, accountId}` |
-| `POST /complete` | needs proof. If all green, call our app's onboarding-complete route; returns `{ok, validation, callback}` |
+| `POST /complete` | needs proof. If all green, call our app's onboarding-complete route; returns `{ok, validation, callback}`. Refuses with 409 while `ALLOWED_ADMIN_IPS` is empty |
 | `POST /actuate` | runs one signed Direction-B job (ed25519 signature and a single-use nonce). Only the platform calls it |
 | `POST /media/sign-put`, `/media/replace`, `/media/delete`, `/media/rename`, `/media/list` | hub#222: the site-facing media API. Only a site's mu-plugin calls it, with its own credential (see [Media soft delete](#media-soft-delete)) |
 
 > `POST /complete` re-validates and calls our app's `onboarding-complete` route
 > (now live). It stays resilient — if that callback is ever unreachable it still
 > validates and reports `callback.ok:false` rather than failing outright.
+
+## IP lock (hub#837)
+
+Every route answers only the callers on its allow list. The caller IP is
+Cloudflare's `CF-Connecting-IP` header.
+
+| List | Where it lives | Who changes it |
+| --- | --- | --- |
+| platform | `PLATFORM_IPS` in the `[vars]` of `wrangler.toml` | doubleyoup, in this repo (your fork gets it when it syncs) |
+| admin | the `ALLOWED_ADMIN_IPS` Worker secret | you (the setup page shows the command, with your current IP filled in) |
+| cell | one value in the `IP_LOCK` KV namespace (wrangler creates it on deploy) | the platform, with the signed op `ip-lock-cell-ips-set` |
+
+| Route | Lists |
+| --- | --- |
+| `/actuate`, `/health` | platform |
+| `/validate`, `/whoami`, `/complete` | platform, admin |
+| `/` (setup page), `/enroll-host` | admin |
+| `/media/*` | cell, platform |
+
+Each entry is an IPv4 or IPv6 address or a CIDR range of either family,
+separated by commas. A bad entry is dropped with a log line; it never widens a
+list. Until `ALLOWED_ADMIN_IPS` is set, the routes that take the admin list
+stay open (each still needs its own proof), so you can finish setup;
+`/complete` refuses until it holds a valid entry. A secret that is set but holds
+only bad entries does not open these routes: every caller outside the platform
+list misses. Fix the secret in your Cloudflare dashboard to get back in.
+
+`IP_LOCK_MODE` (in `[vars]`) decides what a miss does:
+
+- `log` (the default, also when unset or unknown): the request goes on, and the
+  Worker writes one line: `ip-lock: miss ip=<ip> route=<method> <path> lists=<lists> mode=log`.
+- `enforce`: the same line, and the caller gets a bare `404`.
+
+A caller on the list writes no log line.
+
+The platform uses three signed ops for the lock:
+
+- `ip-lock-cell-ips-set` `{ips, version}`: replace the cell list. At most 256
+  public entries (no private, loopback or link-local range; IPv4 /16 or
+  narrower, IPv6 /32 or narrower). A version older than the stored one is refused.
+- `ip-lock-state` `{}`: the mode, the size of each list, and the cell list
+  version and update time. It never returns an admin IP.
+- `gcp-router-nat-ips-get` `{project, region, routerName}`: the egress IPs of the
+  cell's Cloud NAT (`routers.getRouterStatus`), read with your service account.
 
 ## HTML edge-cache counts (`zone-cache-stats`)
 

@@ -12,6 +12,11 @@
 #     MEDIA_WORKER_SCRIPT  optional (hub#133): the media Worker script the worker-route-* ops route to (default doubleyoup-media)
 #     MEDIA_HOSTMAP_KV_ID  optional (hub#133): the id of the HOSTMAP KV namespace (unset = the namespace titled HOSTMAP)
 #     MEDIA_ACCOUNT_ID     optional (hub#133): the account of the media Worker + HOSTMAP (unset = the token's only account; refused when the token sees several)
+#     PLATFORM_IPS   (hub#837) the platform's egress IPs, comma separated: /actuate, /health and the onboarding routes accept them
+#     IP_LOCK_MODE   (hub#837) `log` (default) logs a caller outside its route's list; `enforce` answers it with a bare 404
+#
+#   KV (auto-provisioned by `wrangler deploy`):
+#     IP_LOCK        (hub#837) the cell egress IPs that /media/* accepts, written by the signed op ip-lock-cell-ips-set
 #
 #   Secrets (NOT committed — `wrangler secret put <NAME>`; for local `wrangler dev`
 #   put them in an untracked .dev.vars — see .dev.vars.example):
@@ -20,6 +25,10 @@
 #       wrangler secret put DY_CLIENT_SECRET
 #     Onboarding proof (agency-orchestrator#79), needed by POST /validate, GET /whoami, POST /complete:
 #       wrangler secret put DY_SETUP_SECRET   # at least 32 characters; typed on the setup page
+#     The IP lock (hub#837), needed before /validate is green and POST /complete is accepted:
+#       wrangler secret put ALLOWED_ADMIN_IPS # your office IPs: IPv4, IPv6 or CIDR, comma separated. The setup page,
+#                                             # its onboarding calls and /enroll-host accept these callers. The setup
+#                                             # page shows the command with your current IP filled in.
 #     Agency service credentials (the agency's own accounts):
 #       wrangler secret put GCP_SERVICE_ACCOUNT_KEY   # the full service-account JSON
 #       wrangler secret put S3_ACCESS_KEY_ID
@@ -87,6 +96,17 @@ APP_BASE_URL = "https://hosting.aireply.ai"
 # MEDIA_WORKER_SCRIPT = "doubleyoup-media"
 # MEDIA_HOSTMAP_KV_ID = "<32-hex id of your HOSTMAP namespace>"
 # MEDIA_ACCOUNT_ID = "<32-hex id of the account of your media Worker>"
+# The IP lock (hub#837, src/ip-lock.ts). PLATFORM_IPS is the platform's own egress, the same for every
+# agency. IP_LOCK_MODE stays `log` until the logs show no legitimate caller outside its list.
+PLATFORM_IPS = "34.116.81.90"
+IP_LOCK_MODE = "log"
+
+# ── IP lock: the cell list (KV) ──────────────────────────────────────────────
+# IP_LOCK holds one value: the agency's cell egress IPs that /media/* accepts, with a version and an
+# update time (written by the signed op ip-lock-cell-ips-set). No id is committed: `wrangler deploy`
+# provisions the namespace in whichever agency account runs it, as for NONCE_STORE below.
+[[kv_namespaces]]
+binding = "IP_LOCK"
 
 # ── Direction-B replay protection (Durable Object) ───────────────────────────
 # NONCE_STORE is the single-use nonce store that makes a signed /actuate job

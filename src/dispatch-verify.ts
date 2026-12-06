@@ -75,6 +75,10 @@ export const DISPATCH_OPS = [
   "gcp-router-nat-create",
   "gcp-firewall-get",
   "gcp-router-get",
+  // hub#837 — the IP lock: read a cell NAT's egress IPs, replace the cell list, read the lock's state.
+  "gcp-router-nat-ips-get",
+  "ip-lock-cell-ips-set",
+  "ip-lock-state",
   "gcp-instances-list",
   "gcp-instance-delete",
   "gcp-address-delete",

@@ -59,6 +59,7 @@ export default defineConfig({
             "test/host-session-ops.test.ts",
             "test/enroll-host-installer.test.ts",
             "test/provision-ssh-keys.test.ts",
+            "test/ip-lock.test.ts",
           ],
         },
       },

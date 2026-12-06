@@ -453,6 +453,8 @@ describe("Analytics Read advisory", () => {
       method: "POST", headers: { authorization: `Bearer ${secret}` },
     }), environment({
       DY_SETUP_SECRET: secret,
+      // hub#837: /complete refuses until the admin IP allow list is set.
+      ALLOWED_ADMIN_IPS: "203.0.113.7",
       NONCE_STORE: { idFromName: () => ({}), get: () => ({ countRequest: async () => ({ allowed: true }) }) } as unknown as Env["NONCE_STORE"],
     }));
     expect(response.status).toBe(200);

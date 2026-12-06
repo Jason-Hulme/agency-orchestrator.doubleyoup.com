@@ -113,6 +113,18 @@
 import type { Env } from "./env.js";
 import { actuateZoneCacheStats, type ZoneCacheStatsResult } from "./actuate-zone-cache-stats.js";
 import { validateZoneCacheStatsParams, type ZoneCacheStatsParams } from "./dispatch-params-zone-cache-stats.js";
+import {
+  validateIpLockCellIpsSetParams,
+  validateIpLockStateParams,
+  type IpLockCellIpsSetParams,
+  type IpLockStateParams,
+} from "./dispatch-params-ip-lock.js";
+import {
+  actuateIpLockCellIpsSet,
+  actuateIpLockState,
+  readComputeRouterNatIps,
+  type IpLockOpResult,
+} from "./actuate-ip-lock.js";
 import type { DispatchOp } from "./dispatch-verify.js";
 import {
   type CustomHostnameDeleteParams,
@@ -391,7 +403,7 @@ import {
 /** A fully-typed op definition: validate/actuate agree on the params type P. */
 interface OpDefinition<P> {
   validateParams(raw: unknown): ParamsVerdict<P>;
-  actuate(params: P, env: Env): Promise<ActuateResult | HostOpResult | HostSessionOpResult | ZoneCacheStatsResult>;
+  actuate(params: P, env: Env): Promise<ActuateResult | HostOpResult | HostSessionOpResult | ZoneCacheStatsResult | IpLockOpResult>;
 }
 
 /**
@@ -401,7 +413,7 @@ interface OpDefinition<P> {
  */
 export interface RegisteredOp {
   validateParams(raw: unknown): ParamsVerdict<unknown>;
-  actuate(params: unknown, env: Env): Promise<ActuateResult | HostOpResult | HostSessionOpResult | ZoneCacheStatsResult>;
+  actuate(params: unknown, env: Env): Promise<ActuateResult | HostOpResult | HostSessionOpResult | ZoneCacheStatsResult | IpLockOpResult>;
 }
 
 function defineOp<P>(definition: OpDefinition<P>): RegisteredOp {
@@ -529,6 +541,20 @@ export const DISPATCH_OP_REGISTRY: Record<DispatchOp, RegisteredOp> = {
   "gcp-router-get": defineOp<GcpRouterGetParams>({
     validateParams: validateGcpRouterGetParams,
     actuate: (params, env) => readComputeRouter(params, env),
+  }),
+  // hub#837: the egress IPs of a cell's Cloud NAT, for the cell list of the IP lock. Same params as gcp-router-get.
+  "gcp-router-nat-ips-get": defineOp<GcpRouterGetParams>({
+    validateParams: validateGcpRouterGetParams,
+    actuate: (params, env) => readComputeRouterNatIps(params, env),
+  }),
+  // hub#837: replace the IP lock's cell list (refuses an older version) and read the lock's state.
+  "ip-lock-cell-ips-set": defineOp<IpLockCellIpsSetParams>({
+    validateParams: validateIpLockCellIpsSetParams,
+    actuate: (params, env) => actuateIpLockCellIpsSet(params, env),
+  }),
+  "ip-lock-state": defineOp<IpLockStateParams>({
+    validateParams: validateIpLockStateParams,
+    actuate: (params, env) => actuateIpLockState(params, env),
   }),
   "gcp-instances-list": defineOp<GcpInstancesListParams>({
     validateParams: validateGcpInstancesListParams,
