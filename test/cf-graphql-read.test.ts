@@ -240,6 +240,13 @@ describe("cf-graphql-read params: refusals", () => {
     expectRefused(siteParams(datasetQuery(filter)), "given twice");
   });
 
+  it("refuses a __proto__ key that would hide a term from the checks", () => {
+    const zoneFilter = `zoneTag: "${ZONE_TAG}", __proto__: { zoneTag: "${OTHER_ZONE_TAG}" }`;
+    expectRefused(baseParams(datasetQuery(WINDOW, "httpRequestsAdaptiveGroups", zoneFilter)), "__proto__ is not allowed");
+    const datasetFilter = `${WINDOW}, clientRequestHTTPHost: "${HOST}", __proto__: { clientRequestHTTPHost_neq: "${HOST}" }`;
+    expectRefused(siteParams(datasetQuery(datasetFilter)), "__proto__ is not allowed");
+  });
+
   it("refuses an unknown dataset, a missing limit and a limit above the job's row limit", () => {
     expectRefused(baseParams(datasetQuery(WINDOW, "httpRequests1dGroups")), "not allowed");
     expectRefused(baseParams(`{ viewer { zones(filter: { zoneTag: "${ZONE_TAG}" }) { httpRequestsAdaptiveGroups(filter: { ${WINDOW} }) { count } } } }`), "literal limit");

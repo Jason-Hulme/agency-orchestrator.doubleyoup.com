@@ -703,9 +703,16 @@ function literalValue(node: ValueNode): unknown {
       return items;
     }
     case Kind.OBJECT: {
-      const object: Record<string, unknown> = {};
+      // A prototype-less object, so a key such as `__proto__` becomes an own key and not the prototype.
+      // Otherwise the term would be invisible to Object.keys in every check, but print() would still send it.
+      const object: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
       for (const fieldNode of node.fields) {
         const key = fieldNode.name.value;
+        // No Cloudflare input field starts with "__"; refuse such keys so no check depends on how
+        // JavaScript treats special property names.
+        if (key.startsWith("__")) {
+          return refuse(`filter key ${key} is not allowed`);
+        }
         if (Object.prototype.hasOwnProperty.call(object, key)) {
           return refuse(`filter key ${key} is given twice`);
         }
