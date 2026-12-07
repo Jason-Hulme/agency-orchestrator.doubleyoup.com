@@ -30,23 +30,40 @@ import type {
 import type { ParamsVerdict } from "./dispatch-params.js";
 import { isCustomHostnameFqdn } from "./dispatch-params-custom-hostname.js";
 
-// ── The one switch that genius decides (doubleyoup#903, open question) ─────────────────────────────────
-// `_like` / `_notlike` on a path field (clientRequestPath, clientRefererPath, ...) can reveal full paths as
-// counts, one character at a time. Until genius decides, the Worker refuses them. Flip this to true to allow
-// them; no other code depends on the value.
-export const ALLOW_PATH_LIKE_FILTERS = false;
+// ── Job profiles (Decision (genius), 2026-12-07, doubleyoup#903 D1) ──────────────────────────────────────
+// The app sets `profile` from its code path, never from tool arguments:
+// - `fixed`: a query that the app's own code builds (server-constant patterns). It may use free path patterns.
+// - `open`: a query that a user wrote (query_cloudflare_analytics). A free `_like` pattern on the path is a count
+//   oracle that reads a full path one character at a time (`/reset/a%`, `/reset/b%`, ...), so only two coarse
+//   pattern forms pass, and the ceilings are lower.
+// A job without `profile` is treated as `open`, the stricter one.
+export type CfGraphqlReadProfile = "fixed" | "open";
+const DEFAULT_PROFILE: CfGraphqlReadProfile = "open";
 
 // ── Hard ceilings: a job may ask for less, never for more ─────────────────────────────────────────────────
-/** The widest time window of one dataset filter (the epic caps reads at 24 hours). */
+/** The widest time window of one dataset filter (the epic caps reads at 24 hours). Same in both profiles. */
 export const CF_GRAPHQL_MAX_WINDOW_SECONDS_CEILING = 24 * 60 * 60;
-/** The most rows one dataset may return (Cloudflare's own limit for the adaptive datasets). */
-export const CF_GRAPHQL_MAX_ROWS_CEILING = 10_000;
-/** The most Cloudflare requests of one job: the query plus retries after a 429, a 5xx or a network error. */
-export const CF_GRAPHQL_MAX_REQUESTS_CEILING = 3;
-/** The largest Cloudflare response the Worker reads into memory. */
-export const CF_GRAPHQL_MAX_RESPONSE_BYTES_CEILING = 8 * 1024 * 1024;
 /** The longest run of one job, all requests included. Well below the orchestrator's 90 s dispatch timeout. */
 export const CF_GRAPHQL_TIMEOUT_MS_CEILING = 30_000;
+
+interface ProfileCeilings {
+  /** The most rows one dataset may return. */
+  maxRows: number;
+  /** The most Cloudflare requests of one job: the query plus retries after a 429, a 5xx or a network error. */
+  maxRequests: number;
+  /** The largest Cloudflare response the Worker reads into memory. */
+  maxResponseBytes: number;
+}
+
+/** `open` stays at half of `fixed` or lower (D1 step 8). */
+export const CF_GRAPHQL_PROFILE_CEILINGS: Record<CfGraphqlReadProfile, ProfileCeilings> = {
+  fixed: { maxRows: 10_000, maxRequests: 3, maxResponseBytes: 8 * 1024 * 1024 },
+  open: { maxRows: 1_000, maxRequests: 1, maxResponseBytes: 1024 * 1024 },
+};
+
+// The two path pattern forms an `open` job may use with `_like` / `_notlike` on clientRequestPath:
+// a first segment with an optional `/%` tail (`/wp-admin/%`, `/xmlrpc.php`), or a file extension (`%.php`).
+const OPEN_PATH_PATTERNS = [/^\/[^/%_]*(\/%)?$/, /^%\.[a-z0-9]{1,5}$/];
 
 // Input limits on the job itself, so a huge query cannot use the Worker's CPU in the parser.
 const QUERY_MAX_LENGTH = 20_000;
@@ -60,25 +77,135 @@ const CLOUDFLARE_TAG_RE = /^[a-f0-9]{32}$/;
 // Cloudflare read the same instant.
 const DATETIME_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/;
 
+// ── Column allowlist per dataset (Decision (genius) D1 steps 1-3): deny by default ─────────────────────────
+// One list per dataset serves the selection, the filter keys (after the operator suffix is cut off) and the
+// `orderBy` values. Query-string, referer, cookie and header columns and `matches` / `metadata` are on no list,
+// in either profile: the epic forbids reads of query strings and cookies, and a `_like` filter plus counts
+// would leak them one character at a time. The names follow Cloudflare's Analytics GraphQL schema; a name that
+// Cloudflare does not know only makes Cloudflare refuse the query.
+
+const TIME_GROUP_COLUMNS = ["date", "datetimeMinute", "datetimeFiveMinutes", "datetimeFifteenMinutes", "datetimeHour"];
+
+const HTTP_REQUEST_COLUMNS = [
+  "datetime",
+  "clientRequestHTTPHost",
+  "clientRequestPath",
+  "clientRequestHTTPMethodName",
+  "clientRequestHTTPProtocol",
+  "clientRequestScheme",
+  "userAgent",
+  "userAgentBrowser",
+  "userAgentOS",
+  "clientDeviceType",
+  "clientIP",
+  "clientAsn",
+  "clientASNDescription",
+  "clientCountryName",
+  "clientSSLProtocol",
+  "edgeResponseStatus",
+  "originResponseStatus",
+  "cacheStatus",
+  "edgeResponseContentTypeName",
+  "coloCode",
+  "requestSource",
+  "securityAction",
+  "securitySource",
+  "verifiedBotCategory",
+  "botScore",
+  "botScoreSrcName",
+  "botManagementDecision",
+];
+
+const FIREWALL_EVENT_COLUMNS = [
+  "datetime",
+  "action",
+  "source",
+  "kind",
+  "ruleId",
+  "rulesetId",
+  "description",
+  "rayName",
+  "sampleInterval",
+  "clientRequestHTTPHost",
+  "clientRequestPath",
+  "clientRequestHTTPMethodName",
+  "clientRequestHTTPProtocol",
+  "clientRequestScheme",
+  "userAgent",
+  "clientIP",
+  "clientIPClass",
+  "clientAsn",
+  "clientASNDescription",
+  "clientCountryName",
+  "edgeColoName",
+  "edgeResponseStatus",
+  "originResponseStatus",
+];
+
+interface DatasetColumns {
+  /** The row columns: filter keys, and for a groups dataset the fields inside `dimensions`. */
+  columns: ReadonlySet<string>;
+  /** For a groups dataset: the metric blocks (`sum { ... }`, `avg { ... }`) and their fields. Null for rows. */
+  metricBlocks: ReadonlyMap<string, ReadonlySet<string>> | null;
+}
+
 /**
  * The datasets a job may read. Each one filters its rows by the `datetime` field, which the window check uses.
  * `firewallEventsAdaptive` and `httpRequestsAdaptiveGroups` are the ones the app tools need
  * (get_firewall_events, get_ip_activity); the other two are their row / group twins.
  */
-const ALLOWED_DATASETS = new Set([
-  "firewallEventsAdaptive",
-  "firewallEventsAdaptiveGroups",
-  "httpRequestsAdaptive",
-  "httpRequestsAdaptiveGroups",
+const DATASET_COLUMNS: ReadonlyMap<string, DatasetColumns> = new Map([
+  ["firewallEventsAdaptive", { columns: new Set(FIREWALL_EVENT_COLUMNS), metricBlocks: null }],
+  [
+    "firewallEventsAdaptiveGroups",
+    {
+      columns: new Set([...FIREWALL_EVENT_COLUMNS, ...TIME_GROUP_COLUMNS]),
+      metricBlocks: new Map([["avg", new Set(["sampleInterval"])]]),
+    },
+  ],
+  [
+    "httpRequestsAdaptive",
+    {
+      columns: new Set([...HTTP_REQUEST_COLUMNS, "rayName", "sampleInterval", "edgeResponseBytes", "edgeTimeToFirstByteMs", "originResponseDurationMs"]),
+      metricBlocks: null,
+    },
+  ],
+  [
+    "httpRequestsAdaptiveGroups",
+    {
+      columns: new Set([...HTTP_REQUEST_COLUMNS, ...TIME_GROUP_COLUMNS]),
+      metricBlocks: new Map([
+        ["sum", new Set(["edgeResponseBytes", "visits", "edgeTimeToFirstByteMs", "originResponseDurationMs"])],
+        ["avg", new Set(["sampleInterval", "edgeTimeToFirstByteMs", "originResponseDurationMs"])],
+      ]),
+    },
+  ],
 ]);
+
+// Only for a clearer refusal reason: these columns are on no list above, so they are refused in any case.
+const NEVER_ALLOWED_COLUMN_RE = /query|referer|cookie|header|^matches$|^metadata$/i;
+
 const DATASET_ARGUMENTS = new Set(["filter", "limit", "orderBy"]);
 const WINDOW_FIELD = "datetime";
 const HOST_FIELD = "clientRequestHTTPHost";
+const PATH_FIELD = "clientRequestPath";
+const USER_AGENT_FIELD = "userAgent";
 const FILTER_OPERATORS = ["geq", "gt", "leq", "lt", "neq", "in", "notin", "like", "notlike", "has", "hasany", "hasall"];
+
+/** One `viewer.zones` or `viewer.accounts` node of the query, so the Worker can see a tag that came back empty. */
+export interface CfGraphqlScopeNode {
+  kind: "zones" | "accounts";
+  /** The key of the node in `data.viewer`: its alias, or its name. */
+  responseKey: string;
+  /** How many tags the node's filter names; Cloudflare returns one element for each tag the token can read. */
+  expectedCount: number;
+}
 
 export interface CfGraphqlReadParams {
   /** The checked query, printed from its syntax tree. This is the text the Worker sends. */
   query: string;
+  profile: CfGraphqlReadProfile;
+  scopeNodes: CfGraphqlScopeNode[];
   zoneTags: string[];
   accountTags: string[];
   /** Set for a site-scoped job: every dataset filter must test the host against this list. */
@@ -92,6 +219,9 @@ export interface CfGraphqlReadParams {
 
 /** The parts of the job that the query checks need. */
 interface QueryScope {
+  profile: CfGraphqlReadProfile;
+  /** Filled while the checks walk the query. */
+  scopeNodes: CfGraphqlScopeNode[];
   zoneTags: Set<string>;
   accountTags: Set<string>;
   hosts: Set<string> | null;
@@ -114,6 +244,7 @@ function refuse(reason: string): Refusal {
 
 const PARAM_KEYS = new Set([
   "query",
+  "profile",
   "zoneTags",
   "accountTags",
   "hosts",
@@ -192,6 +323,15 @@ export function validateCfGraphqlReadParams(raw: unknown): ParamsVerdict<CfGraph
     }
   }
 
+  let profile: CfGraphqlReadProfile = DEFAULT_PROFILE;
+  if (record.profile !== undefined) {
+    if (record.profile !== "fixed" && record.profile !== "open") {
+      return refuse('profile must be "fixed" or "open"');
+    }
+    profile = record.profile;
+  }
+  const ceilings = CF_GRAPHQL_PROFILE_CEILINGS[profile];
+
   const zoneTags = readTagList(record, "zoneTags", ZONE_TAGS_MAX, true);
   if (isRefusal(zoneTags)) {
     return zoneTags;
@@ -208,15 +348,15 @@ export function validateCfGraphqlReadParams(raw: unknown): ParamsVerdict<CfGraph
   if (isRefusal(maxWindowSeconds)) {
     return maxWindowSeconds;
   }
-  const maxRowsPerDataset = readLimit(record, "maxRowsPerDataset", CF_GRAPHQL_MAX_ROWS_CEILING);
+  const maxRowsPerDataset = readLimit(record, "maxRowsPerDataset", ceilings.maxRows);
   if (isRefusal(maxRowsPerDataset)) {
     return maxRowsPerDataset;
   }
-  const maxRequests = readLimit(record, "maxRequests", CF_GRAPHQL_MAX_REQUESTS_CEILING);
+  const maxRequests = readLimit(record, "maxRequests", ceilings.maxRequests);
   if (isRefusal(maxRequests)) {
     return maxRequests;
   }
-  const maxResponseBytes = readLimit(record, "maxResponseBytes", CF_GRAPHQL_MAX_RESPONSE_BYTES_CEILING);
+  const maxResponseBytes = readLimit(record, "maxResponseBytes", ceilings.maxResponseBytes);
   if (isRefusal(maxResponseBytes)) {
     return maxResponseBytes;
   }
@@ -238,6 +378,8 @@ export function validateCfGraphqlReadParams(raw: unknown): ParamsVerdict<CfGraph
   }
 
   const scope: QueryScope = {
+    profile,
+    scopeNodes: [],
     zoneTags: new Set(zoneTags),
     accountTags: new Set(accountTags),
     hosts: hosts === null ? null : new Set(hosts),
@@ -253,6 +395,8 @@ export function validateCfGraphqlReadParams(raw: unknown): ParamsVerdict<CfGraph
     ok: true,
     params: {
       query: print(document),
+      profile,
+      scopeNodes: scope.scopeNodes,
       zoneTags,
       accountTags,
       hosts,
@@ -344,12 +488,12 @@ function checkRootField(field: FieldNode, scope: QueryScope): Check {
     const name = viewerField.name.value;
     let refusal: Check;
     if (name === "zones") {
-      refusal = checkScopeNode(viewerField, "zoneTag", scope.zoneTags, "zone", scope);
+      refusal = checkScopeNode(viewerField, "zones", "zoneTag", scope.zoneTags, "zone", scope);
     } else if (name === "accounts") {
       if (scope.accountTags.size === 0) {
         return refuse("this job does not allow an accounts read");
       }
-      refusal = checkScopeNode(viewerField, "accountTag", scope.accountTags, "account", scope);
+      refusal = checkScopeNode(viewerField, "accounts", "accountTag", scope.accountTags, "account", scope);
     } else {
       return refuse(`viewer.${name} is not allowed; read viewer.zones`);
     }
@@ -361,7 +505,14 @@ function checkRootField(field: FieldNode, scope: QueryScope): Check {
 }
 
 /** viewer.zones(filter: {zoneTag | zoneTag_in}) or viewer.accounts(filter: {accountTag | accountTag_in}). */
-function checkScopeNode(field: FieldNode, tagKey: string, allowedTags: Set<string>, label: string, scope: QueryScope): Check {
+function checkScopeNode(
+  field: FieldNode,
+  kind: CfGraphqlScopeNode["kind"],
+  tagKey: string,
+  allowedTags: Set<string>,
+  label: string,
+  scope: QueryScope,
+): Check {
   const nodeName = field.name.value;
   const argumentsByName = argumentMap(field.arguments ?? []);
   if (isRefusal(argumentsByName)) {
@@ -400,11 +551,21 @@ function checkScopeNode(field: FieldNode, tagKey: string, allowedTags: Set<strin
   } else {
     return refuse(`viewer.${nodeName} filter must test only ${tagKey} or ${tagKey}_in`);
   }
+  const seenTags = new Set<string>();
   for (const tag of tags) {
     if (typeof tag !== "string" || !allowedTags.has(tag)) {
       return refuse(`the query reads a ${label} outside this job`);
     }
+    // Cloudflare returns one element per readable tag, so a repeated tag would look like an unreadable one.
+    if (seenTags.has(tag)) {
+      return refuse(`${tagKey}_in holds a duplicate tag`);
+    }
+    seenTags.add(tag);
   }
+  // Recorded so the Worker can tell when Cloudflare returns fewer elements than the filter named:
+  // the token cannot read that zone or account, and the result must not look complete.
+  const responseKey = field.alias?.value ?? nodeName;
+  scope.scopeNodes.push({ kind, responseKey, expectedCount: seenTags.size });
 
   if (field.selectionSet === undefined) {
     return refuse(`viewer.${nodeName} needs a selection`);
@@ -428,7 +589,8 @@ function checkDatasetField(field: FieldNode, scope: QueryScope): Check {
     // A plain scalar of the zone or account node (zoneTag, accountTag) reads no rows.
     return null;
   }
-  if (!ALLOWED_DATASETS.has(datasetName)) {
+  const datasetColumns = DATASET_COLUMNS.get(datasetName);
+  if (datasetColumns === undefined) {
     return refuse(`dataset ${datasetName} is not allowed`);
   }
   if (field.selectionSet === undefined) {
@@ -458,6 +620,10 @@ function checkDatasetField(field: FieldNode, scope: QueryScope): Check {
     if (isRefusal(orderBy)) {
       return orderBy;
     }
+    const orderByRefusal = checkOrderBy(orderBy, datasetName, datasetColumns);
+    if (orderByRefusal !== null) {
+      return orderByRefusal;
+    }
   }
 
   const filterNode = argumentsByName.get("filter");
@@ -471,7 +637,7 @@ function checkDatasetField(field: FieldNode, scope: QueryScope): Check {
   if (!isPlainObject(filter)) {
     return refuse(`${datasetName} filter must be an object`);
   }
-  const shapeRefusal = checkFilterTerms(filter, datasetName, scope);
+  const shapeRefusal = checkFilterTerms(filter, datasetName, datasetColumns, scope);
   if (shapeRefusal !== null) {
     return shapeRefusal;
   }
@@ -487,28 +653,128 @@ function checkDatasetField(field: FieldNode, scope: QueryScope): Check {
     }
   }
 
-  // The selection under a dataset only picks columns. A nested field with arguments or a nested dataset is
-  // not part of any dataset that the app reads, so it is refused rather than reasoned about.
-  return checkColumns(field.selectionSet, datasetName);
+  return checkSelection(field.selectionSet, datasetName, datasetColumns);
 }
 
-function checkColumns(selectionSet: SelectionSetNode, datasetName: string): Check {
-  const columns = fieldsOf(selectionSet);
-  if (isRefusal(columns)) {
-    return columns;
+/** The refusal for a column that is on no list; names the never-allowed kinds so the caller sees why. */
+function refuseColumn(column: string, datasetName: string): Refusal {
+  if (NEVER_ALLOWED_COLUMN_RE.test(column)) {
+    return refuse(`${datasetName} column ${column} is never allowed (query string, referer, cookie, header or metadata)`);
   }
-  for (const column of columns) {
-    if ((column.arguments ?? []).length > 0) {
-      return refuse(`${datasetName} column ${column.name.value} may not take arguments`);
+  return refuse(`${datasetName} column ${column} is not allowed`);
+}
+
+/** One plain column: no arguments, no sub-selection, no alias. */
+function checkPlainColumn(column: FieldNode, allowed: ReadonlySet<string>, datasetName: string): Check {
+  const name = column.name.value;
+  if (!allowed.has(name)) {
+    return refuseColumn(name, datasetName);
+  }
+  if ((column.arguments ?? []).length > 0 || column.selectionSet !== undefined) {
+    return refuse(`${datasetName} column ${name} takes no arguments and no selection`);
+  }
+  // The Worker cuts every returned clientRequestPath by its key, so an alias must not rename a column.
+  if (column.alias !== undefined) {
+    return refuse(`${datasetName} column ${name} may not have an alias`);
+  }
+  return null;
+}
+
+/**
+ * The selection under a dataset. A rows dataset selects columns directly. A groups dataset selects `count`,
+ * `dimensions { columns }` and metric blocks such as `sum { edgeResponseBytes }`.
+ */
+function checkSelection(selectionSet: SelectionSetNode, datasetName: string, datasetColumns: DatasetColumns): Check {
+  const fields = fieldsOf(selectionSet);
+  if (isRefusal(fields)) {
+    return fields;
+  }
+  for (const field of fields) {
+    const name = field.name.value;
+    if (datasetColumns.metricBlocks === null) {
+      const columnRefusal = checkPlainColumn(field, datasetColumns.columns, datasetName);
+      if (columnRefusal !== null) {
+        return columnRefusal;
+      }
+      continue;
     }
-    if (column.selectionSet !== undefined) {
-      const nestedRefusal = checkColumns(column.selectionSet, datasetName);
-      if (nestedRefusal !== null) {
-        return nestedRefusal;
+    if (name === "count") {
+      const countRefusal = checkPlainColumn(field, new Set(["count"]), datasetName);
+      if (countRefusal !== null) {
+        return countRefusal;
+      }
+      continue;
+    }
+    let blockColumns: ReadonlySet<string> | undefined;
+    if (name === "dimensions") {
+      blockColumns = datasetColumns.columns;
+    } else {
+      blockColumns = datasetColumns.metricBlocks.get(name);
+    }
+    if (blockColumns === undefined) {
+      return refuseColumn(name, datasetName);
+    }
+    if (field.selectionSet === undefined || (field.arguments ?? []).length > 0 || field.alias !== undefined) {
+      return refuse(`${datasetName} ${name} needs a selection and takes no arguments or alias`);
+    }
+    const blockFields = fieldsOf(field.selectionSet);
+    if (isRefusal(blockFields)) {
+      return blockFields;
+    }
+    for (const blockField of blockFields) {
+      const columnRefusal = checkPlainColumn(blockField, blockColumns, datasetName);
+      if (columnRefusal !== null) {
+        return columnRefusal;
       }
     }
   }
   return null;
+}
+
+/** `orderBy: [count_DESC, datetimeHour_ASC, sum_edgeResponseBytes_DESC]`: every value names an allowed column. */
+function checkOrderBy(orderBy: unknown, datasetName: string, datasetColumns: DatasetColumns): Check {
+  let values: unknown[];
+  if (Array.isArray(orderBy)) {
+    values = orderBy;
+  } else {
+    values = [orderBy];
+  }
+  for (const value of values) {
+    if (typeof value !== "string") {
+      return refuse(`${datasetName} orderBy must hold only order values such as datetime_ASC`);
+    }
+    const match = /^(.+)_(ASC|DESC)$/.exec(value);
+    if (match === null) {
+      return refuse(`${datasetName} orderBy value ${value} must end in _ASC or _DESC`);
+    }
+    const column = match[1] as string;
+    if (!isOrderableColumn(column, datasetColumns)) {
+      return refuseColumn(column, datasetName);
+    }
+  }
+  return null;
+}
+
+function isOrderableColumn(column: string, datasetColumns: DatasetColumns): boolean {
+  if (datasetColumns.columns.has(column)) {
+    return true;
+  }
+  if (datasetColumns.metricBlocks === null) {
+    return false;
+  }
+  if (column === "count") {
+    return true;
+  }
+  // A metric orders as `<block>_<field>`, for example sum_edgeResponseBytes.
+  const separator = column.indexOf("_");
+  if (separator <= 0) {
+    return false;
+  }
+  const blockColumns = datasetColumns.metricBlocks.get(column.slice(0, separator));
+  if (blockColumns === undefined) {
+    return false;
+  }
+  return blockColumns.has(column.slice(separator + 1));
 }
 
 /** Splits a filter key into its field and its operator: `clientRequestHTTPHost_in` -> field + "in". */
@@ -524,11 +790,17 @@ function splitFilterKey(key: string): { field: string; operator: string } {
 }
 
 /**
- * Walks every term of a filter, `OR` and `AND` included, and refuses the operators that the scope does not
- * allow anywhere: host tests other than equality / `_in` on a site-scoped job, and `_like` on a path field
- * while ALLOW_PATH_LIKE_FILTERS is off.
+ * Walks every term of a filter, `OR` and `AND` at every depth, and refuses:
+ * - a key whose column (the key without its operator suffix) is not on the dataset's list;
+ * - a host test other than equality / `_in`, and on a site-scoped job a host outside the job;
+ * - a path or user-agent operator that the job's profile does not allow.
  */
-function checkFilterTerms(filter: Record<string, unknown>, datasetName: string, scope: QueryScope): Check {
+function checkFilterTerms(
+  filter: Record<string, unknown>,
+  datasetName: string,
+  datasetColumns: DatasetColumns,
+  scope: QueryScope,
+): Check {
   for (const [key, value] of Object.entries(filter)) {
     if (key === "AND" || key === "OR") {
       if (!Array.isArray(value) || value.length === 0) {
@@ -538,7 +810,7 @@ function checkFilterTerms(filter: Record<string, unknown>, datasetName: string, 
         if (!isPlainObject(element)) {
           return refuse(`${datasetName} filter ${key} must hold only filter objects`);
         }
-        const nestedRefusal = checkFilterTerms(element, datasetName, scope);
+        const nestedRefusal = checkFilterTerms(element, datasetName, datasetColumns, scope);
         if (nestedRefusal !== null) {
           return nestedRefusal;
         }
@@ -549,26 +821,35 @@ function checkFilterTerms(filter: Record<string, unknown>, datasetName: string, 
       return refuse(`${datasetName} filter term ${key} must hold a plain value`);
     }
     const { field, operator } = splitFilterKey(key);
+    if (!datasetColumns.columns.has(field)) {
+      return refuseColumn(field, datasetName);
+    }
     if (field === WINDOW_FIELD && operator !== "" && operator !== "in" && operator !== "notin" && operator !== "neq") {
       if (typeof value !== "string" || !isValidDatetime(value)) {
         return refuse(`${datasetName} ${key} must be a UTC time such as 2026-01-01T00:00:00Z`);
       }
     }
-    if (scope.hosts !== null && field === HOST_FIELD) {
+    if (field === HOST_FIELD) {
       const hostRefusal = checkHostTerm(key, operator, value, scope.hosts, datasetName);
       if (hostRefusal !== null) {
         return hostRefusal;
       }
     }
-    const isLikeOperator = operator === "like" || operator === "notlike";
-    if (isLikeOperator && field.endsWith("Path") && !ALLOW_PATH_LIKE_FILTERS) {
-      return refuse(`${datasetName} ${key} is not allowed: _like on a path field is switched off`);
+    if (field === PATH_FIELD) {
+      const pathRefusal = checkPathTerm(key, operator, value, scope.profile, datasetName);
+      if (pathRefusal !== null) {
+        return pathRefusal;
+      }
+    }
+    if (field === USER_AGENT_FIELD && operator !== "" && operator !== "like") {
+      return refuse(`${datasetName} ${key} is not allowed; test ${USER_AGENT_FIELD} or ${USER_AGENT_FIELD}_like`);
     }
   }
   return null;
 }
 
-function checkHostTerm(key: string, operator: string, value: unknown, hosts: Set<string>, datasetName: string): Check {
+/** Host tests are equality or `_in` in every job; a site-scoped job also limits the values to its hosts. */
+function checkHostTerm(key: string, operator: string, value: unknown, hosts: Set<string> | null, datasetName: string): Check {
   let values: unknown[];
   if (operator === "") {
     values = [value];
@@ -578,12 +859,40 @@ function checkHostTerm(key: string, operator: string, value: unknown, hosts: Set
     }
     values = value;
   } else {
-    return refuse(`${datasetName} ${key} is not allowed on a site-scoped job; test ${HOST_FIELD} or ${HOST_FIELD}_in`);
+    return refuse(`${datasetName} ${key} is not allowed; test ${HOST_FIELD} or ${HOST_FIELD}_in`);
+  }
+  if (hosts === null) {
+    return null;
   }
   for (const host of values) {
     if (typeof host !== "string" || !hosts.has(host)) {
       return refuse(`${datasetName} reads a host outside this job`);
     }
+  }
+  return null;
+}
+
+/**
+ * Path tests by profile. Both profiles allow equality and `_in`. `fixed` also allows any `_like` / `_notlike`
+ * pattern. `open` allows a pattern only in the two coarse forms of OPEN_PATH_PATTERNS, because a free pattern
+ * plus counts reads a full path one character at a time.
+ */
+function checkPathTerm(key: string, operator: string, value: unknown, profile: CfGraphqlReadProfile, datasetName: string): Check {
+  if (operator === "" || operator === "in") {
+    return null;
+  }
+  if (operator !== "like" && operator !== "notlike") {
+    return refuse(`${datasetName} ${key} is not allowed; test ${PATH_FIELD}, ${PATH_FIELD}_in, _like or _notlike`);
+  }
+  if (typeof value !== "string") {
+    return refuse(`${datasetName} ${key} must be a string pattern`);
+  }
+  if (profile === "fixed") {
+    return null;
+  }
+  const isCoarsePattern = OPEN_PATH_PATTERNS.some((pattern) => pattern.test(value));
+  if (!isCoarsePattern) {
+    return refuse(`path-pattern-too-specific: ${datasetName} ${key} in an open job allows only /segment, /segment/% or %.ext`);
   }
   return null;
 }

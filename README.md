@@ -345,11 +345,12 @@ signed job names. Example `job.params` (a JSON string in the envelope):
 ```json
 {
   "query": "{ viewer { zones(filter: {zoneTag: \"<zone tag>\"}) { firewallEventsAdaptive(limit: 50, filter: {datetime_geq: \"2026-12-03T10:00:00Z\", datetime_lt: \"2026-12-04T10:00:00Z\", clientRequestHTTPHost: \"www.site.example\"}) { action clientIP datetime } } } }",
+  "profile": "open",
   "zoneTags": ["<zone tag>"],
   "hosts": ["www.site.example"],
   "maxWindowSeconds": 86400,
   "maxRowsPerDataset": 100,
-  "maxRequests": 2,
+  "maxRequests": 1,
   "maxResponseBytes": 1000000,
   "timeoutMs": 10000
 }
@@ -358,13 +359,14 @@ signed job names. Example `job.params` (a JSON string in the envelope):
 | Param | Rule |
 | --- | --- |
 | `query` | One GraphQL document, at most 20,000 characters and 4,000 tokens |
+| `profile` | `fixed` (a query the app's own code builds) or `open` (a query a user wrote); a job without it is `open` |
 | `zoneTags` | 1-50 zone tags; every `viewer.zones` filter must test only `zoneTag` / `zoneTag_in` against them |
 | `accountTags` | optional, 1-10 account tags; without it the query may not read `viewer.accounts` |
 | `hosts` | optional, 1-1,000 lowercase hosts; set for a site-scoped job |
 | `maxWindowSeconds` | widest `datetime` window of one dataset filter, at most 86,400 |
-| `maxRowsPerDataset` | highest `limit` of one dataset, at most 10,000 |
-| `maxRequests` | Cloudflare requests of the job (retries after 429 / 5xx included), at most 3 |
-| `maxResponseBytes` | response size cap, at most 8 MiB |
+| `maxRowsPerDataset` | highest `limit` of one dataset, at most 10,000 (`fixed`) / 1,000 (`open`) |
+| `maxRequests` | Cloudflare requests of the job (retries after 429 / 5xx included), at most 3 (`fixed`) / 1 (`open`) |
+| `maxResponseBytes` | response size cap, at most 8 MiB (`fixed`) / 1 MiB (`open`) |
 | `timeoutMs` | time budget of the whole job, at most 30,000 |
 
 The Worker refuses: more than one operation; a mutation or subscription;
@@ -378,14 +380,34 @@ filter without both a lower (`datetime_geq` / `_gt`) and an upper
 a filter key given twice. Only terms that hold for every row count as a bound:
 the top level of the filter and of each `AND` element, never an `OR` element.
 For a site-scoped job each dataset filter must test `clientRequestHTTPHost` or
-`clientRequestHTTPHost_in` against the job's hosts at that level, and the
-Worker refuses `_like`, `_notlike`, `_neq` and `_notin` on the host field
-anywhere. `_like` on a path field is refused while the switch
-`ALLOW_PATH_LIKE_FILTERS` in `src/dispatch-params-cf-graphql-read.ts` is off.
+`clientRequestHTTPHost_in` against the job's hosts at that level. In every job
+the host field takes only equality and `_in`, anywhere in the filter.
+
+**Columns.** Each dataset has its own column list in
+`src/dispatch-params-cf-graphql-read.ts` (deny by default). The list applies to
+the selection (for a groups dataset: `count`, the fields in `dimensions` and in
+`sum` / `avg`), to every filter key after its operator suffix (`_in`, `_like`,
+`_geq`, ...) is cut off, at any depth of `AND` / `OR`, and to every `orderBy`
+value. A column may not have an alias. Query-string, referer, cookie and header
+columns and `matches` / `metadata` are on no list, in either profile.
+
+**Profiles.** The app sets `profile` from its code path, never from a tool
+argument.
+
+| Filter | `fixed` | `open` |
+| --- | --- | --- |
+| `clientRequestPath` | `=`, `_in`, `_like`, `_notlike` | `=`, `_in`; `_like` / `_notlike` only for `/segment`, `/segment/%` or `%.ext`, else `path-pattern-too-specific` |
+| `userAgent` | `=`, `_like` | `=`, `_like` |
+
+A free path pattern plus counts would read a full path one character at a time
+(`/reset/a%`, `/reset/b%`, ...), so an `open` job gets only the coarse forms and
+the lower ceilings above.
 
 The Worker sends the printed syntax tree, not the job's text, so Cloudflare runs
 exactly the query that was checked. A success returns Cloudflare's `data`
-unchanged:
+unchanged except the path cut: in both profiles the Worker cuts every returned
+`clientRequestPath` to its first segment (`/reset/abc123` becomes `/reset`). It
+does not merge rows, so two rows can show the same cut path:
 
 ```json
 { "ok": true, "op": "cf-graphql-read", "data": { "viewer": { "zones": [{ "firewallEventsAdaptive": [] }] } } }
@@ -395,10 +417,18 @@ A refused query is an HTTP 400 dispatch response with the reason. A failed read
 returns `ok: false` with `reason` `analytics-read-missing` (the token lacks the
 Analytics permission), `graphql-error` (Cloudflare refused the query; `errors`
 carries up to 5 Cloudflare messages), `limit-exceeded` (timeout, response size
-or a dataset with more rows than allowed) or `read-failed`. No partial data is
-returned. The token needs **Zone → Analytics → Read** on every zone of the job,
-and **Account → Analytics → Read** for an accounts read. The op adds no
+or a dataset with more rows than allowed), `zone-not-readable` (Cloudflare
+returned fewer zones or accounts than the query named, because the token cannot
+read one of them; the Worker writes a log line) or `read-failed`. No partial
+data is returned. The token needs **Zone → Analytics → Read** on every zone of
+the job, and **Account → Analytics → Read** for an accounts read. The op adds no
 persistent per-site resources.
+
+**Rollout.** Each agency's `CF_DNS_API_TOKEN` needs **Zone → Analytics → Read**
+for this op, and the app's `get_edge_protection_state` tool also needs WAF read
+(**Zone → Zone WAF → Read**). The platform cannot add a permission to an
+agency's token. Turning the feature on for an agency is Jason's step, after the
+agency's token has these permissions.
 
 ## Branded media ops
 

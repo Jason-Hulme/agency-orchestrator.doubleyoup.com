@@ -2,9 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { Env } from "../src/env.js";
 import { actuateCfGraphqlRead } from "../src/actuate-cf-graphql-read.js";
 import {
-  ALLOW_PATH_LIKE_FILTERS,
-  CF_GRAPHQL_MAX_REQUESTS_CEILING,
-  CF_GRAPHQL_MAX_ROWS_CEILING,
+  CF_GRAPHQL_PROFILE_CEILINGS,
   validateCfGraphqlReadParams,
   type CfGraphqlReadParams,
 } from "../src/dispatch-params-cf-graphql-read.js";
@@ -31,7 +29,7 @@ function baseParams(query: string, overrides: Record<string, unknown> = {}): Rec
     zoneTags: [ZONE_TAG],
     maxWindowSeconds: 86_400,
     maxRowsPerDataset: 100,
-    maxRequests: 2,
+    maxRequests: 1,
     maxResponseBytes: 1_000_000,
     timeoutMs: 10_000,
     ...overrides,
@@ -75,8 +73,13 @@ const REQUESTS_QUERY = `query {
   }
 }`;
 
-function datasetQuery(filter: string, dataset = "httpRequestsAdaptiveGroups", zoneFilter = `zoneTag: "${ZONE_TAG}"`): string {
-  return `{ viewer { zones(filter: { ${zoneFilter} }) { ${dataset}(limit: 10, filter: { ${filter} }) { count } } } }`;
+function datasetQuery(filter: string, dataset = "httpRequestsAdaptiveGroups", zoneFilter = `zoneTag: "${ZONE_TAG}"`, limit = 10): string {
+  // A groups dataset selects `count`; a rows dataset selects columns.
+  let selection = "datetime";
+  if (dataset.endsWith("Groups")) {
+    selection = "count";
+  }
+  return `{ viewer { zones(filter: { ${zoneFilter} }) { ${dataset}(limit: ${limit}, filter: { ${filter} }) { ${selection} } } } }`;
 }
 
 const WINDOW = `datetime_geq: "${START}", datetime_lt: "${END}"`;
@@ -209,13 +212,19 @@ describe("cf-graphql-read params: refusals", () => {
       `clientRequestHTTPHost_neq: "${OTHER_HOST}"`,
       `clientRequestHTTPHost_notin: ["${OTHER_HOST}"]`,
     ]) {
-      expectRefused(siteParams(datasetQuery(`${WINDOW}, clientRequestHTTPHost: "${HOST}", ${term}`)), "not allowed on a site-scoped job");
+      expectRefused(siteParams(datasetQuery(`${WINDOW}, clientRequestHTTPHost: "${HOST}", ${term}`)), "test clientRequestHTTPHost or clientRequestHTTPHost_in");
     }
   });
 
-  it("refuses _like on a path field while the switch is off", () => {
-    expect(ALLOW_PATH_LIKE_FILTERS).toBe(false);
-    expectRefused(baseParams(datasetQuery(`${WINDOW}, clientRequestPath_like: "/wp-admin%"`)), "_like on a path field is switched off");
+  it("refuses host operators other than equality and _in on a zone-wide read too", () => {
+    for (const profile of ["fixed", "open"]) {
+      expectRefused(baseParams(datasetQuery(`${WINDOW}, clientRequestHTTPHost_like: "%.example"`), { profile }), "test clientRequestHTTPHost");
+      expectRefused(baseParams(datasetQuery(`${WINDOW}, clientRequestHTTPHost_notin: ["${OTHER_HOST}"]`), { profile }), "test clientRequestHTTPHost");
+    }
+  });
+
+  it("refuses an unknown profile", () => {
+    expectRefused(baseParams(datasetQuery(WINDOW), { profile: "admin" }), "profile must be");
   });
 
   it("refuses more than one operation", () => {
@@ -255,14 +264,130 @@ describe("cf-graphql-read params: refusals", () => {
 
   it("refuses limits above the Worker ceilings and unknown params", () => {
     const query = datasetQuery(WINDOW);
-    expectRefused(baseParams(query, { maxRequests: CF_GRAPHQL_MAX_REQUESTS_CEILING + 1 }), "maxRequests must be at most");
-    expectRefused(baseParams(query, { maxRowsPerDataset: CF_GRAPHQL_MAX_ROWS_CEILING + 1 }), "maxRowsPerDataset must be at most");
+    for (const profile of ["fixed", "open"] as const) {
+      const ceilings = CF_GRAPHQL_PROFILE_CEILINGS[profile];
+      expectRefused(baseParams(query, { profile, maxRequests: ceilings.maxRequests + 1 }), "maxRequests must be at most");
+      expectRefused(baseParams(query, { profile, maxRowsPerDataset: ceilings.maxRows + 1 }), "maxRowsPerDataset must be at most");
+      expectRefused(baseParams(query, { profile, maxResponseBytes: ceilings.maxResponseBytes + 1 }), "maxResponseBytes must be at most");
+    }
     expectRefused(baseParams(query, { maxWindowSeconds: 86_401 }), "maxWindowSeconds must be at most");
     expectRefused(baseParams(query, { token: "x" }), "unknown param");
   });
 
   it("refuses text that is not GraphQL", () => {
     expectRefused(baseParams("this is not graphql {"), "not valid GraphQL");
+  });
+});
+
+describe("cf-graphql-read params: column allowlist", () => {
+  it("refuses a query-string column in the selection, a filter key, a nested OR and orderBy", () => {
+    const inSelection = `{ viewer { zones(filter: { zoneTag: "${ZONE_TAG}" }) { firewallEventsAdaptive(limit: 10, filter: { ${WINDOW} }) { clientRequestQuery } } } }`;
+    expectRefused(baseParams(inSelection), "clientRequestQuery is never allowed");
+    const inDimensions = `{ viewer { zones(filter: { zoneTag: "${ZONE_TAG}" }) { httpRequestsAdaptiveGroups(limit: 10, filter: { ${WINDOW} }) { count dimensions { clientRequestQuery } } } } }`;
+    expectRefused(baseParams(inDimensions), "clientRequestQuery is never allowed");
+    expectRefused(baseParams(datasetQuery(`${WINDOW}, clientRequestQuery_like: "%token=%"`)), "clientRequestQuery is never allowed");
+    const nestedOr = `${WINDOW}, AND: [{ OR: [{ clientIP: "192.0.2.10" }, { clientRequestQuery: "a=1" }] }]`;
+    expectRefused(baseParams(datasetQuery(nestedOr)), "clientRequestQuery is never allowed");
+    const inOrderBy = `{ viewer { zones(filter: { zoneTag: "${ZONE_TAG}" }) { httpRequestsAdaptiveGroups(limit: 10, filter: { ${WINDOW} }, orderBy: [clientRequestQuery_ASC]) { count } } } }`;
+    expectRefused(baseParams(inOrderBy), "clientRequestQuery is never allowed");
+  });
+
+  it("refuses referer, cookie, header and metadata columns in both profiles", () => {
+    for (const profile of ["fixed", "open"]) {
+      expectRefused(baseParams(datasetQuery(`${WINDOW}, clientRefererHost: "a.example"`), { profile }), "never allowed");
+      expectRefused(baseParams(datasetQuery(`${WINDOW}, clientRequestReferer_like: "%"`), { profile }), "never allowed");
+      const metadata = `{ viewer { zones(filter: { zoneTag: "${ZONE_TAG}" }) { firewallEventsAdaptive(limit: 10, filter: { ${WINDOW} }) { matches } } } }`;
+      expectRefused(baseParams(metadata, { profile }), "never allowed");
+    }
+  });
+
+  it("refuses a column that is on no list (deny by default)", () => {
+    expectRefused(baseParams(datasetQuery(`${WINDOW}, someNewColumn: "x"`)), "column someNewColumn is not allowed");
+  });
+
+  it("accepts all four time bound forms", () => {
+    acceptedParams(baseParams(datasetQuery(`datetime_geq: "${START}", datetime_lt: "${END}"`)));
+    acceptedParams(baseParams(datasetQuery(`datetime_gt: "${START}", datetime_leq: "${END}"`)));
+    acceptedParams(baseParams(datasetQuery(`datetime_geq: "${START}", datetime_leq: "${END}"`)));
+    acceptedParams(baseParams(datasetQuery(`datetime_gt: "${START}", datetime_lt: "${END}"`)));
+  });
+
+  it("accepts a wp-admin exclusion with an OR exception for admin-ajax", () => {
+    const filter = `${WINDOW}, OR: [{ clientRequestPath_notlike: "/wp-admin/%" }, { clientRequestPath: "/wp-admin/admin-ajax.php" }]`;
+    acceptedParams(baseParams(datasetQuery(filter)));
+    acceptedParams(baseParams(datasetQuery(filter), { profile: "fixed" }));
+  });
+
+  it("accepts the httpRequestsAdaptiveGroups columns that the app tools read", () => {
+    const query = `{ viewer { zones(filter: { zoneTag: "${ZONE_TAG}" }) {
+      httpRequestsAdaptiveGroups(limit: 10, filter: { ${WINDOW}, clientCountryName: "XX", edgeResponseStatus_geq: 400 }, orderBy: [count_DESC, sum_edgeResponseBytes_DESC, datetimeMinute_ASC]) {
+        count
+        sum { edgeResponseBytes visits }
+        avg { sampleInterval }
+        dimensions {
+          clientRequestPath userAgent clientRequestHTTPHost clientAsn clientASNDescription clientCountryName
+          edgeResponseStatus cacheStatus datetimeMinute datetimeHour clientIP clientRequestHTTPMethodName verifiedBotCategory
+        }
+      }
+    } } }`;
+    acceptedParams(baseParams(query));
+  });
+
+  it("accepts a fixed query that selects verifiedBotCategory, clientRequestHTTPMethodName and datetimeHour", () => {
+    const query = `{ viewer { zones(filter: { zoneTag: "${ZONE_TAG}" }) {
+      httpRequestsAdaptiveGroups(limit: 10, filter: { ${WINDOW}, clientRequestHTTPHost: "${HOST}" }, orderBy: [datetimeHour_ASC]) {
+        count dimensions { verifiedBotCategory clientRequestHTTPMethodName datetimeHour }
+      }
+    } } }`;
+    const params = acceptedParams(siteParams(query, { profile: "fixed" }));
+    expect(params.profile).toBe("fixed");
+  });
+
+  it("refuses an alias on a column, so the path cut cannot be dodged", () => {
+    const query = `{ viewer { zones(filter: { zoneTag: "${ZONE_TAG}" }) { firewallEventsAdaptive(limit: 10, filter: { ${WINDOW} }) { p: clientRequestPath } } } }`;
+    expectRefused(baseParams(query), "may not have an alias");
+  });
+});
+
+describe("cf-graphql-read params: profiles", () => {
+  it("treats a job without profile as open", () => {
+    const params = acceptedParams(baseParams(datasetQuery(WINDOW)));
+    expect(params.profile).toBe("open");
+    expectRefused(baseParams(datasetQuery(`${WINDOW}, clientRequestPath_like: "/reset/a%"`)), "path-pattern-too-specific");
+    expectRefused(baseParams(datasetQuery(WINDOW), { maxRequests: 2 }), "maxRequests must be at most 1");
+  });
+
+  it("accepts each fixed path and user-agent filter", () => {
+    for (const term of [
+      `clientRequestPath: "/reset/abc"`,
+      `clientRequestPath_in: ["/a", "/b/c"]`,
+      `clientRequestPath_like: "/reset/a%"`,
+      `clientRequestPath_notlike: "%/feed/%"`,
+      `userAgent: "Example-Bot/1.0"`,
+      `userAgent_like: "%curl%"`,
+    ]) {
+      acceptedParams(baseParams(datasetQuery(`${WINDOW}, ${term}`), { profile: "fixed" }));
+    }
+  });
+
+  it("refuses /reset/a% in open and accepts it in fixed", () => {
+    const filter = `${WINDOW}, clientRequestPath_like: "/reset/a%"`;
+    expectRefused(baseParams(datasetQuery(filter), { profile: "open" }), "path-pattern-too-specific");
+    expectRefused(baseParams(datasetQuery(`${WINDOW}, clientRequestPath_notlike: "/reset/a%"`), { profile: "open" }), "path-pattern-too-specific");
+    acceptedParams(baseParams(datasetQuery(filter), { profile: "fixed" }));
+  });
+
+  it("accepts /wp-admin/% and %.php in open", () => {
+    acceptedParams(baseParams(datasetQuery(`${WINDOW}, clientRequestPath_like: "/wp-admin/%"`), { profile: "open" }));
+    acceptedParams(baseParams(datasetQuery(`${WINDOW}, clientRequestPath_like: "%.php"`), { profile: "open" }));
+    acceptedParams(baseParams(datasetQuery(`${WINDOW}, clientRequestPath: "/reset/abc", userAgent_like: "%bot%"`), { profile: "open" }));
+  });
+
+  it("refuses other path and user-agent operators in both profiles", () => {
+    for (const profile of ["fixed", "open"]) {
+      expectRefused(baseParams(datasetQuery(`${WINDOW}, clientRequestPath_neq: "/a"`), { profile }), "clientRequestPath_neq is not allowed");
+      expectRefused(baseParams(datasetQuery(`${WINDOW}, userAgent_notlike: "%bot%"`), { profile }), "userAgent_notlike is not allowed");
+    }
   });
 });
 
@@ -286,7 +411,7 @@ describe("cf-graphql-read actuation", () => {
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 
-  it("sends the checked query with the agency token and returns Cloudflare's data unchanged", async () => {
+  it("sends the checked query with the agency token and returns Cloudflare's data", async () => {
     const data = {
       viewer: {
         zones: [{ firewallEventsAdaptive: [{ action: "block", clientIP: "192.0.2.10", clientRequestPath: "/xmlrpc.php", datetime: START, ruleId: "r1" }] }],
@@ -307,7 +432,7 @@ describe("cf-graphql-read actuation", () => {
     expect(fetchSpy).toHaveBeenCalledTimes(1);
   });
 
-  it("returns httpRequestsAdaptiveGroups rows unchanged", async () => {
+  it("returns httpRequestsAdaptiveGroups rows unchanged when they hold no path", async () => {
     const data = { viewer: { zones: [{ topIps: [{ count: 7, dimensions: { clientIP: "2001:db8::5", clientRequestHTTPHost: HOST } }] }] } };
     vi.spyOn(globalThis, "fetch").mockResolvedValue(json({ data }));
     const result = await actuateCfGraphqlRead(acceptedParams(siteParams(REQUESTS_QUERY)), environment());
@@ -318,7 +443,7 @@ describe("cf-graphql-read actuation", () => {
     vi.useFakeTimers({ toFake: ["setTimeout"] });
     try {
       const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async () => json({}, 503));
-      const pending = actuateCfGraphqlRead(acceptedParams(baseParams(datasetQuery(WINDOW), { maxRequests: 2 })), environment());
+      const pending = actuateCfGraphqlRead(acceptedParams(baseParams(datasetQuery(WINDOW), { profile: "fixed", maxRequests: 2 })), environment());
       await vi.runAllTimersAsync();
       const result = await pending;
       expect(result).toMatchObject({ ok: false, reason: "read-failed" });
@@ -344,6 +469,64 @@ describe("cf-graphql-read actuation", () => {
     vi.spyOn(globalThis, "fetch").mockResolvedValue(json({ data: { viewer: { zones: [{ padding: "x".repeat(2_000) }] } } }));
     const result = await actuateCfGraphqlRead(acceptedParams(baseParams(datasetQuery(WINDOW), { maxResponseBytes: 1_000 })), environment());
     expect(result).toMatchObject({ ok: false, reason: "limit-exceeded" });
+  });
+
+  it("cuts every returned path to its first segment in both profiles, without merging rows", async () => {
+    for (const profile of ["fixed", "open"]) {
+      const data = {
+        viewer: {
+          zones: [{
+            firewallEventsAdaptive: [
+              { action: "block", clientIP: "192.0.2.10", clientRequestPath: "/reset/abc123/confirm", datetime: START, ruleId: "r1" },
+              { action: "block", clientIP: "192.0.2.11", clientRequestPath: "/reset/def456", datetime: START, ruleId: "r1" },
+              { action: "block", clientIP: "192.0.2.12", clientRequestPath: "/", datetime: START, ruleId: "r1" },
+            ],
+          }],
+        },
+      };
+      vi.spyOn(globalThis, "fetch").mockResolvedValue(json({ data }));
+      const result = await actuateCfGraphqlRead(acceptedParams(siteParams(FIREWALL_QUERY, { profile })), environment());
+      expect(result.ok).toBe(true);
+      if (!result.ok) {
+        return;
+      }
+      const rows = (result.data.viewer as { zones: Array<{ firewallEventsAdaptive: Array<{ clientRequestPath: string }> }> }).zones[0]!.firewallEventsAdaptive;
+      expect(rows.map((row) => row.clientRequestPath)).toEqual(["/reset", "/reset", "/"]);
+      vi.restoreAllMocks();
+      vi.spyOn(console, "warn").mockImplementation(() => {});
+    }
+  });
+
+  it("cuts paths inside group dimensions too", async () => {
+    const query = `{ viewer { zones(filter: { zoneTag: "${ZONE_TAG}" }) { httpRequestsAdaptiveGroups(limit: 10, filter: { ${WINDOW} }) { count dimensions { clientRequestPath } } } } }`;
+    const data = { viewer: { zones: [{ httpRequestsAdaptiveGroups: [{ count: 3, dimensions: { clientRequestPath: "/wp-admin/admin-ajax.php" } }] }] } };
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(json({ data }));
+    const result = await actuateCfGraphqlRead(acceptedParams(baseParams(query)), environment());
+    expect(result).toEqual({
+      ok: true,
+      op: "cf-graphql-read",
+      data: { viewer: { zones: [{ httpRequestsAdaptiveGroups: [{ count: 3, dimensions: { clientRequestPath: "/wp-admin" } }] }] } },
+    });
+  });
+
+  it("returns zone-not-readable when Cloudflare returns fewer zones than the query named", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const zoneFilter = `zoneTag_in: ["${ZONE_TAG}", "${OTHER_ZONE_TAG}"]`;
+    const params = acceptedParams(baseParams(datasetQuery(WINDOW, undefined, zoneFilter), { zoneTags: [ZONE_TAG, OTHER_ZONE_TAG] }));
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(json({ data: { viewer: { zones: [{ httpRequestsAdaptiveGroups: [] }] } } }));
+    const result = await actuateCfGraphqlRead(params, environment());
+    expect(result).toMatchObject({ ok: false, reason: "zone-not-readable" });
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining("zone-not-readable"));
+  });
+
+  it("does not count the zones list against the row limit", async () => {
+    const zoneTags = Array.from({ length: 3 }, (_, index) => String(index).repeat(32));
+    const zoneFilter = `zoneTag_in: [${zoneTags.map((tag) => `"${tag}"`).join(", ")}]`;
+    const params = acceptedParams(baseParams(datasetQuery(WINDOW, undefined, zoneFilter, 2), { zoneTags, maxRowsPerDataset: 2 }));
+    const zones = zoneTags.map(() => ({ httpRequestsAdaptiveGroups: [{ count: 1 }] }));
+    vi.spyOn(globalThis, "fetch").mockResolvedValue(json({ data: { viewer: { zones } } }));
+    const result = await actuateCfGraphqlRead(params, environment());
+    expect(result).toMatchObject({ ok: true });
   });
 
   it("fails when a dataset returns more rows than the job allows", async () => {

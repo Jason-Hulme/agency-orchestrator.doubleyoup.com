@@ -6,8 +6,11 @@
 // syntax tree. This module adds the run limits: the most requests (the query plus retries after a 429, a 5xx
 // or a network error), a timeout for the whole run, a response size cap and a row cap per dataset.
 //
-// An allowed query returns Cloudflare's `data` unchanged. A Cloudflare GraphQL error fails the whole read: no
-// partial data is returned, because a part can look like a complete answer.
+// An allowed query returns Cloudflare's `data` unchanged except the path cut: every returned clientRequestPath
+// is cut to its first segment (`/a/b/c` -> `/a`), in both profiles, so a full path (a reset token, a private
+// slug) never leaves the agency's account. Rows are not merged. A Cloudflare GraphQL error fails the whole
+// read, and so does a zone or account that comes back missing: no partial data is returned, because a part can
+// look like a complete answer.
 
 import type { Env } from "./env.js";
 import { readBodyCapped } from "./actuate.js";
@@ -22,7 +25,8 @@ const ANALYTICS_SCOPE_HINT = "CF_DNS_API_TOKEN needs Zone → Analytics → Read
 const MAX_ERROR_MESSAGES = 5;
 const MAX_ERROR_MESSAGE_LENGTH = 300;
 
-type FailureReason = "analytics-read-missing" | "graphql-error" | "limit-exceeded" | "read-failed";
+type FailureReason = "analytics-read-missing" | "graphql-error" | "limit-exceeded" | "read-failed" | "zone-not-readable";
+const PATH_COLUMN = "clientRequestPath";
 
 export type CfGraphqlReadResult =
   | { ok: true; op: "cf-graphql-read"; data: Record<string, unknown> }
@@ -110,6 +114,67 @@ function exceedsRowLimit(value: unknown, maxRows: number): boolean {
   return false;
 }
 
+/**
+ * Checks each `viewer.zones` / `viewer.accounts` node against the tags its filter named, then the row limit
+ * inside it. The node's own list holds one element per zone or account, not rows, so its length is compared
+ * with the tag count and never with the row limit (a 50-zone job with `maxRowsPerDataset: 10` is valid).
+ */
+function checkScopeNodes(data: Record<string, unknown>, params: CfGraphqlReadParams): CfGraphqlReadResult | null {
+  const viewer = data.viewer;
+  if (!isRecord(viewer)) {
+    return failure("read-failed", "Cloudflare returned no viewer.");
+  }
+  for (const scopeNode of params.scopeNodes) {
+    const elements = viewer[scopeNode.responseKey];
+    if (!Array.isArray(elements)) {
+      return failure("read-failed", `Cloudflare returned no ${scopeNode.kind} list.`);
+    }
+    // Cloudflare leaves out a zone or account that the token cannot read instead of failing the query. An
+    // answer without it would look like a zone with no traffic.
+    if (elements.length < scopeNode.expectedCount) {
+      return failure(
+        "zone-not-readable",
+        `Cloudflare returned ${elements.length} of ${scopeNode.expectedCount} ${scopeNode.kind}; ${ANALYTICS_SCOPE_HINT}`,
+      );
+    }
+    for (const element of elements) {
+      if (exceedsRowLimit(element, params.maxRowsPerDataset)) {
+        return failure("limit-exceeded", `Cloudflare returned more than ${params.maxRowsPerDataset} rows for one dataset.`);
+      }
+    }
+  }
+  return null;
+}
+
+/** `/a/b/c` -> `/a`; `/` and `/a` stay as they are. */
+function firstPathSegment(path: string): string {
+  const secondSlash = path.indexOf("/", 1);
+  if (secondSlash === -1) {
+    return path;
+  }
+  return path.slice(0, secondSlash);
+}
+
+/** Cuts every clientRequestPath string in the answer to its first segment, in place. */
+function cutPaths(value: unknown): void {
+  if (Array.isArray(value)) {
+    for (const element of value) {
+      cutPaths(element);
+    }
+    return;
+  }
+  if (!isRecord(value)) {
+    return;
+  }
+  for (const [key, element] of Object.entries(value)) {
+    if (key === PATH_COLUMN && typeof element === "string") {
+      value[key] = firstPathSegment(element);
+      continue;
+    }
+    cutPaths(element);
+  }
+}
+
 export async function actuateCfGraphqlRead(params: CfGraphqlReadParams, env: Env): Promise<CfGraphqlReadResult> {
   const token = env.CF_DNS_API_TOKEN;
   if (!token) {
@@ -159,8 +224,10 @@ export async function actuateCfGraphqlRead(params: CfGraphqlReadParams, env: Env
   if (!isRecord(data)) {
     return failure("read-failed", "Cloudflare returned no data.");
   }
-  if (exceedsRowLimit(data, params.maxRowsPerDataset)) {
-    return failure("limit-exceeded", `Cloudflare returned more than ${params.maxRowsPerDataset} rows for one dataset.`);
+  const scopeFailure = checkScopeNodes(data, params);
+  if (scopeFailure !== null) {
+    return scopeFailure;
   }
+  cutPaths(data);
   return { ok: true, op: "cf-graphql-read", data };
 }
