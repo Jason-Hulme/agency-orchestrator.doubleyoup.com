@@ -39,6 +39,11 @@
 //                     overwrite move the old object to trash/ first; new objects are created
 //                     once through a presigned PUT. /media/list (hub#588) only reads one page of
 //                     the site's own live keys, never trash/.
+//   POST /media/backup-actuate
+//                   — agency-orchestrator#122: the cell backup runner redeems the app's signed
+//                     media-backup-read-credential and media-backup-drive-token jobs. Same ed25519
+//                     check and single-use nonce as /actuate; every other op is refused (403). It is
+//                     under /media/ so the cell's own egress IPs reach it; /actuate stays platform-only.
 //   GET  /enroll-host — hub#476: the manual enrol command for a self-hosted server Cloudflare cannot
 //                     reach over SSH, rendered only from this Worker's own installer pin.
 //   POST /enroll-host — hub#476: the installer trades the agency's one-time HOST_ENROLL_CODE and the
@@ -60,7 +65,7 @@ import { callApp } from "./app-client.js";
 import { validateAll, type AllValidations, type ValidationResult } from "./validators.js";
 import { renderSetupPage } from "./setup-page.js";
 import { errorMessage } from "./util.js";
-import { verifyDispatch, signingPublicKey } from "./dispatch-verify.js";
+import { verifyDispatch, signingPublicKey, type DispatchOp } from "./dispatch-verify.js";
 import { DISPATCH_OP_REGISTRY, parseDispatchParams } from "./ops.js";
 import { readBodyCapped } from "./actuate.js";
 import { nonceExpiresAtMs } from "./nonce-store.js";
@@ -240,20 +245,51 @@ async function handleComplete(env: Env): Promise<Response> {
 // (HOST_SCRIPT_MAX_BYTES), which are JSON-escaped twice (inside `params`, then inside the body).
 const ACTUATE_BODY_MAX_BYTES = 4 * 1024 * 1024;
 
-// POST /actuate — Direction-B signed dispatch. Body: { job, signature }. The job is
-// verified (ed25519 over the canonical bytes with the agency's own public key, a fresh
-// timestamp, an allowlisted op) BEFORE anything happens; a failed verification returns
-// 401 and does NOTHING. Then, in this fixed order: the nonce is consumed (single-use),
-// the op is looked up in DISPATCH_OP_REGISTRY, the signed `params` string is parsed and
-// validated for that op, and only then does the op's actuator run — with the agency's
-// OWN credentials, never a platform credential (there is none here).
+// agency-orchestrator#122: the backup runner's route, POST /media/backup-actuate. The runner runs on the
+// cell's own backup VM, so it calls from the cell's egress IP, not a platform IP. /actuate stays on the
+// platform list only: it runs every op, including the ones that create VMs, write DNS and change the IP
+// lock itself, so a cell IP must never reach it. This route is under /media/, which the IP lock opens to
+// the cell list (the `IP_LOCK` KV value the platform writes with ip-lock-cell-ips-set) and the platform
+// list. It runs only the two ops the runner needs, each one signed by the app exactly like an /actuate
+// job (the runner only forwards the app's envelope; it holds no signing key).
+const MEDIA_BACKUP_ACTUATE_ACTION = "backup-actuate";
+const MEDIA_BACKUP_ACTUATE_OPS: readonly DispatchOp[] = ["media-backup-read-credential", "media-backup-drive-token"];
+// Both jobs carry small params (a bucket and two prefixes, or nothing), so the body cap is small too.
+const MEDIA_BACKUP_ACTUATE_BODY_MAX_BYTES = 16 * 1024;
+
+// POST /actuate — Direction-B signed dispatch. Body: { job, signature }. Every allowlisted op.
 async function handleActuate(request: Request, env: Env): Promise<Response> {
+  return runSignedDispatch(request, env, { routeLabel: "actuate", maxBodyBytes: ACTUATE_BODY_MAX_BYTES, allowedOps: null });
+}
+
+// POST /media/backup-actuate — the same signed dispatch, for the two media backup ops only.
+async function handleMediaBackupActuate(request: Request, env: Env): Promise<Response> {
+  return runSignedDispatch(request, env, {
+    routeLabel: "media backup-actuate",
+    maxBodyBytes: MEDIA_BACKUP_ACTUATE_BODY_MAX_BYTES,
+    allowedOps: MEDIA_BACKUP_ACTUATE_OPS,
+  });
+}
+
+// One signed Direction-B job. Body: { job, signature }. The job is verified (ed25519 over the
+// canonical bytes with the agency's own public key, a fresh timestamp, an allowlisted op) BEFORE
+// anything happens; a failed verification returns 401 and does NOTHING. A route with its own op list
+// (`allowedOps`) then refuses any other op with 403, before the nonce is spent. Then, in this fixed
+// order: the nonce is consumed (single-use), the op is looked up in DISPATCH_OP_REGISTRY, the signed
+// `params` string is parsed and validated for that op, and only then does the op's actuator run —
+// with the agency's OWN credentials, never a platform credential (there is none here).
+async function runSignedDispatch(
+  request: Request,
+  env: Env,
+  options: { routeLabel: string; maxBodyBytes: number; allowedOps: readonly DispatchOp[] | null },
+): Promise<Response> {
+  const { routeLabel, maxBodyBytes, allowedOps } = options;
   // The route is public and the body is read BEFORE the signature is checked, so the caller picks the
   // size. Stream it with a cap: a huge body is cut off and never buffered whole.
-  const read = await readBodyCapped(new Response(request.body), ACTUATE_BODY_MAX_BYTES);
+  const read = await readBodyCapped(new Response(request.body), maxBodyBytes);
   if (!read.ok) {
-    console.warn("actuate: refused a body that is missing, unreadable or over the size cap");
-    return json({ ok: false, error: `body must be JSON of at most ${ACTUATE_BODY_MAX_BYTES} bytes` }, 400);
+    console.warn(`${routeLabel}: refused a body that is missing, unreadable or over the size cap`);
+    return json({ ok: false, error: `body must be JSON of at most ${maxBodyBytes} bytes` }, 400);
   }
   let payload: unknown;
   try {
@@ -277,12 +313,20 @@ async function handleActuate(request: Request, env: Env): Promise<Response> {
     return json({ ok: false, error: "unverified dispatch", reason: verdict.reason }, 401);
   }
 
+  // A narrow route refuses every op outside its own list. This runs before the nonce is spent, so the
+  // platform can still send the same signed job to /actuate.
+  if (allowedOps !== null && !allowedOps.includes(verdict.job.op)) {
+    console.warn(`${routeLabel}: refused op "${verdict.job.op}" (not allowed on this route)`);
+    return json({ ok: false, error: `op "${verdict.job.op}" is not allowed on this route` }, 403);
+  }
+
   // Verified: authentic + fresh + allowlisted op. Now enforce SINGLE-USE via the nonce DO,
   // BEFORE any side effect — the freshness window alone admits replay, so a captured signed
   // job must actuate at most once. Consuming happens only AFTER verification, so an unsigned
   // or invalid request can never spend a nonce or flood the store. Every actuation routes to
   // one singleton instance so nonces are checked against a single, strongly-consistent store
   // (see nonce-store.ts). The freshness-window check above stays in place as defense in depth.
+  // Both routes share this store, so a job redeemed on one route is a replay on the other.
   const nonceStore = env.NONCE_STORE.get(env.NONCE_STORE.idFromName("dirb-nonce"));
   const expiresAtMs = nonceExpiresAtMs(Date.parse(verdict.job.timestamp));
   const nonceOutcome = await nonceStore.consume(verdict.job.nonce, expiresAtMs);
@@ -385,6 +429,10 @@ export default {
     }
     if (method === "POST" && path.startsWith(MEDIA_ROUTE_PREFIX)) {
       const action = path.slice(MEDIA_ROUTE_PREFIX.length);
+      // agency-orchestrator#122: the backup runner's signed route (see MEDIA_BACKUP_ACTUATE_OPS).
+      if (action === MEDIA_BACKUP_ACTUATE_ACTION) {
+        return handleMediaBackupActuate(request, env);
+      }
       if (isMediaSiteAction(action)) {
         return handleMediaSiteRequest(request, env, action);
       }

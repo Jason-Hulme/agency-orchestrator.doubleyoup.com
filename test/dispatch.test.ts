@@ -3478,6 +3478,30 @@ describe("per-op params validation (Worker side — twin of the app's rules)", (
     }
   });
 
+  // agency-orchestrator#122: the cell's stopped-by-default backup VM (dy-backup-<cell>-<n>) is driven by the
+  // same five instance ops as every other node. Their name rule is the Compute Engine grammar, so a
+  // backup name passes like a web or file node name, and a malformed one fails like any other.
+  it("gcp-instance create/get/set-metadata/restart/delete accept a backup node name and refuse malformed names", () => {
+    const backupNames = ["dy-backup-australia-southeast2-1", "dy-backup-syd-1", "dy-backup-cell-7-12"];
+    const malformedNames = ["DY-BACKUP-SYD-1", "dy-backup-syd-1-", "1-dy-backup", "dy_backup_syd_1", "", "a".repeat(64)];
+    const validators: Array<[string, (name: unknown) => { ok: boolean }]> = [
+      ["create", (name) => validateGcpInstanceCreateParams({ ...GCP_INSTANCE_PARAMS, name })],
+      ["get", (name) => validateGcpInstanceGetParams({ ...GCP_INSTANCE_GET_PARAMS, name })],
+      ["set-metadata", (name) => validateGcpInstanceSetMetadataParams({ ...GCP_SET_METADATA_PARAMS, name })],
+      ["restart", (name) => validateGcpInstanceRestartParams({ ...GCP_RESTART_PARAMS, name })],
+      ["delete", (name) => validateGcpInstanceDeleteParams({ ...GCP_INSTANCE_DELETE_PARAMS, name })],
+    ];
+    for (const [label, validate] of validators) {
+      for (const name of backupNames) {
+        expect(validate(name).ok, `${label} accepts ${name}`).toBe(true);
+      }
+      for (const name of malformedNames) {
+        expect(validate(name).ok, `${label} refuses ${JSON.stringify(name)}`).toBe(false);
+      }
+      expect(validate(42).ok, `${label} refuses a number`).toBe(false);
+    }
+  });
+
   it("gcp-instance-restart: accepts valid params and returns ONLY the three known keys", () => {
     expect(validateGcpInstanceRestartParams({ ...GCP_RESTART_PARAMS, extra: "x" })).toEqual({
       ok: true,
