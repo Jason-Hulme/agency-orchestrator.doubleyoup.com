@@ -1431,6 +1431,165 @@ describe("waf-edge-sync: baseline.customHostnames (hub#842)", () => {
   });
 });
 
+describe("waf-edge-sync: baseline.rateLimitExemptHosts (doubleyoup#849)", () => {
+  const PLATFORM_ZONE = "doubleyoup.com";
+  const PORTAL_HOST = "app.doubleyoup.com";
+  const CUSTOM_HOST = "hosting.aireply.ai";
+  const PLATFORM_EXCLUDED = ["agent.doubleyoup.com"];
+  const RATE_LIMIT_ON = {
+    enabled: true,
+    origin: { requests: 600, periodSeconds: 60, mitigationSeconds: 600 },
+    expensive: { requests: 60, periodSeconds: 10, mitigationSeconds: 3600 },
+  };
+
+  /** The acceptance job: both portal hosts skip rate limits, and hosting.aireply.ai is NOT in excludedHosts. */
+  function portalJob(baselineOverrides: Record<string, unknown> = {}): Record<string, unknown> {
+    return {
+      zone: PLATFORM_ZONE,
+      baseline: {
+        enabled: true,
+        excludedHosts: [...PLATFORM_EXCLUDED],
+        agentHosts: [...PLATFORM_EXCLUDED],
+        includeManagedRuleset: false,
+        xmlrpc: "block",
+        probePaths: true,
+        customHostnames: [CUSTOM_HOST],
+        rateLimitExemptHosts: [PORTAL_HOST, CUSTOM_HOST],
+        ...baselineOverrides,
+      },
+      block: [],
+      challenge: [{ key: "ua1", hosts: [], all: true, ips: [], uas: [] }],
+      reservedSlots: 3,
+      retireLegacy: false,
+      rateLimit: RATE_LIMIT_ON,
+    };
+  }
+
+  function validPortalParams(baselineOverrides: Record<string, unknown> = {}): WafEdgeSyncParams {
+    const verdict = validateWafEdgeSyncParams(portalJob(baselineOverrides));
+    if (!verdict.ok) throw new Error(verdict.reason);
+    return verdict.params;
+  }
+
+  function refusalOf(baselineOverrides: Record<string, unknown>): string {
+    const verdict = validateWafEdgeSyncParams(portalJob(baselineOverrides));
+    if (verdict.ok) throw new Error(`accepted: ${JSON.stringify(baselineOverrides)}`);
+    return verdict.reason;
+  }
+
+  /** Runs the job on a fresh fake zone; returns every written rule expression by description. */
+  async function expressionsAfterSync(params: WafEdgeSyncParams): Promise<Map<string, string>> {
+    const fake = new FakeCloudflare(null).install();
+    const result = await actuateWafEdgeSync(params, envWithToken());
+    if (!result.ok) throw new Error(`${result.code}: ${result.detail}`);
+    expect(result.rateLimit).toMatchObject({ ok: true });
+    const expressions = new Map<string, string>();
+    for (const rule of [...(fake.customRules ?? []), ...(fake.rateLimitRules ?? [])]) {
+      expressions.set(rule.description ?? "", rule.expression ?? "");
+    }
+    vi.restoreAllMocks();
+    return expressions;
+  }
+
+  it("accepts the acceptance job and returns a fresh array", () => {
+    const rateLimitExemptHosts = [PORTAL_HOST, CUSTOM_HOST];
+    const verdict = validateWafEdgeSyncParams(portalJob({ rateLimitExemptHosts }));
+    if (!verdict.ok) throw new Error(verdict.reason);
+    expect(verdict.params.baseline.rateLimitExemptHosts).toEqual([PORTAL_HOST, CUSTOM_HOST]);
+    expect(verdict.params.baseline.rateLimitExemptHosts).not.toBe(rateLimitExemptHosts);
+    expect(verdict.params.baseline.excludedHosts).toEqual(PLATFORM_EXCLUDED);
+  });
+
+  it("a job without the key has no key and the same params as before", () => {
+    const verdict = validateWafEdgeSyncParams(rawParams());
+    if (!verdict.ok) throw new Error(verdict.reason);
+    expect(verdict.params.baseline).not.toHaveProperty("rateLimitExemptHosts");
+  });
+
+  it("refuses every bad list with a clear reason", () => {
+    const refusals: Array<{ baseline: Record<string, unknown>; reason: RegExp }> = [
+      { baseline: { rateLimitExemptHosts: [] }, reason: /rateLimitExemptHosts, when present, must be an array of 1-10/ },
+      { baseline: { rateLimitExemptHosts: PORTAL_HOST }, reason: /rateLimitExemptHosts, when present, must be an array of 1-10/ },
+      { baseline: { rateLimitExemptHosts: [CUSTOM_HOST, PORTAL_HOST] }, reason: /rateLimitExemptHosts must be strictly ascending/ },
+      { baseline: { rateLimitExemptHosts: [PORTAL_HOST, PORTAL_HOST, CUSTOM_HOST] }, reason: /rateLimitExemptHosts must be strictly ascending/ },
+      { baseline: { rateLimitExemptHosts: [PORTAL_HOST.toUpperCase(), CUSTOM_HOST] }, reason: /rateLimitExemptHosts\[0\] must be a lowercase hostname/ },
+      { baseline: { rateLimitExemptHosts: [5, CUSTOM_HOST] }, reason: /rateLimitExemptHosts\[0\] must be a lowercase hostname/ },
+      {
+        baseline: { rateLimitExemptHosts: [PORTAL_HOST, CUSTOM_HOST, "other.example.org"] },
+        reason: /rateLimitExemptHosts\[2\] "other\.example\.org" is not the zone apex or inside the zone doubleyoup\.com, and baseline\.customHostnames does not list it/,
+      },
+      {
+        baseline: { rateLimitExemptHosts: ["agent.doubleyoup.com", CUSTOM_HOST] },
+        reason: /rateLimitExemptHosts\[0\] "agent\.doubleyoup\.com" is in baseline\.excludedHosts/,
+      },
+      {
+        baseline: { rateLimitExemptHosts: [PORTAL_HOST] },
+        reason: /customHostnames entry "hosting\.aireply\.ai" must also be in baseline\.excludedHosts or baseline\.rateLimitExemptHosts/,
+      },
+    ];
+    for (const refusal of refusals) {
+      expect(refusalOf(refusal.baseline), JSON.stringify(refusal.baseline)).toMatch(refusal.reason);
+    }
+
+    const eleven = Array.from({ length: 11 }, (_unused, index) => `h${String(index).padStart(2, "0")}.doubleyoup.com`);
+    expect(refusalOf({ customHostnames: undefined, rateLimitExemptHosts: eleven })).toMatch(/array of 1-10/);
+    const ten = eleven.slice(0, 10);
+    expect(validateWafEdgeSyncParams(portalJob({ customHostnames: undefined, rateLimitExemptHosts: ten })).ok).toBe(true);
+  });
+
+  it("the zone apex is accepted, and waf-rule-upsert does not accept the key", () => {
+    expect(validateWafEdgeSyncParams(portalJob({ customHostnames: undefined, rateLimitExemptHosts: [PLATFORM_ZONE] })).ok).toBe(true);
+    const upsert = validateWafRuleUpsertParams({
+      zone: PLATFORM_ZONE,
+      excludedHosts: PLATFORM_EXCLUDED,
+      agentHosts: PLATFORM_EXCLUDED,
+      includeManagedRuleset: false,
+      rateLimitExemptHosts: [PORTAL_HOST],
+    });
+    expect(upsert.ok).toBe(false);
+    if (upsert.ok) return;
+    expect(upsert.reason).toMatch(/unknown param "rateLimitExemptHosts"/);
+  });
+
+  it("actuation: the rate-limit and probe-path rules skip both hosts; geo and challenge rules still cover them", async () => {
+    const withKey = await expressionsAfterSync(validPortalParams());
+    const withoutKey = await expressionsAfterSync(
+      validPortalParams({ customHostnames: undefined, rateLimitExemptHosts: undefined }),
+    );
+    const exemptHostSet = `{"agent.doubleyoup.com" "${PORTAL_HOST}" "${CUSTOM_HOST}"}`;
+    const excludedHostSet = '{"agent.doubleyoup.com"}';
+
+    const exemptRuleDescriptions = [RATE_LIMIT_ORIGIN_DESCRIPTION, RATE_LIMIT_EXPENSIVE_DESCRIPTION, WAF_PROBE_PATHS_DESCRIPTION];
+    for (const description of exemptRuleDescriptions) {
+      expect(withKey.get(description), description).toContain(`http.host in ${exemptHostSet}`);
+      expect(withoutKey.get(description), description).toContain(`http.host in ${excludedHostSet}`);
+      expect(withoutKey.get(description), description).not.toContain(PORTAL_HOST);
+    }
+
+    // Every other rule (geo, block, challenge) is byte-identical with and without the key.
+    expect([...withKey.keys()].sort()).toEqual([...withoutKey.keys()].sort());
+    for (const [description, expression] of withKey) {
+      if (exemptRuleDescriptions.includes(description)) continue;
+      expect(expression, description).toBe(withoutKey.get(description));
+      expect(expression, description).not.toContain(PORTAL_HOST);
+      expect(expression, description).not.toContain(CUSTOM_HOST);
+    }
+    expect(withKey.get(WAF_FRONTEND_GEO_DESCRIPTION)).toContain(`not (http.host in ${excludedHostSet})`);
+    expect(withKey.get("doubleyoup-edge-challenge:1")).toBe(`(not http.host in ${excludedHostSet} and ${STATIC_EXEMPTION})`);
+  });
+
+  it("actuation: a job without the key renders today's rate-limit and probe-path text", async () => {
+    const expressions = await expressionsAfterSync(validParams({ baseline: { ...(rawParams().baseline as object), probePaths: true }, rateLimit: RATE_LIMIT_ON }));
+    const probe = buildProbePathsRule(EXCLUDED_HOSTS, true);
+    if (!probe.ok) throw new Error(probe.reason);
+    expect(expressions.get(WAF_PROBE_PATHS_DESCRIPTION)).toBe(probe.rule.expression);
+    const rateLimit = buildRateLimitRules({ zone: ZONE, planLegacyId: "pro", excludedHosts: EXCLUDED_HOSTS, ...RATE_LIMIT_ON });
+    if (!rateLimit.ok) throw new Error(rateLimit.reason);
+    expect(expressions.get(RATE_LIMIT_ORIGIN_DESCRIPTION)).toBe(rateLimit.origin.expression);
+    expect(expressions.get(RATE_LIMIT_EXPENSIVE_DESCRIPTION)).toBe(rateLimit.expensive.expression);
+  });
+});
+
 // ── query and country matchers (hub#737) ──────────────────────────────────────────────
 
 describe("waf-edge-sync: queries and countriesNotIn (hub#737)", () => {

@@ -791,10 +791,19 @@ export interface WafEdgeSyncBaseline {
   probePaths?: true;
   /**
    * hub#842: 1..10 custom hostnames of the zone (Cloudflare for SaaS), strictly ascending in code-unit
-   * order. Each lies OUTSIDE the zone and is also in excludedHosts. This list is the only way an
-   * excludedHosts entry may lie outside the zone. Present only when the job carries the key.
+   * order. Each lies OUTSIDE the zone and is also in excludedHosts or in rateLimitExemptHosts
+   * (doubleyoup#849). This list is the only way an excludedHosts or rateLimitExemptHosts entry may lie
+   * outside the zone. Present only when the job carries the key.
    */
   customHostnames?: string[];
+  /**
+   * doubleyoup#849: 1..10 extra hosts that ONLY the two rate-limit rules and the probe-path rule skip,
+   * strictly ascending in code-unit order. The geo, block and challenge rules keep reading
+   * excludedHosts alone, so these hosts stay under the geo challenge (the portal hosts on the platform
+   * zone). Each is in the zone or in customHostnames, and never in excludedHosts. Present only when the
+   * job carries the key.
+   */
+  rateLimitExemptHosts?: string[];
 }
 
 /** One ban-like entry of the `block` list. `hosts: []` = the whole zone except excludedHosts. */
@@ -893,6 +902,7 @@ const WAF_EDGE_SYNC_BASELINE_KEYS: readonly string[] = [
   "frontendGeoExemptions",
   "probePaths",
   "customHostnames",
+  "rateLimitExemptHosts",
 ];
 const WAF_EDGE_SYNC_BLOCK_ENTRY_KEYS: readonly string[] = ["key", "hosts", "ips", "uas", "queries", "countriesNotIn"];
 const WAF_EDGE_SYNC_CHALLENGE_ENTRY_KEYS: readonly string[] = ["key", "hosts", "all", "ips", "uas", "queries", "countriesNotIn"];
@@ -1615,8 +1625,8 @@ const WAF_CUSTOM_HOSTNAMES_MAX = 10;
 /**
  * The optional `baseline.customHostnames` key (hub#842). Absent => `hostnames: undefined`. Present =>
  * 1..10 lowercase hostnames, each NOT the zone apex and NOT inside the zone, strictly ascending in
- * code-unit order (which also refuses a duplicate). The check that each is in excludedHosts runs after
- * excludedHosts is cleaned. Returns a FRESH array.
+ * code-unit order (which also refuses a duplicate). The check that each is in excludedHosts or in
+ * rateLimitExemptHosts runs after both are cleaned. Returns a FRESH array.
  */
 function cleanWafCustomHostnames(
   value: unknown,
@@ -1655,6 +1665,62 @@ function cleanWafCustomHostnames(
     hostnames.push(entry);
   }
   return { ok: true, hostnames };
+}
+
+const WAF_RATE_LIMIT_EXEMPT_HOSTS_MAX = 10;
+
+/**
+ * The optional `baseline.rateLimitExemptHosts` key (doubleyoup#849). Absent => `hosts: undefined`.
+ * Present => 1..10 lowercase hostnames, strictly ascending in code-unit order (which also refuses a
+ * duplicate). Each is the zone apex, inside the zone, or listed in `customHostnames`. An entry already
+ * in `excludedHosts` is refused: every rule skips it already, and one canonical form keeps one job per
+ * meaning. Returns a FRESH array.
+ */
+function cleanWafRateLimitExemptHosts(
+  value: unknown,
+  zone: string,
+  excludedHosts: readonly string[],
+  customHostnames: readonly string[],
+): { ok: true; hosts: string[] | undefined } | { ok: false; reason: string } {
+  if (value === undefined) {
+    return { ok: true, hosts: undefined };
+  }
+  // An empty list is refused, not read as "none": app leaves the key out when it has none.
+  if (!Array.isArray(value) || value.length === 0 || value.length > WAF_RATE_LIMIT_EXEMPT_HOSTS_MAX) {
+    return {
+      ok: false,
+      reason: `baseline.rateLimitExemptHosts, when present, must be an array of 1-${WAF_RATE_LIMIT_EXEMPT_HOSTS_MAX} lowercase hostnames (leave the key out for none)`,
+    };
+  }
+  const hosts: string[] = [];
+  for (let index = 0; index < value.length; index += 1) {
+    const entry: unknown = value[index];
+    if (typeof entry !== "string" || entry.length > DNS_NAME_MAX_LENGTH || !DNS_ZONE_RE.test(entry)) {
+      return { ok: false, reason: `baseline.rateLimitExemptHosts[${index}] must be a lowercase hostname` };
+    }
+    const insideZone = entry === zone || entry.endsWith(`.${zone}`);
+    if (!insideZone && !customHostnames.includes(entry)) {
+      return {
+        ok: false,
+        reason: `baseline.rateLimitExemptHosts[${index}] "${entry}" is not the zone apex or inside the zone ${zone}, and baseline.customHostnames does not list it`,
+      };
+    }
+    if (excludedHosts.includes(entry)) {
+      return {
+        ok: false,
+        reason: `baseline.rateLimitExemptHosts[${index}] "${entry}" is in baseline.excludedHosts, which every rule skips already`,
+      };
+    }
+    const previous = hosts[hosts.length - 1];
+    if (previous !== undefined && previous >= entry) {
+      return {
+        ok: false,
+        reason: `baseline.rateLimitExemptHosts must be strictly ascending in code-unit order, with no duplicate (at baseline.rateLimitExemptHosts[${index}])`,
+      };
+    }
+    hosts.push(entry);
+  }
+  return { ok: true, hosts };
 }
 
 export function validateWafEdgeSyncParams(raw: unknown): ParamsVerdict<WafEdgeSyncParams> {
@@ -1698,11 +1764,25 @@ export function validateWafEdgeSyncParams(raw: unknown): ParamsVerdict<WafEdgeSy
   if (!excluded.ok) {
     return excluded;
   }
+  const rateLimitExempt = cleanWafRateLimitExemptHosts(
+    baseline.rateLimitExemptHosts,
+    zone,
+    excluded.hosts,
+    customHostnameList,
+  );
+  if (!rateLimitExempt.ok) {
+    return rateLimitExempt;
+  }
+  // doubleyoup#849: a custom hostname may be listed only to skip the rate-limit and probe-path rules,
+  // so it keeps the geo challenge (hosting.aireply.ai on the platform zone).
+  const rateLimitExemptList = rateLimitExempt.hosts ?? [];
   for (const customHostname of customHostnameList) {
-    if (!excluded.hosts.includes(customHostname)) {
+    const inExcludedHosts = excluded.hosts.includes(customHostname);
+    const inRateLimitExemptHosts = rateLimitExemptList.includes(customHostname);
+    if (!inExcludedHosts && !inRateLimitExemptHosts) {
       return {
         ok: false,
-        reason: `baseline.customHostnames entry "${customHostname}" must also be in baseline.excludedHosts`,
+        reason: `baseline.customHostnames entry "${customHostname}" must also be in baseline.excludedHosts or baseline.rateLimitExemptHosts`,
       };
     }
   }
@@ -1806,6 +1886,10 @@ export function validateWafEdgeSyncParams(raw: unknown): ParamsVerdict<WafEdgeSy
   // Only a present list rides along, as a fresh array, so a job without the key validates as before.
   if (customHostnames.hostnames !== undefined) {
     cleanBaseline.customHostnames = [...customHostnames.hostnames];
+  }
+  // Only a present list rides along, as a fresh array, so a job without the key validates as before.
+  if (rateLimitExempt.hosts !== undefined) {
+    cleanBaseline.rateLimitExemptHosts = [...rateLimitExempt.hosts];
   }
   const cleanParams: WafEdgeSyncParams = {
     zone,
