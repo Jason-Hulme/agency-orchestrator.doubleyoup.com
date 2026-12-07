@@ -43,6 +43,9 @@ export const DISPATCH_OPS = [
   // doubleyoup#277: read the records at one name (the app's preview diff and post-change check).
   "dns-record-get",
   "zone-cache-stats",
+  // agency-orchestrator#131 (doubleyoup#903): read-only — one Cloudflare GraphQL Analytics query, scope-checked
+  // against the zones, hosts and time window that the signed job names.
+  "cf-graphql-read",
   "cache-purge",
   "cache-rule-upsert",
   "waf-rule-upsert",

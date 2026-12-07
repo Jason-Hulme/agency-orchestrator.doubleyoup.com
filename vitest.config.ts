@@ -61,6 +61,7 @@ export default defineConfig({
             "test/enroll-host-installer.test.ts",
             "test/provision-ssh-keys.test.ts",
             "test/ip-lock.test.ts",
+            "test/cf-graphql-read.test.ts",
           ],
         },
       },
