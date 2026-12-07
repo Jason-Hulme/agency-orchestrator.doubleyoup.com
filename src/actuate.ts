@@ -3206,6 +3206,20 @@ export async function actuateWafEdgeSync(
   return result;
 }
 
+/**
+ * The hosts the two rate-limit rules and the probe-path rule skip (doubleyoup#849): excludedHosts plus
+ * the optional rateLimitExemptHosts. The geo, block and challenge rules read excludedHosts alone, so a
+ * portal host can skip rate limiting and stay under the geo challenge. Without the key this returns
+ * excludedHosts itself, so the rule expressions are byte-identical to the ones before the key existed.
+ * Both builders sort and de-duplicate the set, so the order here does not change the bytes.
+ */
+function rateLimitAndProbeExcludedHosts(baseline: WafEdgeSyncParams["baseline"]): readonly string[] {
+  if (baseline.rateLimitExemptHosts === undefined) {
+    return baseline.excludedHosts;
+  }
+  return [...baseline.excludedHosts, ...baseline.rateLimitExemptHosts];
+}
+
 /** The run, holding the zone's lease: the custom rules, then the rate-limit rules (which always run). */
 async function syncEdgeZone(params: WafEdgeSyncParams, token: string, budget: EdgeSyncRunBudget): Promise<WafEdgeSyncResult> {
   const zoneName = params.zone;
@@ -3239,7 +3253,7 @@ async function syncEdgeZone(params: WafEdgeSyncParams, token: string, budget: Ed
     zonePath,
     zoneName,
     planLegacyId: zone.planLegacyId,
-    excludedHosts: params.baseline.excludedHosts,
+    excludedHosts: rateLimitAndProbeExcludedHosts(params.baseline),
     rateLimit: params.rateLimit,
     customOutcome,
     budget,
@@ -3285,7 +3299,7 @@ async function syncCustomRules(
   // baseline is on. Off, it is written only over an existing copy (disabled in place, A2), so a zone
   // that never had the switch on gets no extra rule and its cap maths stay as before.
   const probePathsEnabled = params.baseline.enabled && params.baseline.probePaths === true;
-  const builtProbePaths = buildProbePathsRule(params.baseline.excludedHosts, probePathsEnabled);
+  const builtProbePaths = buildProbePathsRule(rateLimitAndProbeExcludedHosts(params.baseline), probePathsEnabled);
   // Switched on, an over-long rule is refused here, before any read. Switched off, it matters only when
   // the zone holds a copy to disable; that is checked once the rules are read (still before any write).
   if (!builtProbePaths.ok && probePathsEnabled) {
