@@ -879,6 +879,24 @@ export interface WafEdgeSyncParams {
    * when the job carries the key; a job without it builds the same rules as before.
    */
   platformCheckIps?: string[];
+  /**
+   * agency-orchestrator#132: the FULL contents of the two account IP lists the app owns. Present =>
+   * the run reconciles each named list to exactly these items (add missing, remove extra). A list key
+   * left out, or the whole field left out (an older job), leaves that list alone: it is never emptied
+   * by omission. An empty array empties the list.
+   */
+  lists?: WafEdgeSyncLists;
+  /**
+   * D10: the id of the agency's own-infra skip rule in the zone custom ruleset. When it names a
+   * `skip` rule there, the list rules go directly after it. Absent => the default position.
+   */
+  ownInfraSkipRuleId?: string;
+}
+
+/** agency-orchestrator#132: the two app-owned IP lists. Each value is the list's full item set. */
+export interface WafEdgeSyncLists {
+  block?: string[];
+  challenge?: string[];
 }
 
 const WAF_EDGE_SYNC_KEYS: readonly string[] = [
@@ -890,7 +908,15 @@ const WAF_EDGE_SYNC_KEYS: readonly string[] = [
   "retireLegacy",
   "rateLimit",
   "platformCheckIps",
+  "lists",
+  "ownInfraSkipRuleId",
 ];
+// Only two app lists exist: a third key is refused (agency-orchestrator#132).
+const WAF_EDGE_SYNC_LIST_KEYS: readonly string[] = ["block", "challenge"];
+// Cloudflare's per-account item cap on Pro is 10,000 across ALL lists, so a job can never need more.
+export const WAF_EDGE_SYNC_LIST_ITEMS_MAX = 10000;
+// A Cloudflare rule id: hex today; letters, digits, '-' and '_' accepted so a format change does not refuse jobs.
+const WAF_EDGE_SYNC_RULE_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const WAF_EDGE_SYNC_RATE_LIMIT_KEYS: readonly string[] = ["enabled", "origin", "expensive"];
 const WAF_EDGE_SYNC_RATE_LIMIT_THRESHOLD_KEYS: readonly string[] = ["requests", "periodSeconds", "mitigationSeconds"];
 const WAF_EDGE_SYNC_BASELINE_KEYS: readonly string[] = [
@@ -1293,6 +1319,63 @@ function cleanPlatformCheckIps(value: unknown): { ok: true; ips: string[] | unde
     ips.push(ip);
   }
   return { ok: true, ips };
+}
+
+/**
+ * The optional `lists` key (agency-orchestrator#132). Absent => undefined. Present => an object with
+ * only `block` and/or `challenge`, each an array of canonical ban IP values (canonicalEdgeIpReason),
+ * strictly ascending in code-unit order (no duplicate), at most WAF_EDGE_SYNC_LIST_ITEMS_MAX items
+ * across both. An empty array is allowed: it empties that list. Returns FRESH arrays.
+ */
+function cleanEdgeLists(value: unknown): { ok: true; lists: WafEdgeSyncLists | undefined } | { ok: false; reason: string } {
+  if (value === undefined) {
+    return { ok: true, lists: undefined };
+  }
+  if (!isPlainObject(value)) {
+    return { ok: false, reason: "lists, when present, must be a JSON object with block and/or challenge" };
+  }
+  const unknownListKey = unknownKeyReason(value, WAF_EDGE_SYNC_LIST_KEYS, "lists");
+  if (unknownListKey !== null) {
+    return { ok: false, reason: unknownListKey };
+  }
+  const lists: WafEdgeSyncLists = {};
+  let totalItems = 0;
+  for (const listKey of WAF_EDGE_SYNC_LIST_KEYS) {
+    const items: unknown = value[listKey];
+    if (items === undefined) {
+      continue;
+    }
+    if (!Array.isArray(items)) {
+      return { ok: false, reason: `lists.${listKey} must be an array of IPs` };
+    }
+    totalItems += items.length;
+    if (totalItems > WAF_EDGE_SYNC_LIST_ITEMS_MAX) {
+      return { ok: false, reason: `lists may hold at most ${WAF_EDGE_SYNC_LIST_ITEMS_MAX} IPs across both lists` };
+    }
+    const cleanItems: string[] = [];
+    for (let index = 0; index < items.length; index += 1) {
+      const entry: unknown = items[index];
+      const reason = canonicalEdgeIpReason(entry);
+      if (reason !== null) {
+        return { ok: false, reason: `lists.${listKey}[${index}]: ${reason}` };
+      }
+      const ip = entry as string;
+      const previous = cleanItems[cleanItems.length - 1];
+      if (previous !== undefined && previous >= ip) {
+        return {
+          ok: false,
+          reason: `lists.${listKey} must be strictly ascending in code-unit order, with no duplicate (at lists.${listKey}[${index}])`,
+        };
+      }
+      cleanItems.push(ip);
+    }
+    if (listKey === "block") {
+      lists.block = cleanItems;
+    } else {
+      lists.challenge = cleanItems;
+    }
+  }
+  return { ok: true, lists };
 }
 
 /**
@@ -1731,7 +1814,7 @@ export function validateWafEdgeSyncParams(raw: unknown): ParamsVerdict<WafEdgeSy
   if (unknownTopKey !== null) {
     return { ok: false, reason: unknownTopKey };
   }
-  const { zone, baseline, block, challenge, reservedSlots, retireLegacy, rateLimit, platformCheckIps } = raw;
+  const { zone, baseline, block, challenge, reservedSlots, retireLegacy, rateLimit, platformCheckIps, lists, ownInfraSkipRuleId } = raw;
 
   if (typeof zone !== "string" || zone.length > DNS_NAME_MAX_LENGTH || !DNS_ZONE_RE.test(zone)) {
     return { ok: false, reason: "zone must be a lowercase DNS zone name (e.g. example.com)" };
@@ -1851,6 +1934,15 @@ export function validateWafEdgeSyncParams(raw: unknown): ParamsVerdict<WafEdgeSy
   if (!platformCheckIpsVerdict.ok) {
     return platformCheckIpsVerdict;
   }
+  const listsVerdict = cleanEdgeLists(lists);
+  if (!listsVerdict.ok) {
+    return listsVerdict;
+  }
+  if (ownInfraSkipRuleId !== undefined) {
+    if (typeof ownInfraSkipRuleId !== "string" || !WAF_EDGE_SYNC_RULE_ID_RE.test(ownInfraSkipRuleId)) {
+      return { ok: false, reason: "ownInfraSkipRuleId, when present, must be a Cloudflare rule id (1-64 letters, digits, - or _)" };
+    }
+  }
 
   // FRESH objects holding only the known keys, so nothing extra can ride along into the actuator.
   const blockEntries: WafEdgeSyncBlockEntry[] = [];
@@ -1903,6 +1995,13 @@ export function validateWafEdgeSyncParams(raw: unknown): ParamsVerdict<WafEdgeSy
   // Only a present list rides along, so a job without the key validates to the same params as before.
   if (platformCheckIpsVerdict.ips !== undefined) {
     cleanParams.platformCheckIps = platformCheckIpsVerdict.ips;
+  }
+  // Only present keys ride along, so an older job validates to the same params as before.
+  if (listsVerdict.lists !== undefined) {
+    cleanParams.lists = listsVerdict.lists;
+  }
+  if (typeof ownInfraSkipRuleId === "string") {
+    cleanParams.ownInfraSkipRuleId = ownInfraSkipRuleId;
   }
   return { ok: true, params: cleanParams };
 }
