@@ -155,14 +155,14 @@ function signedJob(op: string, params: unknown, nonce = freshNonce()): DispatchJ
   } as DispatchJob;
 }
 
-async function actuateRequest(job: DispatchJob, ip: string | null = PLATFORM_IP): Promise<Request> {
+async function actuateRequest(job: DispatchJob, ip: string | null = PLATFORM_IP, path = "/actuate"): Promise<Request> {
   const canonical = new TextEncoder().encode(canonicalizeDispatchJob(job));
   const signature = new Uint8Array(await crypto.subtle.sign({ name: "Ed25519" }, privateKey, canonical));
   const headers = new Headers({ "content-type": "application/json" });
   if (ip !== null) {
     headers.set("CF-Connecting-IP", ip);
   }
-  return new Request("https://worker.example.test/actuate", {
+  return new Request(`https://worker.example.test${path}`, {
     method: "POST",
     headers,
     body: JSON.stringify({ job, signature: bytesToBase64(signature) }),
@@ -258,6 +258,7 @@ describe("ip-lock routes", () => {
     expect(ipLockListsForRoute("/")).toEqual(["admin"]);
     expect(ipLockListsForRoute(ENROLL_HOST_PATH)).toEqual(["admin"]);
     expect(ipLockListsForRoute("/media/site-123/upload")).toEqual(["cell", "platform"]);
+    expect(ipLockListsForRoute("/media/backup-actuate")).toEqual(["cell", "platform"]);
     expect(ipLockListsForRoute("/nope")).toBeNull();
   });
 
@@ -709,5 +710,169 @@ describe("ip-lock ops through /actuate", () => {
       expect(response.status).toBe(400);
       expect(fetchSpy).not.toHaveBeenCalled();
     });
+  });
+});
+
+// ── agency-orchestrator#122: the backup runner's route ──────────────────────────────────────────
+
+describe("/media/backup-actuate (the cell backup runner)", () => {
+  const BACKUP_ROUTE = "/media/backup-actuate";
+  const GOOGLE_TOKEN = "ya29.drive-token-for-the-runner";
+
+  function cellKv(): MemoryKv {
+    const kv = new MemoryKv();
+    kv.values.set(CELL_IPS_KV_KEY, JSON.stringify({ ips: [CELL_IP], version: 1, updatedAt: "2026-12-01T00:00:00.000Z" }));
+    return kv;
+  }
+
+  /** Answers Google's token endpoint; any other outbound call is recorded and fails the test. */
+  function mockGoogleToken(): string[] {
+    const otherUrls: string[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      let url: string;
+      if (typeof input === "string") {
+        url = input;
+      } else if (input instanceof URL) {
+        url = input.toString();
+      } else {
+        url = input.url;
+      }
+      if (url === "https://oauth2.googleapis.com/token") {
+        return new Response(JSON.stringify({ access_token: GOOGLE_TOKEN, expires_in: 3600, token_type: "Bearer" }));
+      }
+      otherUrls.push(url);
+      throw new Error(`unexpected fetch ${url}`);
+    });
+    return otherUrls;
+  }
+
+  it("enforce: a cell IP redeems a signed media-backup-drive-token job", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const otherUrls = mockGoogleToken();
+    const env = envWith({ IP_LOCK: cellKv().asBinding(), GCP_SERVICE_ACCOUNT_KEY: serviceAccountKey });
+
+    const response = await worker.fetch(await actuateRequest(signedJob("media-backup-drive-token", {}), CELL_IP, BACKUP_ROUTE), env);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ ok: true, op: "media-backup-drive-token", accessToken: GOOGLE_TOKEN });
+    expect(otherUrls).toEqual([]);
+  });
+
+  it("enforce: media-backup-read-credential is allowed on the route (its params are validated as on /actuate)", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const env = envWith({ IP_LOCK: cellKv().asBinding() });
+    // A bucket that is not a media bucket: the job got past the op check and failed only on its params.
+    const response = await worker.fetch(
+      await actuateRequest(
+        signedJob("media-backup-read-credential", { bucket: "not-media", prefixes: ["trash/"], ttlSeconds: 600 }),
+        CELL_IP,
+        BACKUP_ROUTE,
+      ),
+      env,
+    );
+    expect(response.status).toBe(400);
+    expect(((await response.json()) as { error: string }).error).toBe("invalid params");
+  });
+
+  it("enforce: a cell IP still cannot reach /actuate, even with a job the backup route would run", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const env = envWith({ IP_LOCK: cellKv().asBinding(), GCP_SERVICE_ACCOUNT_KEY: serviceAccountKey });
+    const response = await worker.fetch(await actuateRequest(signedJob("media-backup-drive-token", {}), CELL_IP), env);
+    expect(await isBareLockRefusal(response)).toBe(true);
+  });
+
+  it("enforce: an IP on no list gets the bare lock 404 and nothing runs", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const otherUrls = mockGoogleToken();
+    const env = envWith({ IP_LOCK: cellKv().asBinding(), GCP_SERVICE_ACCOUNT_KEY: serviceAccountKey });
+    for (const ip of [STRANGER_IP, ADMIN_IP]) {
+      const response = await worker.fetch(await actuateRequest(signedJob("media-backup-drive-token", {}), ip, BACKUP_ROUTE), env);
+      expect(await isBareLockRefusal(response)).toBe(true);
+    }
+    expect(vi.mocked(globalThis.fetch)).not.toHaveBeenCalled();
+    expect(otherUrls).toEqual([]);
+  });
+
+  it("refuses every other signed op with 403 and runs nothing, and leaves its nonce unspent", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const kv = cellKv();
+    const env = envWith({ IP_LOCK: kv.asBinding() });
+    const job = signedJob("ip-lock-cell-ips-set", { ips: [STRANGER_IP], version: 9 });
+
+    const response = await worker.fetch(await actuateRequest(job, CELL_IP, BACKUP_ROUTE), env);
+    expect(response.status).toBe(403);
+    expect(((await response.json()) as { error: string }).error).toMatch(/not allowed on this route/);
+    expect(kv.putCount).toBe(0);
+
+    for (const op of ["gcp-instance-restart", "ip-lock-state", "media-bulk-credential", "dns-record-upsert"]) {
+      const other = await worker.fetch(await actuateRequest(signedJob(op, {}), CELL_IP, BACKUP_ROUTE), env);
+      expect(other.status).toBe(403);
+    }
+
+    // The refused job's nonce was not spent: the platform can still run it through /actuate.
+    const fromPlatform = await worker.fetch(await actuateRequest(job, PLATFORM_IP), env);
+    expect(fromPlatform.status).toBe(200);
+    expect(kv.putCount).toBe(1);
+  });
+
+  it("refuses an unsigned or wrongly signed job with 401", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const env = envWith({ IP_LOCK: cellKv().asBinding(), GCP_SERVICE_ACCOUNT_KEY: serviceAccountKey });
+    const job = signedJob("media-backup-drive-token", {});
+
+    const unsigned = await worker.fetch(
+      new Request(`https://worker.example.test${BACKUP_ROUTE}`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "CF-Connecting-IP": CELL_IP },
+        body: JSON.stringify({ job }),
+      }),
+      env,
+    );
+    expect(unsigned.status).toBe(401);
+
+    // A real signature over a different job does not verify for this one.
+    const signedOther = await actuateRequest(signedJob("media-backup-drive-token", {}), CELL_IP, BACKUP_ROUTE);
+    const { signature } = (await signedOther.json()) as { signature: string };
+    const wronglySigned = await worker.fetch(
+      new Request(`https://worker.example.test${BACKUP_ROUTE}`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "CF-Connecting-IP": CELL_IP },
+        body: JSON.stringify({ job, signature }),
+      }),
+      env,
+    );
+    expect(wronglySigned.status).toBe(401);
+    expect(((await wronglySigned.json()) as { error: string }).error).toBe("unverified dispatch");
+  });
+
+  it("refuses a replayed job, also one first redeemed on /actuate", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    mockGoogleToken();
+    const env = envWith({ IP_LOCK: cellKv().asBinding(), GCP_SERVICE_ACCOUNT_KEY: serviceAccountKey });
+    const job = signedJob("media-backup-drive-token", {});
+
+    const first = await worker.fetch(await actuateRequest(job, CELL_IP, BACKUP_ROUTE), env);
+    expect(first.status).toBe(200);
+    const replay = await worker.fetch(await actuateRequest(job, CELL_IP, BACKUP_ROUTE), env);
+    expect(replay.status).toBe(401);
+    expect(((await replay.json()) as { reason: string }).reason).toBe("replay");
+
+    const otherJob = signedJob("media-backup-drive-token", {});
+    expect((await worker.fetch(await actuateRequest(otherJob, PLATFORM_IP), env)).status).toBe(200);
+    const crossRoute = await worker.fetch(await actuateRequest(otherJob, CELL_IP, BACKUP_ROUTE), env);
+    expect(crossRoute.status).toBe(401);
+  });
+
+  it("refuses a body over its small size cap before any signature check", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const env = envWith({ IP_LOCK: cellKv().asBinding() });
+    const response = await worker.fetch(
+      new Request(`https://worker.example.test${BACKUP_ROUTE}`, {
+        method: "POST",
+        headers: { "content-type": "application/json", "CF-Connecting-IP": CELL_IP },
+        body: "x".repeat(20 * 1024),
+      }),
+      env,
+    );
+    expect(response.status).toBe(400);
   });
 });

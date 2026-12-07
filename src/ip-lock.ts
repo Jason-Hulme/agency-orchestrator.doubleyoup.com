@@ -418,7 +418,10 @@ async function cellIpList(env: Env): Promise<IpNetwork[]> {
 
 // ── routes ──────────────────────────────────────────────────────────────────────────────────────
 
-/** The prefix of the site-facing media routes (src/media-site-api.ts). */
+/**
+ * The prefix of the site-facing media routes (src/media-site-api.ts) and of the backup runner's signed
+ * route /media/backup-actuate (agency-orchestrator#122, src/index.ts).
+ */
 export const MEDIA_ROUTE_PREFIX = "/media/";
 
 /**
@@ -429,6 +432,9 @@ export const MEDIA_ROUTE_PREFIX = "/media/";
  * /validate, /whoami and /complete accept the admin list as well as the platform list: the app calls
  * them from the platform, and the setup page's "Check my setup" button calls /validate from the
  * agency admin's browser.
+ *
+ * /media/* takes the cell list: the sites and the cell's backup runner call it from the cell's own egress
+ * IPs. /actuate never takes the cell list; the runner's two signed ops go through /media/backup-actuate.
  */
 export function ipLockListsForRoute(path: string): IpLockListName[] | null {
   if (path === "/actuate" || path === "/health") {

@@ -187,6 +187,7 @@ npm run deploy
 | `POST /complete` | needs proof. If all green, call our app's onboarding-complete route; returns `{ok, validation, callback}`. Refuses with 409 while `ALLOWED_ADMIN_IPS` is empty |
 | `POST /actuate` | runs one signed Direction-B job (ed25519 signature and a single-use nonce). Only the platform calls it |
 | `POST /media/sign-put`, `/media/replace`, `/media/delete`, `/media/rename`, `/media/list` | hub#222: the site-facing media API. Only a site's mu-plugin calls it, with its own credential (see [Media soft delete](#media-soft-delete)) |
+| `POST /media/backup-actuate` | agency-orchestrator#122: the cell's backup runner redeems a signed `media-backup-read-credential` or `media-backup-drive-token` job (see [Backup runner route](#backup-runner-route)) |
 
 > `POST /complete` re-validates and calls our app's `onboarding-complete` route
 > (now live). It stays resilient — if that callback is ever unreachable it still
@@ -235,6 +236,26 @@ The platform uses three signed ops for the lock:
   version and update time. It never returns an admin IP.
 - `gcp-router-nat-ips-get` `{project, region, routerName}`: the egress IPs of the
   cell's Cloud NAT (`routers.getRouterStatus`), read with your service account.
+
+## Backup runner route
+
+agency-orchestrator#122: each cell has a backup VM in your GCP project
+(`dy-backup-<cell>-1`). The platform starts it with `gcp-instance-restart`
+(a stopped VM is only started) and the VM powers itself off after its run. The
+runner on it asks the app for a signed job and sends it to
+`POST /media/backup-actuate`, body `{job, signature}` as for `/actuate`.
+
+- **Who can call it:** a caller on the cell list or the platform list (the
+  `/media/*` row of the IP lock). The runner calls from the cell's own egress
+  IP, so that IP must be in the cell list (`ip-lock-cell-ips-set`).
+- **What it runs:** only `media-backup-read-credential` and
+  `media-backup-drive-token`. The job must carry a valid app signature, a fresh
+  timestamp and an unused nonce, exactly as on `/actuate`. An unsigned or
+  wrongly signed job gets `401`; any other op gets `403`, and nothing runs.
+- **Why `/actuate` stays platform-only:** `/actuate` runs every op, including
+  the ones that create VMs, change DNS and change the IP lock. Opening it to
+  cell IPs would let a compromised cell VM send any captured signed job from
+  its own IP. The narrow route limits a cell caller to the two read ops.
 
 ## HTML edge-cache counts (`zone-cache-stats`)
 
