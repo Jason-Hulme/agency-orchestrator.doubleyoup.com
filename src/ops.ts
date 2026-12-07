@@ -83,6 +83,9 @@
 //     token from the agency's own GCP_SERVICE_ACCOUNT_KEY. Repeating it only mints another token of the same fixed
 //     scope; the old one expires on its own within the hour. Its answer carries a token by design: the backup runner
 //     uploads with it. Never store the answer in a replay record, a durable job, a log or telemetry.
+//   `media-backup-full-archive-read` (agency-orchestrator#133) is a read: it lists the site's Tier-2 prefix and presigns
+//     a GET of the newest full archive. Repeating it only presigns another short-lived GET of the same (or a newer) key.
+//     Its answer carries a presigned URL that reads the archive until it expires: treat it like a credential.
 // planning/47 decision G (actuate-p47.ts): `cf-tunnel-token-get` is a read, so it is idempotent, and so
 // are the review's two reads, `gcp-instance-metadata-diff` (it writes nothing) and `cf-tunnel-connections-get`.
 // hub#340 (actuate-startup-script-pin.ts): `gcp-instance-startup-script-pin` is idempotent: it reads and compares on
@@ -318,6 +321,7 @@ import { actuateCfTunnelGet, actuateGcpDiskSnapshotCreate, actuateGcpInstanceRem
 import { actuateR2SiteKeyInstall, actuateR2SiteKeyRevoke, readR2MediaBuckets, readR2MediaState } from "./actuate-r2-media.js";
 import {
   actuateMediaBackupDriveToken,
+  actuateMediaBackupFullArchiveRead,
   actuateMediaBackupReadCredential,
   actuateMediaBucketProtect,
   actuateMediaBulkCredential,
@@ -328,6 +332,7 @@ import {
 } from "./actuate-media.js";
 import {
   validateMediaBackupDriveTokenParams,
+  validateMediaBackupFullArchiveReadParams,
   validateMediaBackupReadCredentialParams,
   validateMediaBucketProtectParams,
   validateMediaBulkCredentialParams,
@@ -336,6 +341,7 @@ import {
   validateMediaSiteKeyRevokeParams,
   validateMediaTrashListParams,
   type MediaBackupDriveTokenParams,
+  type MediaBackupFullArchiveReadParams,
   type MediaBackupReadCredentialParams,
   type MediaBucketProtectParams,
   type MediaBulkCredentialParams,
@@ -746,6 +752,10 @@ export const DISPATCH_OP_REGISTRY: Record<DispatchOp, RegisteredOp> = {
   "media-backup-drive-token": defineOp<MediaBackupDriveTokenParams>({
     validateParams: validateMediaBackupDriveTokenParams,
     actuate: (params, env) => actuateMediaBackupDriveToken(params, env),
+  }),
+  "media-backup-full-archive-read": defineOp<MediaBackupFullArchiveReadParams>({
+    validateParams: validateMediaBackupFullArchiveReadParams,
+    actuate: (params, env) => actuateMediaBackupFullArchiveRead(params, env),
   }),
   // hub#476 / planning/58 §6 (actuate-host.ts, params in dispatch-params-host.ts): self-hosted servers.
   "host-ssh-check": defineOp<HostSshCheckParams>({

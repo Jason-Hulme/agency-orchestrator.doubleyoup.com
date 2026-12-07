@@ -25,6 +25,10 @@
 //                                  fixed allowlist of its live prefix and/or trash/, at most 1 hour
 //                                  (agency-orchestrator#67). For the platform backup runner (infra#132): it can read
 //                                  and list, never write or delete. Not idempotent, like media-bulk-credential.
+//   media-backup-full-archive-read LIST `<slug>/` in the Worker's own Tier-2 S3_BUCKET with its own S3_* key, pick the
+//                                  newest `<slug>/<date>[T<time>Z]-full.tar.gz` by LastModified, check that the key
+//                                  can read it (HEAD), and answer a presigned GET of exactly that key, at most 1 hour
+//                                  (agency-orchestrator#133, hub#892). No credential leaves the Worker. A read.
 //
 // All on the agency's OWN R2_PROVISION_API_TOKEN (it needs Workers R2 Storage: Edit, which covers bucket lifecycle and
 // lock configuration) and the agency's own file-node cell-agent. FAIL CLOSED: an answer this code does not fully
@@ -45,6 +49,7 @@ import {
   mediaBucketSitePrefix,
   mediaBackupReadAllowedPrefixes,
   type MediaBackupDriveTokenParams,
+  type MediaBackupFullArchiveReadParams,
   type MediaBackupReadCredentialParams,
   type MediaBucketProtectParams,
   type MediaBulkCredentialParams,
@@ -60,10 +65,12 @@ import {
   sameMediaRevision,
   listMediaObjects,
   mediaStoreIdentity,
+  parseListObjectsV2Page,
   type MediaStoreIdentity,
   type MediaTrashEntry,
 } from "./media-store.js";
-import { errorMessage, stripTrailingSlash } from "./util.js";
+import { presignS3Get, s3BucketUrl, encodeS3KeyPath, signS3Request } from "./sigv4.js";
+import { errorMessage, extractXmlTag, stripTrailingSlash } from "./util.js";
 import { GOOGLE_SCOPE_DRIVE, mintGoogleAccessToken } from "./validators.js";
 
 /** The ids of the two rules this op owns. Every other rule id is left alone. */
@@ -769,5 +776,221 @@ export async function actuateMediaBackupDriveToken(
     expiresAt: new Date(requestedAtMs + GOOGLE_ACCESS_TOKEN_LIFETIME_SECONDS * 1000).toISOString(),
     serviceAccount: key.clientEmail,
     scope: GOOGLE_SCOPE_DRIVE,
+  };
+}
+
+// ── media-backup-full-archive-read (agency-orchestrator#133, hub#892) ──────────────────────────────────
+
+const FULL_ARCHIVE_OP = "media-backup-full-archive-read";
+const FULL_ARCHIVE_LIST_PAGE_SIZE = 1000;
+// Tier-2 writes one full archive (or one DB dump) per site per day, so 20 pages (20,000 keys, about 50 years of
+// daily keys) is far more than a real prefix holds. The bound keeps one job from listing without end.
+export const FULL_ARCHIVE_LIST_MAX_PAGES = 20;
+
+/** The refusal reasons of media-backup-full-archive-read, as the runner records them. */
+export type MediaBackupFullArchiveReadRefusal = "tier2-unreadable" | "tier2-not-configured";
+
+export type MediaBackupFullArchiveReadResult =
+  | {
+      ok: true;
+      op: typeof FULL_ARCHIVE_OP;
+      found: true;
+      key: string;
+      size: number | null;
+      etag: string | null;
+      lastModified: string;
+      url: string;
+      expiresAt: string;
+      ttlSeconds: number;
+    }
+  | { ok: true; op: typeof FULL_ARCHIVE_OP; found: false }
+  | { ok: false; op: typeof FULL_ARCHIVE_OP; reason: MediaBackupFullArchiveReadRefusal; detail: string };
+
+interface Tier2Store {
+  endpoint: string | undefined;
+  bucket: string;
+  region: string;
+  accessKeyId: string;
+  secretAccessKey: string;
+}
+
+/**
+ * The keys Tier-2 (infra storage-tier/backup-full-daily.sh) writes as a full archive: `<slug>/<YYYY-MM-DD>-full.tar.gz`,
+ * or `<slug>/<YYYY-MM-DD>T<HHMMSS>Z-full.tar.gz` for a second run on the same UTC date. The slug is [a-z0-9-] only
+ * (validated), so it needs no escaping. A DB-only dump (`-db.sql.gz`) and every other key do not match.
+ */
+export function fullArchiveKeyPattern(slug: string): RegExp {
+  return new RegExp(`^${slug}/\\d{4}-\\d{2}-\\d{2}(T\\d{6}Z)?-full\\.tar\\.gz$`);
+}
+
+function refuseFullArchiveRead(
+  slug: string,
+  reason: MediaBackupFullArchiveReadRefusal,
+  detail: string,
+): MediaBackupFullArchiveReadResult {
+  // One log line per refusal, so a store the Worker cannot read shows in the Worker log, not only in the runner's.
+  // The detail is written here from the HTTP status and S3 error code only: never a secret or a provider body.
+  console.warn(`${FULL_ARCHIVE_OP}: ${reason} for site ${slug}: ${detail}`);
+  return { ok: false, op: FULL_ARCHIVE_OP, reason, detail };
+}
+
+/** The S3 error code of a refusal body, kept only when it is a plain code word (never free provider text). */
+async function s3ErrorCodeOf(response: Response): Promise<string | null> {
+  const text = (await response.text().catch(() => "")).slice(0, 2000);
+  const code = extractXmlTag(text, "Code");
+  if (code === null || !/^[A-Za-z0-9.]{1,64}$/.test(code)) {
+    return null;
+  }
+  return code;
+}
+
+async function describeStoreRefusal(what: string, response: Response): Promise<string> {
+  let detail = `${what} failed with HTTP ${response.status}`;
+  const code = await s3ErrorCodeOf(response);
+  if (code !== null) {
+    detail += ` (${code})`;
+  }
+  if (response.status === 403) {
+    detail += ": the Worker's S3_ACCESS_KEY_ID may write to S3_BUCKET but not list or read it";
+  }
+  return detail;
+}
+
+async function sendTier2Request(store: Tier2Store, method: "GET" | "HEAD", url: string): Promise<Response | { error: string }> {
+  const signed = await signS3Request({
+    method,
+    url,
+    region: store.region,
+    accessKeyId: store.accessKeyId,
+    secretAccessKey: store.secretAccessKey,
+    pathIsEncoded: true,
+  });
+  try {
+    return await fetch(signed.url, { method, headers: signed.headers, redirect: "manual" });
+  } catch {
+    // The thrown message can name the endpoint's own text; the fixed text below is enough to act on.
+    return { error: "could not reach the S3 endpoint" };
+  }
+}
+
+/**
+ * Answer a presigned GET for the newest Tier-2 full archive of ONE site, from the Worker's own S3_BUCKET with its
+ * own S3_* key. The bucket is never a param, and the presigned URL is for the one key chosen here, so a job can read
+ * no other prefix, no other bucket, and can not write or delete. Path-style when S3_ENDPOINT is set (R2, MinIO,
+ * Wasabi), virtual-hosted AWS when it is not, the same as validateS3 and presignS3Get.
+ */
+export async function actuateMediaBackupFullArchiveRead(
+  params: MediaBackupFullArchiveReadParams,
+  env: Env,
+): Promise<MediaBackupFullArchiveReadResult> {
+  if (!env.S3_ACCESS_KEY_ID || !env.S3_SECRET_ACCESS_KEY || !env.S3_BUCKET) {
+    return refuseFullArchiveRead(
+      params.slug,
+      "tier2-not-configured",
+      "the Tier-2 store is not configured: set the S3_ACCESS_KEY_ID, S3_SECRET_ACCESS_KEY and S3_BUCKET secrets.",
+    );
+  }
+  let endpoint: string | undefined = undefined;
+  if (env.S3_ENDPOINT) {
+    endpoint = stripTrailingSlash(env.S3_ENDPOINT);
+  }
+  const store: Tier2Store = {
+    endpoint,
+    bucket: env.S3_BUCKET,
+    region: env.S3_REGION || "us-east-1",
+    accessKeyId: env.S3_ACCESS_KEY_ID,
+    secretAccessKey: env.S3_SECRET_ACCESS_KEY,
+  };
+  const prefix = `${params.slug}/`;
+  const archiveKeyPattern = fullArchiveKeyPattern(params.slug);
+  const bucketUrl = s3BucketUrl(store);
+
+  let newest: MediaTrashEntry | null = null;
+  let newestMs = 0;
+  let cursor: string | null = null;
+  for (let page = 0; page < FULL_ARCHIVE_LIST_MAX_PAGES; page += 1) {
+    const query = new URLSearchParams();
+    query.set("list-type", "2");
+    query.set("prefix", prefix);
+    query.set("max-keys", String(FULL_ARCHIVE_LIST_PAGE_SIZE));
+    if (cursor !== null) {
+      query.set("continuation-token", cursor);
+    }
+    const response = await sendTier2Request(store, "GET", `${bucketUrl}?${query.toString()}`);
+    if ("error" in response) {
+      return refuseFullArchiveRead(params.slug, "tier2-unreadable", `listing ${prefix}: ${response.error}`);
+    }
+    if (response.status !== 200) {
+      return refuseFullArchiveRead(params.slug, "tier2-unreadable", await describeStoreRefusal(`listing ${prefix}`, response));
+    }
+    const parsed = parseListObjectsV2Page(await response.text(), prefix);
+    if ("error" in parsed) {
+      return refuseFullArchiveRead(params.slug, "tier2-unreadable", parsed.error);
+    }
+    for (const entry of parsed.entries) {
+      if (!archiveKeyPattern.test(entry.key) || entry.lastModified === null) {
+        continue;
+      }
+      const lastModifiedMs = Date.parse(entry.lastModified);
+      if (Number.isNaN(lastModifiedMs)) {
+        continue;
+      }
+      // Ties on LastModified go to the later key name, so the choice does not depend on the listing order.
+      const isNewer = newest === null || lastModifiedMs > newestMs || (lastModifiedMs === newestMs && entry.key > newest.key);
+      if (isNewer) {
+        newest = entry;
+        newestMs = lastModifiedMs;
+      }
+    }
+    cursor = parsed.nextCursor;
+    if (cursor === null) {
+      break;
+    }
+  }
+  if (cursor !== null) {
+    // Listing stopped at the bound, so a newer archive may sit on a later page. Refuse rather than answer an
+    // archive that may not be the newest.
+    return refuseFullArchiveRead(
+      params.slug,
+      "tier2-unreadable",
+      `listing ${prefix} has more than ${FULL_ARCHIVE_LIST_MAX_PAGES * FULL_ARCHIVE_LIST_PAGE_SIZE} keys; refusing to guess the newest archive`,
+    );
+  }
+  if (newest === null) {
+    return { ok: true, op: FULL_ARCHIVE_OP, found: false };
+  }
+
+  // A key may hold s3:ListBucket but not s3:GetObject. HEAD needs the same right as GET, so this turns such a key
+  // into a clear refusal here, not into a 403 on the runner's download.
+  const head = await sendTier2Request(store, "HEAD", `${bucketUrl}/${encodeS3KeyPath(newest.key)}`);
+  if ("error" in head) {
+    return refuseFullArchiveRead(params.slug, "tier2-unreadable", `reading ${newest.key}: ${head.error}`);
+  }
+  if (head.status !== 200) {
+    return refuseFullArchiveRead(params.slug, "tier2-unreadable", await describeStoreRefusal(`reading ${newest.key}`, head));
+  }
+
+  const requestedAtMs = Date.now();
+  const presigned = await presignS3Get({
+    endpoint: store.endpoint,
+    bucket: store.bucket,
+    region: store.region,
+    accessKeyId: store.accessKeyId,
+    secretAccessKey: store.secretAccessKey,
+    key: newest.key,
+    expiresSeconds: params.ttlSeconds,
+    nowMs: requestedAtMs,
+  });
+  return {
+    ok: true,
+    op: FULL_ARCHIVE_OP,
+    found: true,
+    key: newest.key,
+    size: newest.size,
+    etag: newest.etag,
+    lastModified: new Date(newestMs).toISOString(),
+    url: presigned.url,
+    expiresAt: new Date(requestedAtMs + params.ttlSeconds * 1000).toISOString(),
+    ttlSeconds: params.ttlSeconds,
   };
 }
