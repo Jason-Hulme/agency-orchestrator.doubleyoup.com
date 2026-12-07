@@ -27,6 +27,7 @@ import {
   edgeUserAgentReason,
   rfc5952Ipv6Text,
   validateWafEdgeSyncParams,
+  validateWafRuleUpsertParams,
   type WafEdgeSyncParams,
 } from "../src/dispatch-params.js";
 import {
@@ -1297,6 +1298,136 @@ describe("waf-edge-sync: platformCheckIps (hub#709)", () => {
     const chunkAfter = fake.customRules?.find((rule) => rule.description === "doubleyoup-edge-challenge:1");
     expect(chunkAfter?.expression).toBe(`(lower(http.host) in {"a.example.com"} and ${STATIC_EXEMPTION}${PLATFORM_EXEMPTION})`);
     expect(chunkAfter?.id).toBe(chunkBefore?.id);
+  });
+});
+
+describe("waf-edge-sync: baseline.customHostnames (hub#842)", () => {
+  const PLATFORM_ZONE = "doubleyoup.com";
+  const CUSTOM_HOST = "hosting.aireply.ai";
+  const DOCS_HOST = "docs.hosting.aireply.ai";
+
+  /** A platform-zone job: baseline overrides go on top of an in-zone excludedHosts list. */
+  function platformJob(baselineOverrides: Record<string, unknown>): Record<string, unknown> {
+    return {
+      zone: PLATFORM_ZONE,
+      baseline: {
+        enabled: true,
+        excludedHosts: ["agent.doubleyoup.com", CUSTOM_HOST],
+        agentHosts: ["agent.doubleyoup.com"],
+        includeManagedRuleset: false,
+        xmlrpc: "block",
+        ...baselineOverrides,
+      },
+      block: [],
+      challenge: [],
+      reservedSlots: 3,
+      retireLegacy: false,
+    };
+  }
+
+  function refusalOf(raw: Record<string, unknown>): string {
+    const verdict = validateWafEdgeSyncParams(raw);
+    if (verdict.ok) throw new Error(`accepted: ${JSON.stringify(raw)}`);
+    return verdict.reason;
+  }
+
+  it("accepts an out-of-zone excludedHosts entry that customHostnames lists, and returns a fresh array", () => {
+    const customHostnames = [CUSTOM_HOST];
+    const verdict = validateWafEdgeSyncParams(platformJob({ customHostnames }));
+    if (!verdict.ok) throw new Error(verdict.reason);
+    expect(verdict.params.baseline.customHostnames).toEqual([CUSTOM_HOST]);
+    expect(verdict.params.baseline.customHostnames).not.toBe(customHostnames);
+    expect(verdict.params.baseline.excludedHosts).toEqual(["agent.doubleyoup.com", CUSTOM_HOST]);
+  });
+
+  it("accepts two custom hostnames and exactly ten", () => {
+    const two = [CUSTOM_HOST, DOCS_HOST].sort();
+    const verdict = validateWafEdgeSyncParams(platformJob({ excludedHosts: ["agent.doubleyoup.com", ...two], customHostnames: two }));
+    expect(verdict.ok).toBe(true);
+
+    const ten = Array.from({ length: 10 }, (_unused, index) => `h${index}.example.org`);
+    const tenVerdict = validateWafEdgeSyncParams(platformJob({ excludedHosts: ["agent.doubleyoup.com", ...ten], customHostnames: ten }));
+    expect(tenVerdict.ok).toBe(true);
+  });
+
+  it("the same job without customHostnames is refused with today's reason, and a job without the key has no key", () => {
+    expect(refusalOf(platformJob({}))).toMatch(/baseline\.excludedHosts entry "hosting\.aireply\.ai" is not the zone apex or inside the zone doubleyoup\.com/);
+    const inZone = validateWafEdgeSyncParams(platformJob({ excludedHosts: ["agent.doubleyoup.com"] }));
+    if (!inZone.ok) throw new Error(inZone.reason);
+    expect(inZone.params.baseline).not.toHaveProperty("customHostnames");
+  });
+
+  it("refuses an out-of-zone excludedHosts entry that customHostnames does not list", () => {
+    const reason = refusalOf(
+      platformJob({ excludedHosts: ["agent.doubleyoup.com", CUSTOM_HOST, "evil.example.net"], customHostnames: [CUSTOM_HOST] }),
+    );
+    expect(reason).toMatch(/entry "evil\.example\.net" is not the zone apex or inside the zone/);
+  });
+
+  it("refuses a bad customHostnames list with a clear reason", () => {
+    const refusals: Array<{ baseline: Record<string, unknown>; reason: RegExp }> = [
+      { baseline: { excludedHosts: ["agent.doubleyoup.com"], customHostnames: ["host.doubleyoup.com"] }, reason: /inside the zone/ },
+      { baseline: { excludedHosts: ["agent.doubleyoup.com"], customHostnames: ["doubleyoup.com"] }, reason: /apex or inside the zone/ },
+      { baseline: { customHostnames: [CUSTOM_HOST, "other.example.org"].sort() }, reason: /customHostnames entry "other\.example\.org" must also be in baseline\.excludedHosts/ },
+      {
+        baseline: { excludedHosts: ["agent.doubleyoup.com", CUSTOM_HOST, DOCS_HOST], customHostnames: [CUSTOM_HOST, DOCS_HOST] },
+        reason: /strictly ascending/,
+      },
+      { baseline: { customHostnames: [CUSTOM_HOST, CUSTOM_HOST] }, reason: /strictly ascending/ },
+      { baseline: { customHostnames: [] }, reason: /array of 1-10/ },
+      { baseline: { customHostnames: "hosting.aireply.ai" }, reason: /array of 1-10/ },
+      { baseline: { customHostnames: [CUSTOM_HOST.toUpperCase()] }, reason: /lowercase hostname/ },
+      { baseline: { customHostnames: [5] }, reason: /lowercase hostname/ },
+    ];
+    for (const refusal of refusals) {
+      const reason = refusalOf(platformJob(refusal.baseline));
+      expect(reason, JSON.stringify(refusal.baseline)).toMatch(refusal.reason);
+      expect(reason).toMatch(/customHostnames/);
+    }
+  });
+
+  it("refuses more than ten entries", () => {
+    const eleven = Array.from({ length: 11 }, (_unused, index) => `h${String(index).padStart(2, "0")}.example.org`);
+    const reason = refusalOf(platformJob({ excludedHosts: ["agent.doubleyoup.com", ...eleven], customHostnames: eleven }));
+    expect(reason).toMatch(/array of 1-10/);
+  });
+
+  it("an out-of-zone agentHosts entry stays refused, even when customHostnames lists it", () => {
+    const reason = refusalOf(platformJob({ agentHosts: [CUSTOM_HOST], customHostnames: [CUSTOM_HOST] }));
+    expect(reason).toMatch(/baseline\.agentHosts entry "hosting\.aireply\.ai" is not the zone apex or inside the zone/);
+  });
+
+  it("frontendGeoExemptions stay in-zone only, even when customHostnames lists the host", () => {
+    const reason = refusalOf(
+      platformJob({
+        customHostnames: [CUSTOM_HOST],
+        frontendGeoExemptions: [{ host: DOCS_HOST, cookie: "sid" }],
+      }),
+    );
+    expect(reason).toMatch(/frontendGeoExemptions\[0\]\.host "docs\.hosting\.aireply\.ai" is not the zone apex or inside the zone/);
+  });
+
+  it("the key is not accepted by waf-rule-upsert, whose host lists stay in-zone only", () => {
+    const upsert = {
+      zone: PLATFORM_ZONE,
+      excludedHosts: ["agent.doubleyoup.com", CUSTOM_HOST],
+      agentHosts: ["agent.doubleyoup.com"],
+      includeManagedRuleset: false,
+    };
+    const withoutKey = validateWafRuleUpsertParams(upsert);
+    expect(withoutKey.ok).toBe(false);
+    const withKey = validateWafRuleUpsertParams({ ...upsert, customHostnames: [CUSTOM_HOST] });
+    expect(withKey.ok).toBe(false);
+    if (withKey.ok) return;
+    expect(withKey.reason).toMatch(/unknown param "customHostnames"/);
+  });
+
+  it("the custom hostname lands in the global host exemption of the built rules", () => {
+    const built = buildEdgeClauses([{ hosts: [], ips: [], uas: [], all: true }], ["agent.doubleyoup.com", CUSTOM_HOST]);
+    expect(built).toEqual({
+      ok: true,
+      clauses: [`(not http.host in {"agent.doubleyoup.com" "${CUSTOM_HOST}"} and ${STATIC_EXEMPTION})`],
+    });
   });
 });
 
