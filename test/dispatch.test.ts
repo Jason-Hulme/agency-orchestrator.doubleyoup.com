@@ -577,7 +577,7 @@ const CLOUD_RUN_PROBE_REF_PARAMS = { project: "dy-agency-proof", region: "austra
 // this marker up to, not including, the next section rule after it). Changing the block means changing
 // BOTH twins and BOTH pins in one go.
 const TWIN_BLOCK_START_MARKER = "// ── planning/49: the agency-side ephemeral-compute ops";
-const TWIN_BLOCK_SHA256 = "c34af3b1fcf98d7a165790a31c351a77b331042a7341333fcaf7f45a1b72ab2b";
+const TWIN_BLOCK_SHA256 = "6474aac1467440b230cd64c57e8825d72981478f188a9ed3998a571867f86ef6";
 
 function planning49Job(op: DispatchJob["op"], params: unknown, nonce: string): DispatchJob {
   return sampleJob({ op, params: JSON.stringify(params), nonce });
@@ -4394,9 +4394,90 @@ describe("per-op params validation (Worker side — twin of the app's rules)", (
     }
     expect(SESSION_IMAGE_NAMES.term).toBe("dy-run-terminal");
     expect(SESSION_IMAGE_NAMES.sterm).toBe("dy-run-terminal");
-    expect(siteSessionReadOnlyNfsPathsFor("term", "docs-892769")).toEqual([]);
+    expect(siteSessionReadOnlyNfsPathsFor("term", "docs-892769")).toEqual(["/srv/dy-storage/platform/docs-892769-staging"]);
     expect(siteSessionReadOnlyNfsPathsFor("pma", "docs-892769")).toEqual(["/srv/dy-storage/platform/docs-892769", "/srv/dy-storage/platform/docs-892769-staging"]);
-    expect(siteSessionNfsPathsFor("term", "docs-892769")).toEqual(["/srv/dy-storage/sites/docs-892769", "/srv/dy-storage/platform/docs-892769"]);
+    expect(siteSessionNfsPathsFor("term", "docs-892769")).toEqual([
+      "/srv/dy-storage/sites/docs-892769",
+      "/srv/dy-storage/platform/docs-892769",
+      "/srv/dy-storage/platform/docs-892769-staging",
+    ]);
+  });
+
+  it("cloudrun-service-upsert SESSION (hub#898): a term- session may also mount platform/<slug>-staging, read-only and once", () => {
+    const sitesVolume = { name: "sites", server: "10.20.0.4", path: "/srv/dy-storage/sites/docs-892769", mountPath: "/sites/docs-892769" };
+    const platformVolume = { name: "platform", server: "10.20.0.4", path: "/srv/dy-storage/platform/docs-892769", mountPath: "/platform/docs-892769" };
+    const stagingConfigVolume = {
+      name: "platstaging",
+      server: "10.20.0.4",
+      path: "/srv/dy-storage/platform/docs-892769-staging",
+      mountPath: "/platform/docs-892769-staging",
+      readOnly: true,
+    };
+    const serviceName = "term-docs-892769";
+    const termUpsert = (nfsVolumes: unknown) =>
+      validateCloudRunServiceUpsertParams({ ...SITE_SESSION_PARAMS, image: sessionImageFor(serviceName), serviceName, nfsVolumes });
+    const withStagingConfig = (overrides: Record<string, unknown>) => termUpsert([sitesVolume, platformVolume, { ...stagingConfigVolume, ...overrides }]);
+
+    // The three-volume spec passes, and the volumes survive into the signed params unchanged.
+    const threeVolumeVerdict = termUpsert([sitesVolume, platformVolume, stagingConfigVolume]);
+    expect(threeVolumeVerdict.ok).toBe(true);
+    if (threeVolumeVerdict.ok) {
+      expect(threeVolumeVerdict.params.nfsVolumes).toEqual([sitesVolume, platformVolume, stagingConfigVolume]);
+    }
+    // The two-volume spec (a site with no staging) passes exactly as before.
+    const twoVolumeVerdict = termUpsert([sitesVolume, platformVolume]);
+    expect(twoVolumeVerdict.ok).toBe(true);
+    if (twoVolumeVerdict.ok) {
+      expect(twoVolumeVerdict.params.nfsVolumes).toEqual([sitesVolume, platformVolume]);
+    }
+
+    // Only an explicit readOnly: true passes: false and absent both mean read-write.
+    const readOnlyRefusal = /^a term- session must mount "\/srv\/dy-storage\/platform\/docs-892769-staging" read-only \(readOnly: true\)$/;
+    expectRefused(withStagingConfig({ readOnly: false }), readOnlyRefusal);
+    const volumeWithoutReadOnly: Record<string, unknown> = { ...stagingConfigVolume };
+    delete volumeWithoutReadOnly.readOnly;
+    expectRefused(termUpsert([sitesVolume, platformVolume, volumeWithoutReadOnly]), readOnlyRefusal);
+
+    // Mounted twice (at a second mount point) is refused.
+    expectRefused(
+      termUpsert([sitesVolume, platformVolume, stagingConfigVolume, { ...stagingConfigVolume, name: "again", mountPath: "/again" }]),
+      /^a term- session may mount \/srv\/dy-storage\/platform\/docs-892769-staging at most once, read-only$/,
+    );
+
+    // Any other staging-like path is refused: another site's staging dir, the prefix trap, a dev slot,
+    // -staging-staging, and the staging tree itself.
+    for (const otherPath of [
+      "/srv/dy-storage/platform/geelongns-staging",
+      "/srv/dy-storage/platform/docs-892769-x-staging",
+      "/srv/dy-storage/platform/docs-892769-dev1",
+      "/srv/dy-storage/platform/docs-892769-staging-staging",
+      "/srv/dy-storage/sites/docs-892769/staging",
+    ]) {
+      expectRefused(withStagingConfig({ path: otherPath }), /^a term- session for "docs-892769" may mount only /);
+    }
+
+    // The purposes that did not allow the staging config dir still refuse it.
+    for (const otherServiceName of ["dev1-docs-892769", "dev2-docs-892769", "dev3-docs-892769"]) {
+      expectRefused(
+        validateCloudRunServiceUpsertParams({
+          ...SITE_SESSION_PARAMS,
+          image: sessionImageFor(otherServiceName),
+          serviceName: otherServiceName,
+          nfsVolumes: [stagingConfigVolume],
+        }),
+        /may mount only/,
+      );
+    }
+    // A pma- session still needs the staging DB entry before it may mount the staging config dir.
+    expectRefused(
+      validateCloudRunServiceUpsertParams({
+        ...SITE_SESSION_PARAMS,
+        image: sessionImageFor("pma-docs-892769"),
+        serviceName: "pma-docs-892769",
+        nfsVolumes: [{ ...platformVolume, readOnly: true }, stagingConfigVolume],
+      }),
+      /^a pma- session may mount \/srv\/dy-storage\/platform\/docs-892769-staging only when it lists the staging DB /,
+    );
   });
 
   it("workers-route-upsert/-delete: EXACTLY <session service>.<zone>; no wildcard, no bare zone, no extra label", () => {

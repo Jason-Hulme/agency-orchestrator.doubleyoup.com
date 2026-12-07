@@ -5232,7 +5232,8 @@ export function splitCloudRunSessionServiceName(
 /**
  * The EXACT NFS export paths a session service may mount (hub#93 §2, §3), per purpose, all under the
  * same slug as the service:
- *   term    sites/<slug>, platform/<slug>
+ *   term    sites/<slug>, platform/<slug>, and platform/<slug>-staging when the site has staging so wp-cli
+ *           works in sites/<slug>/staging (hub#898, see termSessionStagingConfigReason)
  *   staging sites/<slug>/staging, platform/<slug>-staging
  *   sterm   sites/<slug>/staging, platform/<slug>-staging
  *   pma     platform/<slug>          (planning/49 Phase 4: the image reads the DB credentials here),
@@ -5254,7 +5255,7 @@ export function siteSessionNfsPathsFor(prefix: CloudRunSessionServicePrefix, slu
   const platformPath = `${SITE_STORAGE_ROOT}/platform/${slug}`;
   const stagingPlatformPath = `${SITE_STORAGE_ROOT}/platform/${derivedSlotNameFor(slug, "staging")}`;
   if (prefix === "term") {
-    return [sitesPath, platformPath];
+    return [sitesPath, platformPath, stagingPlatformPath];
   }
   if (prefix === "staging" || prefix === "sterm") {
     return [`${sitesPath}/staging`, stagingPlatformPath];
@@ -5293,7 +5294,8 @@ function isWordPressPreviewSessionPrefix(prefix: CloudRunSessionServicePrefix): 
  * site, and the session only READS it. phpMyAdmin is a large web app the user drives, and a staging site
  * or shell runs the tenant's own code, so a read-only mount means a flaw there can read the dir but
  * never rewrite it.
- *   term    none (unchanged: the terminal's mounts stay as they are)
+ *   term    platform/<slug>-staging (hub#898). sites/<slug> and platform/<slug> stay as they were: the
+ *           terminal may still write them.
  *   pma     platform/<slug> and platform/<slug>-staging
  *   staging, sterm, spma   platform/<slug>-staging (staging and sterm still write sites/<slug>/staging)
  *   dev<N>  platform/<slug>-dev<N> (it still writes sites/<slug>/dev<N>)
@@ -5304,13 +5306,32 @@ export function siteSessionReadOnlyNfsPathsFor(prefix: CloudRunSessionServicePre
   if (prefix === "pma") {
     return [platformPath, stagingPlatformPath];
   }
-  if (prefix === "staging" || prefix === "sterm" || prefix === "spma") {
+  if (prefix === "term" || prefix === "staging" || prefix === "sterm" || prefix === "spma") {
     return [stagingPlatformPath];
   }
   if (isDevBranchSessionPrefix(prefix)) {
     return [`${SITE_STORAGE_ROOT}/platform/${derivedSlotNameFor(slug, prefix)}`];
   }
   return [];
+}
+
+/**
+ * The reason a term- session's staging config volume is wrong, or null when it is right or absent
+ * (hub#898, Jason 2026-12-07: "Mount staging config in Terminal"). The live terminal may mount the
+ * site's staging config dir so that wp-cli works in sites/<slug>/staging, against the staging DB. The
+ * loop in validateCloudRunServiceUpsertParams already refuses any other path (another site's staging dir,
+ * a -dev<N> or -staging-staging dir, sites/<slug>/staging) and a read-write mount of this one
+ * (siteSessionReadOnlyNfsPathsFor). This adds the count: platform/<slug>-staging at most ONCE. A second
+ * mount could only repeat the same config at another mount point. The volume is optional: a site with
+ * no staging keeps the two-volume terminal spec unchanged.
+ */
+function termSessionStagingConfigReason(slug: string, nfsVolumes: CloudRunNfsVolume[] | undefined): string | null {
+  const stagingPlatformPath = `${SITE_STORAGE_ROOT}/platform/${derivedSlotNameFor(slug, "staging")}`;
+  const stagingVolumes = (nfsVolumes ?? []).filter((volume) => volume.path === stagingPlatformPath);
+  if (stagingVolumes.length > 1) {
+    return `a term- session may mount ${stagingPlatformPath} at most once, read-only`;
+  }
+  return null;
 }
 
 /**
@@ -5675,6 +5696,8 @@ function cleanCloudRunProbe(value: unknown): { ok: true; probe: CloudRunProbeSpe
 //          from one server (wordPressPreviewSessionNfsVolumesReason; a dev<N>- session the same, with
 //          its own slot's two volumes, hub#473), and a pma- session may list the site's
 //          staging DB as a second server entry, on `<slug>_staging` only (pmaSessionStagingServerReason).
+//          hub#898: a term- session may also mount platform/<slug>-staging, read-only and at most once
+//          (termSessionStagingConfigReason), so wp-cli works in the staging tree.
 //       2. app ONLY, before it signs (agency-dispatch-site-binding.ts): slug -> Site -> Cell must match
 //          the job's project, region and account, the slot must be Site.runSlot, its subnet must be
 //          confirmed created, `network` must be the cell's effective network and `subnet` its effective
@@ -5931,6 +5954,12 @@ export function validateCloudRunServiceUpsertParams(raw: unknown): ParamsVerdict
       );
       if (previewVolumesReason !== null) {
         return { ok: false, reason: previewVolumesReason };
+      }
+    }
+    if (sessionName.prefix === "term") {
+      const termStagingReason = termSessionStagingConfigReason(sessionName.slug, cleanedNfsVolumes.nfsVolumes);
+      if (termStagingReason !== null) {
+        return { ok: false, reason: termStagingReason };
       }
     }
     if (sessionName.prefix === "pma") {

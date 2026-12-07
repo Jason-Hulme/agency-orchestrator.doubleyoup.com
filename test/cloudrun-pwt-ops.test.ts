@@ -205,6 +205,12 @@ describe("validateCloudRunPwtUpsertParams", () => {
     ["a mountPath of another slug", { nfsVolumes: [{ ...goodVolume(), mountPath: "/sites/other-shop" }] }],
     ["the storage root as path", { nfsVolumes: [{ ...goodVolume(), path: "/srv/dy-storage" }] }],
     ["a read-only volume", { nfsVolumes: [{ ...goodVolume(), readOnly: true }] }],
+    // hub#898 lets term- mount the staging config dir; pwt still may not, alone or as a second volume.
+    ["the staging config dir as path", { nfsVolumes: [{ ...goodVolume(), path: `/srv/dy-storage/platform/${SLUG}-staging`, readOnly: true }] }],
+    [
+      "the staging config dir as a second volume",
+      { nfsVolumes: [goodVolume(), { ...goodVolume(), name: "platstaging", path: `/srv/dy-storage/platform/${SLUG}-staging`, mountPath: `/platform/${SLUG}-staging`, readOnly: true }] },
+    ],
     ["a volume with an extra key", { nfsVolumes: [{ ...goodVolume(), extra: "x" }] }],
   ];
 
