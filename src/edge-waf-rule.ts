@@ -15,7 +15,8 @@
 //                                for everyone outside the allow-list (AU/US/GB/NZ/FR/IE/TH).
 //   3. doubleyoup-login-gate     MANAGED-CHALLENGE what is left of the login surface, so brute force
 //                                dies at the edge: /wp-login.php unconditionally, and /wp-admin/
-//                                except admin-ajax.php.
+//                                except admin-ajax.php and two core static files
+//                                (password-strength-meter, see WP_ADMIN_EXEMPT_PATHS).
 //   4. doubleyoup-frontend-geo   MANAGED-CHALLENGE everything else from outside the allow-list, except
 //                                verified search-engine crawlers, the zone's infrastructure hosts
 //                                (`excludedHosts`) and its per-site media hosts (`*-media.<zone>`),
@@ -63,7 +64,8 @@
 // deliberate changes, so the first run against syd updates exactly four rules' text:
 //   - login gate: the `wordpress_logged_in_` cookie exemption is gone (doubleyoup#759, see
 //     wafLoginGateExpression). The new text is the live text without its cookie clause;
-//   - wp-admin geo: `starts_with` + the admin-ajax.php exemption (the 2026-10-04 fix, see below);
+//   - wp-admin geo: `starts_with` + the exact-path exemption (admin-ajax.php since the 2026-10-04 fix, plus the
+//     password-strength-meter files, see WP_ADMIN_EXEMPT_PATHS);
 //   - front-end geo: one clause APPENDED, `and not ends_with(http.host, "-media.<zone>")` (the media
 //     hosts, Jason 2026-10-07). The live text is an exact prefix of the new text;
 //   - the agent skip: `(http.host eq "cell-syd.doubleyoup.com" and starts_with(http.request.uri.path,
@@ -283,21 +285,36 @@ function countrySetExpression(codes: readonly string[]): string {
 }
 
 /**
- * The ONE path BOTH the admin geo-lockdown and the login gate exempt, built once so the two rules
- * cannot drift apart on it.
+ * The EXACT paths BOTH the admin geo-lockdown and the login gate exempt, built once so the two rules
+ * cannot drift apart on them.
  *
  * WHY admin-ajax.php is exempt from an "admin" rule: despite living under /wp-admin/ it serves
  * FRONT-END functionality in most themes and plugins — contact forms, add-to-cart, search filters,
  * load-more. Blocking or challenging it breaks ordinary visitors on the PUBLIC site, silently and
  * half-way (the page renders, the interactions fail). It is not an admin surface in practice.
  *
- * It is still covered by the country BLOCK rule, which runs FIRST, so a blocked country gets no
- * admin-ajax either — and by the front-end challenge, like every other front-end request.
+ * WHY the password-strength-meter files are exempt: WordPress core serves them from /wp-admin/js/, but
+ * front-end plugins enqueue them. WooCommerce loads password-strength-meter.min.js on cart, checkout
+ * and my-account. A shopper has no clearance cookie, and a `<script>` load cannot solve a managed
+ * challenge, so the gate left the strength meter broken and the page threw a JS error (145 challenges
+ * and 8 geo blocks in 24 h on one agency zone, doubleyoup#881). The un-minified file is what
+ * SCRIPT_DEBUG serves.
+ *
+ * ONLY STATIC FILES MAY BE ADDED TO THIS LIST. Every entry is an EXACT path (a set membership test is
+ * equality, never a prefix), and never a `.php` path other than admin-ajax.php: a script that runs
+ * code is an attack surface, a static core file is not. /wp-login.php is never exempt.
+ *
+ * Every path is still covered by the country BLOCK rule, which runs FIRST, so a blocked country gets
+ * none of them — and by the front-end challenge, like every other front-end request.
  */
-const WP_ADMIN_AJAX_PATH = "/wp-admin/admin-ajax.php";
+const WP_ADMIN_EXEMPT_PATHS: readonly string[] = [
+  "/wp-admin/admin-ajax.php",
+  "/wp-admin/js/password-strength-meter.js",
+  "/wp-admin/js/password-strength-meter.min.js",
+];
 
-function wpAdminAjaxExemptionClause(): string {
-  return `not (http.request.uri.path eq "${WP_ADMIN_AJAX_PATH}")`;
+function wpAdminExemptPathsClause(): string {
+  return `not (http.request.uri.path in ${quotedSet(WP_ADMIN_EXEMPT_PATHS)})`;
 }
 
 /** The uniform country-BLOCK expression. Null for an empty set (CF rejects `{}`; it means "block nothing"). */
@@ -336,7 +353,7 @@ export function wafWpAdminGeoExpression(codes: readonly string[]): string | null
   }
   return (
     `(starts_with(http.request.uri.path, "/wp-admin") or http.request.uri.path eq "/wp-login.php") ` +
-    `and ${wpAdminAjaxExemptionClause()} ` +
+    `and ${wpAdminExemptPathsClause()} ` +
     `and not (${countrySetExpression(normalized)})`
   );
 }
@@ -348,7 +365,8 @@ export function wafWpAdminGeoExpression(codes: readonly string[]): string | null
  * forgeable by an attacker and would defeat the whole gate. So:
  *
  *  - /wp-login.php  -> challenge with NO exemptions (the unbypassable brute-force gate).
- *  - /wp-admin/*    -> challenge, EXCEPT admin-ajax.php (front-end AJAX for most themes and plugins).
+ *  - /wp-admin/*    -> challenge, EXCEPT admin-ajax.php (front-end AJAX for most themes and plugins) and the
+ *    password-strength-meter static files (front-end plugins enqueue them; see WP_ADMIN_EXEMPT_PATHS).
  *    There is NO logged-in-cookie exemption any more (doubleyoup#759): anyone can send a
  *    `wordpress_logged_in_*` cookie, so it spared forgers as well as admins. A logged-in admin now
  *    meets the managed challenge on /wp-admin/ too; Cloudflare's clearance cookie then spares them
@@ -364,10 +382,10 @@ export function wafLoginGateExpression(): string {
     // The login endpoint itself: challenged unconditionally (no forgeable exemption).
     '(http.request.uri.path eq "/wp-login.php")',
     "or",
-    // The admin area: challenged, but spare AJAX. The admin-ajax clause is the SAME builder the geo
-    // rule uses, so the two exemptions cannot drift apart.
+    // The admin area: challenged, but spare AJAX and the exempt static files. The clause is the SAME
+    // builder the geo rule uses, so the two exemptions cannot drift apart.
     '(starts_with(http.request.uri.path, "/wp-admin/")',
-    `and ${wpAdminAjaxExemptionClause()})`,
+    `and ${wpAdminExemptPathsClause()})`,
   ].join(" ");
 }
 
