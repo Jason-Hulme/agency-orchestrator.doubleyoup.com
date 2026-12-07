@@ -285,12 +285,21 @@ const SYD_LIVE_EXEC_SKIP_DESCRIPTION = "skip managed WAF for cell-agent exec (in
 // Deliberate change 3 (review H1, 2026-10-07): the agent skip covers EVERY path on the agent hosts.
 const EXPECTED_SYD_AGENT_SKIP_EXPRESSION = '(http.host in {"cell-syd.doubleyoup.com"})';
 
+// The live login gate text after the two deliberate changes to it: doubleyoup#759 drops the forgeable
+// logged-in cookie exemption, and doubleyoup#881 widens the admin-ajax.php exemption to the exact-path set.
+function syd_live_login_gate_without_cookie_and_with_exempt_paths(): string {
+  return SYD_LIVE_LOGIN_GATE_EXPRESSION.replace(' and not (http.cookie contains "wordpress_logged_in_"))', ")").replace(
+    'not (http.request.uri.path eq "/wp-admin/admin-ajax.php")',
+    'not (http.request.uri.path in {"/wp-admin/admin-ajax.php" "/wp-admin/js/password-strength-meter.js" "/wp-admin/js/password-strength-meter.min.js"})',
+  );
+}
+
 // NOTE the two prefixes differ ON PURPOSE and must stay different: the geo rule uses "/wp-admin"
 // (no trailing slash) so bare `/wp-admin` is caught, the login gate uses "/wp-admin/" (with)
 // because the bare path is only a 301 into the area it already gates. See the builder's comments.
 const EXPECTED_WPADMIN_GEO_EXPRESSION =
   '(starts_with(http.request.uri.path, "/wp-admin") or http.request.uri.path eq "/wp-login.php") ' +
-  'and not (http.request.uri.path eq "/wp-admin/admin-ajax.php") ' +
+  'and not (http.request.uri.path in {"/wp-admin/admin-ajax.php" "/wp-admin/js/password-strength-meter.js" "/wp-admin/js/password-strength-meter.min.js"}) ' +
   'and not (ip.geoip.country in {"AU" "US" "GB" "NZ" "FR" "IE" "TH"})';
 
 // A wp-cli job — a SAFE read-only command (option get siteurl) by default.
@@ -1686,7 +1695,7 @@ describe("per-op params validation (Worker side — twin of the app's rules)", (
   const EXPECTED_LOGIN_GATE_EXPRESSION =
     '(http.request.uri.path eq "/wp-login.php") ' +
     'or (starts_with(http.request.uri.path, "/wp-admin/") ' +
-    'and not (http.request.uri.path eq "/wp-admin/admin-ajax.php"))';
+    'and not (http.request.uri.path in {"/wp-admin/admin-ajax.php" "/wp-admin/js/password-strength-meter.js" "/wp-admin/js/password-strength-meter.min.js"}))';
 
   // The front-end rule for WAF_RULE_PARAMS (example.com, two excluded hosts).
   const EXPECTED_FRONTEND_GEO_EXPRESSION =
@@ -1717,7 +1726,7 @@ describe("per-op params validation (Worker side — twin of the app's rules)", (
     // Deliberate change 4 (doubleyoup#759): the forgeable logged-in cookie exemption is dropped; the
     // rest of the live text is unchanged.
     expect(rules.loginGate.expression).toBe(
-      SYD_LIVE_LOGIN_GATE_EXPRESSION.replace(' and not (http.cookie contains "wordpress_logged_in_"))', ")"),
+      syd_live_login_gate_without_cookie_and_with_exempt_paths(),
     );
     expect(rules.loginGate.expression).toBe(EXPECTED_LOGIN_GATE_EXPRESSION);
     // Byte-identical to live.
@@ -2050,6 +2059,8 @@ describe("per-op params validation (Worker side — twin of the app's rules)", (
     if (match) return request.botCategory === match[1]!;
     match = /^http\.request\.uri\.path contains "(.+)"$/.exec(text);
     if (match) return request.path.includes(match[1]!);
+    match = /^http\.request\.uri\.path in \{(.+)\}$/.exec(text);
+    if (match) return setMembers(match[1]!).includes(request.path);
     match = /^http\.request\.uri\.path eq "(.+)"$/.exec(text);
     if (match) return request.path === match[1]!;
     match = /^starts_with\(http\.request\.uri\.path, "(.+)"\)$/.exec(text);
@@ -2191,6 +2202,38 @@ describe("per-op params validation (Worker side — twin of the app's rules)", (
     for (const country of ["RU", "CN", "KP"]) {
       expect(edgeVerdict({ ...ANON_PAGE, country, path: "/wp-admin/admin-ajax.php" })).toBe("block");
     }
+  });
+
+  it("waf-rule-upsert: the exempt core static files reach the origin from an allowed country with no cookies (doubleyoup#881)", () => {
+    expect(edgeVerdict({ ...ANON_PAGE, path: "/wp-admin/js/password-strength-meter.min.js" })).toBe("reaches-origin");
+    expect(edgeVerdict({ ...ANON_PAGE, path: "/wp-admin/js/password-strength-meter.js" })).toBe("reaches-origin");
+    // The rest of the admin surface stays challenged, and /wp-login.php has no exemption.
+    expect(edgeVerdict({ ...ANON_PAGE, path: "/wp-login.php" })).toBe("managed_challenge");
+    expect(edgeVerdict({ ...ANON_PAGE, path: "/wp-admin/" })).toBe("managed_challenge");
+    expect(edgeVerdict({ ...ANON_PAGE, path: "/wp-admin/js/common.min.js" })).toBe("managed_challenge");
+    // Near misses: the exemption is an exact path, never a prefix and never a .php path.
+    for (const nearMiss of [
+      "/wp-admin/js/password-strength-meter.min.js.php",
+      "/wp-admin/js/password-strength-meter.min.jsx",
+      "/wp-admin/js/password-strength-meter.min.js/x",
+      "/wp-admin/js/password-strength-meter.php",
+    ]) {
+      expect(edgeVerdict({ ...ANON_PAGE, path: nearMiss })).toBe("managed_challenge");
+    }
+  });
+
+  it("waf-rule-upsert: the exempt core static files from a NON-allowed country are not blocked by the admin geo rule, only front-end challenged (doubleyoup#881)", () => {
+    for (const exemptPath of [
+      "/wp-admin/js/password-strength-meter.min.js",
+      "/wp-admin/js/password-strength-meter.js",
+    ]) {
+      expect(edgeVerdict({ ...ANON_PAGE, country: "DE", path: exemptPath })).toBe("managed_challenge");
+      // A blocked country still gets nothing: the country rule runs first.
+      expect(edgeVerdict({ ...ANON_PAGE, country: "RU", path: exemptPath })).toBe("block");
+    }
+    expect(edgeVerdict({ ...ANON_PAGE, country: "DE", path: "/wp-admin/js/common.min.js" })).toBe("block");
+    expect(edgeVerdict({ ...ANON_PAGE, country: "DE", path: "/wp-admin/js/password-strength-meter.min.js.php" })).toBe("block");
+    expect(edgeVerdict({ ...ANON_PAGE, country: "DE", path: "/wp-admin/js/password-strength-meter.min.jsx" })).toBe("block");
   });
 
   it("waf-rule-upsert: the admin-geo rule is ANCHORED at the path root — an ordinary article is not admin", () => {
@@ -6358,7 +6401,7 @@ describe("POST /actuate route", () => {
     expect(writes[1]?.body).toMatchObject({
       description: "doubleyoup-login-gate",
       action: "managed_challenge",
-      expression: SYD_LIVE_LOGIN_GATE_EXPRESSION.replace(' and not (http.cookie contains "wordpress_logged_in_"))', ")"),
+      expression: syd_live_login_gate_without_cookie_and_with_exempt_paths(),
       position: { after: "live-wpadmin" },
     });
     expect(writes[2]?.body?.expression).toBe(
@@ -6521,6 +6564,42 @@ describe("POST /actuate route", () => {
     const patch = calls.find((call) => call.method === "PATCH");
     expect(patch?.path).toBe("/client/v4/zones/zone-1/rulesets/rs-1/rules/rule-country");
     expect(patch?.body).toEqual(countryBlock);
+  });
+
+  it("waf-rule-upsert: a zone with the OLD login gate and admin geo text gets both rules PATCHed to the exact-path set (doubleyoup#881)", async () => {
+    vi.setSystemTime(new Date(FREEZE_MS));
+    const job = wafRuleJob();
+    const signature = await signAsApp(job, privateKey);
+    const [countryBlock, wpAdminGeo, loginGate, frontendGeo, execSkip] = expectedWafRules();
+    const oldWpAdminGeoExpression =
+      '(starts_with(http.request.uri.path, "/wp-admin") or http.request.uri.path eq "/wp-login.php") ' +
+      'and not (http.request.uri.path eq "/wp-admin/admin-ajax.php") ' +
+      'and not (ip.geoip.country in {"AU" "US" "GB" "NZ" "FR" "IE" "TH"})';
+    const oldLoginGateExpression =
+      '(http.request.uri.path eq "/wp-login.php") or (starts_with(http.request.uri.path, "/wp-admin/") ' +
+      'and not (http.request.uri.path eq "/wp-admin/admin-ajax.php"))';
+    const calls = mockWafRuleApi([
+      { ...countryBlock, id: "rule-country" },
+      { ...wpAdminGeo, id: "rule-wpadmin", expression: oldWpAdminGeoExpression },
+      { ...loginGate, id: "rule-login", expression: oldLoginGateExpression },
+      { ...frontendGeo, id: "rule-frontend" },
+      { ...execSkip, id: "rule-exec" },
+    ], { managedRules: [managedExecuteRule()] });
+
+    const response = await worker.fetch(actuateRequest({ job, signature }), envWith());
+    const body = (await response.json()) as { ok: boolean; rules: Array<{ description: string; action: string }> };
+    expect(body.ok).toBe(true);
+    expect(body.rules.map((rule) => rule.action)).toEqual(["unchanged", "updated", "updated", "unchanged", "unchanged"]);
+    const writes = calls.filter((call) => call.method !== "GET");
+    expect(writes.map((call) => `${call.method} ${call.path}`)).toEqual([
+      "PATCH /client/v4/zones/zone-1/rulesets/rs-1/rules/rule-wpadmin",
+      "PATCH /client/v4/zones/zone-1/rulesets/rs-1/rules/rule-login",
+    ]);
+    expect(writes[0]?.body?.expression).toBe(EXPECTED_WPADMIN_GEO_EXPRESSION);
+    expect(writes[1]?.body?.expression).toBe(
+      '(http.request.uri.path eq "/wp-login.php") or (starts_with(http.request.uri.path, "/wp-admin/") ' +
+        'and not (http.request.uri.path in {"/wp-admin/admin-ajax.php" "/wp-admin/js/password-strength-meter.js" "/wp-admin/js/password-strength-meter.min.js"}))',
+    );
   });
 
   it("waf-rule-upsert: two rules carrying one of our descriptions => fails closed with NO write at all", async () => {
