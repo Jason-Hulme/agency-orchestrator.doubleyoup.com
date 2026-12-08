@@ -352,15 +352,23 @@ export function encodeS3KeyPath(key: string): string {
  * presigners so an upload and a download address the same object identically.
  */
 function s3ObjectUrl(options: PresignS3ObjectOptions): string {
-  const encodedKey = encodeS3KeyPath(options.key);
+  return `${s3BucketUrl(options)}/${encodeS3KeyPath(options.key)}`;
+}
+
+/**
+ * The S3 wire URL of a bucket, without a trailing slash: `<endpoint>/<bucket>` (path style) when `endpoint` is set,
+ * `https://<bucket>.s3.<region>.amazonaws.com` (virtual-hosted) when it is not. Object URLs append `/<encoded key>`;
+ * a ListObjectsV2 request appends `/?list-type=2...` (agency-orchestrator#133), so both address the bucket the same way.
+ */
+export function s3BucketUrl(options: { endpoint?: string; bucket: string; region: string }): string {
   if (options.endpoint) {
     const endpoint = new URL(options.endpoint);
     // Keep any path prefix the endpoint carries (normally none — R2 endpoints are bare hosts),
     // minus a trailing slash so the join never produces "//".
     const basePath = endpoint.pathname.replace(/\/+$/, "");
-    return `${endpoint.protocol}//${endpoint.host}${basePath}/${awsUriEncodeComponent(options.bucket)}/${encodedKey}`;
+    return `${endpoint.protocol}//${endpoint.host}${basePath}/${awsUriEncodeComponent(options.bucket)}`;
   }
-  return `https://${options.bucket}.s3.${options.region}.amazonaws.com/${encodedKey}`;
+  return `https://${options.bucket}.s3.${options.region}.amazonaws.com`;
 }
 
 /** Presign one object for `method`, valid for `expiresSeconds`. The shared core of the two exports. */

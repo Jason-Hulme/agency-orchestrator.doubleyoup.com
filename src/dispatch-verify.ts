@@ -158,6 +158,9 @@ export const DISPATCH_OPS = [
   // agency-orchestrator#90: a short-lived Google Drive token from the agency's own service-account key, for the
   // backup runner's uploads to the agency's Shared Drive.
   "media-backup-drive-token",
+  // agency-orchestrator#133 (hub#892): a presigned GET of one site's newest Tier-2 full archive in the Worker's own
+  // S3_BUCKET, for the backup runner's copy to the agency's Shared Drive.
+  "media-backup-full-archive-read",
   // hub#476 / planning/58 §6 — self-hosted servers. Three SSH ops that log in with the agency's own key
   // (SELF_HOSTED_<N>_SSH_KEY) to a host key the agency pinned (SELF_HOSTED_<N>_HOST_KEY), and eight host-agent ops
   // that reach the server's host-agent over the cell's tunnel with sealed requests (HOST_AGENT_MASTER_KEY).
