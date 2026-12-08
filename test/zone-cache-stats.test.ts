@@ -35,8 +35,27 @@ function row(host: string, count: number) {
   return { count, dimensions: { clientRequestHTTPHost: host } };
 }
 
-function analytics(all: unknown = [], cached: unknown = []): Response {
-  return json({ data: { viewer: { zones: [{ all, cached }] } } });
+// Hour 0 is the first hour of the window.
+function hourStart(hourIndex: number): string {
+  return new Date(Date.parse(WINDOW_START) + hourIndex * 3_600_000).toISOString();
+}
+
+function originRow(host: string, hourIndex: number, count: number, averageMs: number) {
+  return { count, avg: { originResponseDurationMs: averageMs }, dimensions: { clientRequestHTTPHost: host, datetimeHour: hourStart(hourIndex) } };
+}
+
+function secondsByHour(values: Record<number, number>): number[] {
+  const hours = new Array<number>(24).fill(0);
+  for (const [hourIndex, seconds] of Object.entries(values)) {
+    hours[Number(hourIndex)] = seconds;
+  }
+  return hours;
+}
+
+const NO_ORIGIN = { originRequests: 0, originSecondsByHour: secondsByHour({}) };
+
+function analytics(all: unknown = [], cached: unknown = [], origin: unknown = []): Response {
+  return json({ data: { viewer: { zones: [{ all, cached, origin }] } } });
 }
 
 interface Query {
@@ -45,6 +64,7 @@ interface Query {
     zoneTag: string;
     allFilter?: Record<string, unknown>;
     cachedFilter?: Record<string, unknown>;
+    originFilter?: Record<string, unknown>;
   };
 }
 
@@ -129,8 +149,15 @@ describe("collection query and scope", () => {
         zoneTag: ZONE_ID,
         allFilter: common,
         cachedFilter: { ...common, cacheStatus_in: ["hit", "stale", "updating"] },
+        // Exactly these clauses: all origin work is load, so no source, type, status, path, agent or cache filter.
+        originFilter: { datetime_geq: WINDOW_START, datetime_lt: WINDOW_END, originResponseDurationMs_gt: 0 },
       });
       expect(query.query).toContain("orderBy: [clientRequestHTTPHost_ASC]");
+      expect(query.query).toContain("orderBy: [clientRequestHTTPHost_ASC, datetimeHour_ASC]");
+      expect(query.query).toContain("origin: httpRequestsAdaptiveGroups(limit: 10000");
+      expect(query.query).toContain("avg { originResponseDurationMs }");
+      expect(query.query).toContain("dimensions { clientRequestHTTPHost datetimeHour }");
+      expect(query.query).toContain("$originFilter: ZoneHttpRequestsAdaptiveGroupsFilter_InputObject!");
       expect(query.query).toContain("limit: 10000");
       expect(query.query).not.toMatch(/mutation|clientIP|cookie|URI|sampleInterval/);
       return analytics([row("customer.example", 200.5), row("www.customer.example", 100)], [row("customer.example", 125)]);
@@ -139,8 +166,8 @@ describe("collection query and scope", () => {
     expect(result).toEqual({
       ok: true, op: "zone-cache-stats", windowStart: WINDOW_START, windowEnd: WINDOW_END,
       hosts: [
-        { host: "customer.example", pages200: 200.5, cached200: 125 },
-        { host: "www.customer.example", pages200: 100, cached200: 0 },
+        { host: "customer.example", pages200: 200.5, cached200: 125, ...NO_ORIGIN },
+        { host: "www.customer.example", pages200: 100, cached200: 0, ...NO_ORIGIN },
       ],
     });
     expect(String(fetchMock.mock.calls[0][0])).toContain("name=agency.example");
@@ -154,7 +181,7 @@ describe("collection query and scope", () => {
       [ZONE, { id: SECOND_ZONE_ID, name: "second.example" }],
     );
     const result = await actuateZoneCacheStats(PARAMS, environment({ CF_CUSTOM_HOSTNAME_ZONE: undefined }));
-    expect(result).toMatchObject({ ok: true, hosts: [{ host: "customer.example", pages200: 150, cached200: 40 }] });
+    expect(result).toMatchObject({ ok: true, hosts: [{ host: "customer.example", pages200: 150, cached200: 40, ...NO_ORIGIN }] });
     expect(String(fetchMock.mock.calls[0][0])).not.toContain("name=");
     expect(fetchMock).toHaveBeenCalledTimes(3);
   });
@@ -190,7 +217,7 @@ describe("collection query and scope", () => {
   it("normalizes host casing without losing contributions", async () => {
     mockAnalytics(() => analytics([row("CUSTOMER.EXAMPLE", 10), row("customer.example", 20)], [row("customer.example", 5)]));
     expect(await actuateZoneCacheStats(PARAMS, environment())).toMatchObject({
-      ok: true, hosts: [{ host: "customer.example", pages200: 30, cached200: 5 }],
+      ok: true, hosts: [{ host: "customer.example", pages200: 30, cached200: 5, ...NO_ORIGIN }],
     });
   });
 
@@ -216,8 +243,8 @@ describe("collection query and scope", () => {
     expect(result.ok).toBe(true);
     if (!result.ok) return;
     expect(result.hosts).toHaveLength(20_001);
-    expect(result.hosts[0]).toEqual({ host: "h00000.example", pages200: 10, cached200: 2 });
-    expect(result.hosts.at(-1)).toEqual({ host: "last.example", pages200: 50, cached200: 0 });
+    expect(result.hosts[0]).toEqual({ host: "h00000.example", pages200: 10, cached200: 2, ...NO_ORIGIN });
+    expect(result.hosts.at(-1)).toEqual({ host: "last.example", pages200: 50, cached200: 0, ...NO_ORIGIN });
     expect(queries).toHaveLength(3);
   });
 
@@ -238,9 +265,172 @@ describe("collection query and scope", () => {
   });
 });
 
+describe("origin alias", () => {
+  it("reports origin requests and origin seconds per hour (count x average / 1000)", async () => {
+    mockAnalytics(() => analytics(
+      [row("customer.example", 10)],
+      [],
+      [originRow("customer.example", 0, 100, 200), originRow("customer.example", 5, 10, 1500), originRow("customer.example", 23, 4, 250)],
+    ));
+    expect(await actuateZoneCacheStats(PARAMS, environment())).toEqual({
+      ok: true, op: "zone-cache-stats", windowStart: WINDOW_START, windowEnd: WINDOW_END,
+      hosts: [{
+        host: "customer.example", pages200: 10, cached200: 0,
+        originRequests: 114, originSecondsByHour: secondsByHour({ 0: 20, 5: 15, 23: 1 }),
+      }],
+    });
+  });
+
+  it("lists an origin-only host with zero pages and a host without origin rows with zero origin work", async () => {
+    mockAnalytics(() => analytics(
+      [row("pages.example", 10)],
+      [row("pages.example", 4)],
+      [originRow("admin-only.example", 3, 8, 500)],
+    ));
+    expect(await actuateZoneCacheStats(PARAMS, environment())).toEqual({
+      ok: true, op: "zone-cache-stats", windowStart: WINDOW_START, windowEnd: WINDOW_END,
+      hosts: [
+        { host: "admin-only.example", pages200: 0, cached200: 0, originRequests: 8, originSecondsByHour: secondsByHour({ 3: 4 }) },
+        { host: "pages.example", pages200: 10, cached200: 4, ...NO_ORIGIN },
+      ],
+    });
+  });
+
+  it("sums case-folded hosts, also within one hour, and drops ports and IP literals", async () => {
+    mockAnalytics(() => analytics([], [], [
+      originRow("192.0.2.1", 0, 5, 100),
+      originRow("CUSTOMER.EXAMPLE", 2, 10, 100),
+      originRow("CUSTOMER.EXAMPLE", 4, 10, 100),
+      originRow("customer.example", 2, 30, 100),
+      originRow("customer.example:8443", 2, 7, 100),
+    ]));
+    const result = await actuateZoneCacheStats(PARAMS, environment());
+    expect(result).toMatchObject({
+      ok: true,
+      hosts: [{ host: "customer.example", pages200: 0, cached200: 0, originRequests: 50, originSecondsByHour: secondsByHour({ 2: 4, 4: 1 }) }],
+    });
+    if (result.ok) expect(result.hosts).toHaveLength(1);
+  });
+
+  it("sums origin work across zones", async () => {
+    mockAnalytics(
+      (query) => analytics([], [], [originRow("customer.example", 1, query.variables.zoneTag === ZONE_ID ? 10 : 20, 100)]),
+      [ZONE, { id: SECOND_ZONE_ID, name: "second.example" }],
+    );
+    expect(await actuateZoneCacheStats(PARAMS, environment({ CF_CUSTOM_HOSTNAME_ZONE: undefined }))).toMatchObject({
+      ok: true, hosts: [{ host: "customer.example", originRequests: 30, originSecondsByHour: secondsByHour({ 1: 3 }) }],
+    });
+  });
+
+  it("pages by (host, hour): a page that ends in the middle of a host loses no row and counts none twice", async () => {
+    // 5,000 hosts with hours 0 and 1 fill the page, so it ends at (h04999.example, hour 1), inside that host.
+    const firstPage = Array.from({ length: 10_000 }, (_, index) => originRow(`h${String(Math.floor(index / 2)).padStart(5, "0")}.example`, index % 2, 1, 1000));
+    expect(firstPage.at(-1)!.dimensions).toEqual({ clientRequestHTTPHost: "h04999.example", datetimeHour: hourStart(1) });
+    const queries: Query[] = [];
+    mockAnalytics((query) => {
+      queries.push(query);
+      if (queries.length === 1) {
+        expect(query.variables.originFilter).toEqual({ datetime_geq: WINDOW_START, datetime_lt: WINDOW_END, originResponseDurationMs_gt: 0 });
+        return analytics([], [], firstPage);
+      }
+      // The next page restarts at the last host (inclusive) and repeats its already counted hours 0 and 1.
+      expect(query.variables.originFilter).toEqual({
+        datetime_geq: WINDOW_START, datetime_lt: WINDOW_END, originResponseDurationMs_gt: 0, clientRequestHTTPHost_geq: "h04999.example",
+      });
+      expect(query.variables).not.toHaveProperty("allFilter");
+      expect(query.variables).not.toHaveProperty("cachedFilter");
+      return analytics([], [], [originRow("h04999.example", 0, 1, 1000), originRow("h04999.example", 1, 1, 1000), originRow("h04999.example", 7, 2, 1000), originRow("h05000.example", 3, 4, 500)]);
+    });
+    const result = await actuateZoneCacheStats(PARAMS, environment());
+    expect(result.ok).toBe(true);
+    if (!result.ok) return;
+    expect(queries).toHaveLength(2);
+    const byHost = new Map(result.hosts.map((entry) => [entry.host, entry]));
+    // hours 0 and 1 once (not twice) plus the new row on the second page.
+    expect(byHost.get("h04999.example")).toMatchObject({ originRequests: 4, originSecondsByHour: secondsByHour({ 0: 1, 1: 1, 7: 2 }) });
+    expect(byHost.get("h05000.example")).toMatchObject({ originRequests: 4, originSecondsByHour: secondsByHour({ 3: 2 }) });
+    const totalRequests = result.hosts.reduce((sum, entry) => sum + entry.originRequests, 0);
+    // 10,000 first-page rows of count 1, plus 2 + 4 new on the second page (the repeated rows are not counted again).
+    expect(totalRequests).toBe(10_000 + 6);
+  });
+
+  it("keeps the host cursor of all and cached independent of the origin cursor", async () => {
+    const hostRows = Array.from({ length: 10_000 }, (_, index) => row(`h${String(index).padStart(5, "0")}.example`, 1));
+    const queries: Query[] = [];
+    mockAnalytics((query) => {
+      queries.push(query);
+      if (queries.length === 1) {
+        return analytics(hostRows, [], [originRow("a.example", 0, 1, 1000)]);
+      }
+      expect(query.variables.allFilter?.clientRequestHTTPHost_gt).toBe("h09999.example");
+      expect(query.variables).not.toHaveProperty("originFilter");
+      expect(query.query).not.toContain("origin:");
+      return analytics([], [], undefined);
+    });
+    const result = await actuateZoneCacheStats(PARAMS, environment());
+    expect(result.ok).toBe(true);
+    expect(queries).toHaveLength(2);
+  });
+
+  it("fails closed when an origin page makes no progress", async () => {
+    const firstPage = Array.from({ length: 10_000 }, (_, index) => originRow(`h${String(Math.floor(index / 24)).padStart(5, "0")}.example`, index % 24, 1, 100));
+    const queries: Query[] = [];
+    mockAnalytics((query) => {
+      queries.push(query);
+      // The second page repeats the same full page: everything is at or before the cursor.
+      return analytics([], [], firstPage);
+    });
+    expect(await actuateZoneCacheStats(PARAMS, environment())).toMatchObject({ ok: false, reason: "collection-failed" });
+    expect(queries).toHaveLength(2);
+  });
+
+  it.each([
+    ["rows out of host order", [originRow("z.example", 0, 1, 100), originRow("a.example", 0, 1, 100)]],
+    ["rows out of hour order", [originRow("a.example", 3, 1, 100), originRow("a.example", 2, 1, 100)]],
+    ["a repeated (host, hour)", [originRow("a.example", 3, 1, 100), originRow("a.example", 3, 1, 100)]],
+    ["a hour before the window", [originRow("a.example", -1, 1, 100)]],
+    ["the hour that ends the window", [originRow("a.example", 24, 1, 100)]],
+    ["an hour that is not on the hour", [{ ...originRow("a.example", 3, 1, 100), dimensions: { clientRequestHTTPHost: "a.example", datetimeHour: "2026-12-03T13:30:00.000Z" } }]],
+    ["an unparsable hour", [{ ...originRow("a.example", 3, 1, 100), dimensions: { clientRequestHTTPHost: "a.example", datetimeHour: "not-a-date" } }]],
+    ["a missing hour", [{ ...originRow("a.example", 3, 1, 100), dimensions: { clientRequestHTTPHost: "a.example" } }]],
+    ["a missing average", [{ count: 1, dimensions: originRow("a.example", 3, 1, 100).dimensions }]],
+    ["an invalid host", [originRow("a.example/private", 3, 1, 100)]],
+    ["a negative count", [originRow("a.example", 3, -1, 100)]],
+    ["a non-finite count", [originRow("a.example", 3, Number.POSITIVE_INFINITY, 100)]],
+    ["a string count", [originRow("a.example", 3, "1" as unknown as number, 100)]],
+    ["a negative average", [originRow("a.example", 3, 1, -5)]],
+    ["a non-finite average", [originRow("a.example", 3, 1, Number.POSITIVE_INFINITY)]],
+    ["a string average", [originRow("a.example", 3, 1, "5" as unknown as number)]],
+    ["seconds that overflow", [originRow("a.example", 3, Number.MAX_SAFE_INTEGER, Number.MAX_VALUE)]],
+  ])("fails closed on %s", async (_name, originRows) => {
+    mockAnalytics(() => analytics([], [], originRows));
+    const result = await actuateZoneCacheStats(PARAMS, environment());
+    expect(result).toMatchObject({ ok: false, reason: "collection-failed" });
+    expect(result).not.toHaveProperty("hosts");
+  });
+
+  it("fails closed when origin hosts push the union past the host limit", async () => {
+    const pageSize = 10_000;
+    const queries: Query[] = [];
+    mockAnalytics((query) => {
+      queries.push(query);
+      const page = queries.length;
+      const originRows = Array.from({ length: pageSize }, (_, index) => originRow(`o${String(page).padStart(2, "0")}${String(index).padStart(5, "0")}.example`, 0, 1, 100));
+      if (page === 1) {
+        // 10,000 hosts from all alone, with different names than the origin hosts.
+        return analytics(Array.from({ length: pageSize }, (_, index) => row(`a${String(index).padStart(5, "0")}.example`, 1)), [], originRows);
+      }
+      return analytics([], [], originRows);
+    });
+    expect(await actuateZoneCacheStats(PARAMS, environment())).toMatchObject({ ok: false, reason: "collection-failed" });
+    expect(JSON.stringify(vi.mocked(console.warn).mock.calls)).toContain("Analytics host limit exceeded");
+  });
+});
+
 describe("closed failures and privacy", () => {
   it.each([
     ["missing alias", { data: { viewer: { zones: [{ all: [] }] } } }],
+    ["missing origin alias", { data: { viewer: { zones: [{ all: [], cached: [] }] } } }],
     ["unavailable zone", { data: { viewer: { zones: [] } } }],
     ["null zone", { data: { viewer: { zones: [null] } } }],
     ["missing data", {}],
@@ -399,7 +589,7 @@ describe("signed dispatch path", () => {
 
     const result = await worker.fetch(signed.clone(), env);
     expect(result.status).toBe(200);
-    expect(await result.json()).toMatchObject({ ok: true, op: "zone-cache-stats", hosts: [{ host: "customer.example", pages200: 5, cached200: 0 }] });
+    expect(await result.json()).toMatchObject({ ok: true, op: "zone-cache-stats", hosts: [{ host: "customer.example", pages200: 5, cached200: 0, ...NO_ORIGIN }] });
     expect(consume).toHaveBeenCalledTimes(1);
     expect((await worker.fetch(signed, env)).status).toBe(401);
     expect(fetchMock).toHaveBeenCalledTimes(2);
@@ -419,6 +609,8 @@ describe("Analytics Read advisory", () => {
       expect(query.variables.allFilter).toMatchObject({ datetime_geq: WINDOW_START, datetime_lt: WINDOW_END, edgeResponseStatus: 200, edgeResponseContentTypeName: "html", requestSource: "eyeball", clientRequestPath_notlike: "/wp-admin/%", userAgent_notlike: "%Uptime-Kuma%" });
       expect(query.variables.cachedFilter).toMatchObject({ clientRequestPath_notlike: "/wp-admin/%", userAgent_notlike: "%Uptime-Kuma%" });
       expect(query.variables.cachedFilter?.cacheStatus_in).toEqual(["hit", "stale", "updating"]);
+      expect(query.variables.originFilter).toEqual({ datetime_geq: WINDOW_START, datetime_lt: WINDOW_END, originResponseDurationMs_gt: 0 });
+      expect(query.query).toContain("origin: httpRequestsAdaptiveGroups(limit: 1,");
       return analytics();
     }, [ZONE, { id: SECOND_ZONE_ID, name: "second.example" }]);
     expect(await probeAnalyticsScope(environment({ CF_CUSTOM_HOSTNAME_ZONE: undefined }))).toMatchObject({ canReadAnalytics: true });

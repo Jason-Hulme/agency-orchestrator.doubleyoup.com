@@ -15,6 +15,7 @@ const ZONE_PAGE_SIZE = 50;
 const MAX_HOSTS = 50_000;
 // Leave room below the Worker's subrequest limit. Limits fail closed, never truncate a measurement.
 const MAX_REQUESTS = 40;
+const CACHE_STATS_HOURS = CACHE_STATS_WINDOW_MS / CACHE_STATS_HOUR_MS;
 const REQUEST_TIMEOUT_MS = 10_000;
 const COLLECTION_TIMEOUT_MS = 60_000;
 const RESPONSE_MAX_BYTES = 8 * 1024 * 1024;
@@ -31,6 +32,10 @@ export interface HostCacheStats {
   host: string;
   pages200: number;
   cached200: number;
+  // Origin (web node) work of every request to the host, not only counted pages.
+  originRequests: number;
+  // Exactly CACHE_STATS_HOURS values, hour 0 is the first hour of the window.
+  originSecondsByHour: number[];
 }
 
 export type ZoneCacheStatsResult =
@@ -167,17 +172,66 @@ async function selectedZones(env: Env, token: string, budget: RequestBudget): Pr
   return { ok: true, ids };
 }
 
-type Alias = "all" | "cached";
+type HostAlias = "all" | "cached";
 interface HostPage {
   counts: Map<string, number>;
   nextCursor: string | null;
+}
+
+interface OriginTotals {
+  requests: number;
+  secondsByHour: number[];
+}
+
+// The origin alias pages by (host, hour). The raw host is kept as Cloudflare returned it, because
+// Cloudflare orders and filters on the raw value, not on the lower-cased one.
+interface OriginCursor {
+  host: string;
+  hourMs: number;
+}
+
+interface OriginPage {
+  totals: Map<string, OriginTotals>;
+  nextCursor: OriginCursor | null;
+}
+
+// An alias that is absent has finished. "first" asks for the first page of the origin alias.
+interface PageCursors {
+  all?: string;
+  cached?: string;
+  origin?: "first" | OriginCursor;
+}
+
+interface AnalyticsPages {
+  all?: HostPage;
+  cached?: HostPage;
+  origin?: OriginPage;
+}
+
+function emptyOriginTotals(): OriginTotals {
+  return { requests: 0, secondsByHour: new Array<number>(CACHE_STATS_HOURS).fill(0) };
+}
+
+// Adds one origin total to another. Returns false when the sum is not a usable measurement.
+function addOriginTotals(target: OriginTotals, addition: OriginTotals): boolean {
+  target.requests += addition.requests;
+  if (!Number.isFinite(target.requests) || target.requests > Number.MAX_SAFE_INTEGER) {
+    return false;
+  }
+  for (let hour = 0; hour < CACHE_STATS_HOURS; hour += 1) {
+    target.secondsByHour[hour] += addition.secondsByHour[hour];
+    if (!Number.isFinite(target.secondsByHour[hour])) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function analyticsQuery(
   zoneId: string,
   windowStart: string,
   windowEnd: string,
-  cursors: Partial<Record<Alias, string>>,
+  cursors: PageCursors,
   limit: number,
 ): { query: string; variables: Record<string, unknown> } {
   const declarations = ["$zoneTag: String!"];
@@ -210,6 +264,28 @@ function analyticsQuery(
     fields.push(`${alias}: httpRequestsAdaptiveGroups(limit: ${limit}, orderBy: [clientRequestHTTPHost_ASC], filter: $${alias}Filter) {
       count
       dimensions { clientRequestHTTPHost }
+    }`);
+  }
+  const originCursor = cursors.origin;
+  if (originCursor !== undefined) {
+    declarations.push("$originFilter: ZoneHttpRequestsAdaptiveGroupsFilter_InputObject!");
+    // Deliberately no requestSource, content type, status, path, user agent or cache status filter:
+    // all origin work is load, from editors, admin-ajax, wp-json, monitors and bots alike.
+    const originFilter: Record<string, unknown> = {
+      datetime_geq: windowStart,
+      datetime_lt: windowEnd,
+      originResponseDurationMs_gt: 0,
+    };
+    if (originCursor !== "first") {
+      // A page can end in the middle of a host, so the next page starts at that host again
+      // and readOriginPage skips the rows it has already counted.
+      originFilter.clientRequestHTTPHost_geq = originCursor.host;
+    }
+    variables.originFilter = originFilter;
+    fields.push(`origin: httpRequestsAdaptiveGroups(limit: ${limit}, orderBy: [clientRequestHTTPHost_ASC, datetimeHour_ASC], filter: $originFilter) {
+      count
+      avg { originResponseDurationMs }
+      dimensions { clientRequestHTTPHost datetimeHour }
     }`);
   }
   return {
@@ -257,15 +333,100 @@ function readHostPage(raw: unknown, cursor: string, limit: number): HostPage | C
   return { counts, nextCursor };
 }
 
+// Orders two (host, hour) positions: negative when left is first, 0 when equal, positive when left is later.
+function compareOriginPosition(left: OriginCursor, right: OriginCursor): number {
+  if (left.host < right.host) {
+    return -1;
+  }
+  if (left.host > right.host) {
+    return 1;
+  }
+  return left.hourMs - right.hourMs;
+}
+
+function readOriginPage(
+  raw: unknown,
+  cursor: "first" | OriginCursor,
+  limit: number,
+  windowStartMs: number,
+): OriginPage | CollectionFailure {
+  if (!Array.isArray(raw) || raw.length > limit) {
+    return failure("Cloudflare returned an invalid analytics origin page.");
+  }
+  const totals = new Map<string, OriginTotals>();
+  let previousPosition: OriginCursor | null = null;
+  for (const row of raw) {
+    if (!isRecord(row) || !isRecord(row.dimensions) || typeof row.dimensions.clientRequestHTTPHost !== "string" ||
+        typeof row.dimensions.datetimeHour !== "string" || !isRecord(row.avg) ||
+        typeof row.count !== "number" || !Number.isFinite(row.count) || row.count < 0 || row.count > Number.MAX_SAFE_INTEGER ||
+        typeof row.avg.originResponseDurationMs !== "number" || !Number.isFinite(row.avg.originResponseDurationMs) ||
+        row.avg.originResponseDurationMs < 0) {
+      return failure("Cloudflare returned a malformed origin row.");
+    }
+    const host = row.dimensions.clientRequestHTTPHost;
+    if (host.length === 0 || host.length > 320) {
+      return failure("Cloudflare returned an invalid analytics hostname.");
+    }
+    const hourMs = Date.parse(row.dimensions.datetimeHour);
+    const hourIndex = (hourMs - windowStartMs) / CACHE_STATS_HOUR_MS;
+    if (!Number.isInteger(hourIndex) || hourIndex < 0 || hourIndex >= CACHE_STATS_HOURS) {
+      return failure("Cloudflare returned an origin hour outside the window.");
+    }
+    const position: OriginCursor = { host, hourMs };
+    if (previousPosition !== null && compareOriginPosition(position, previousPosition) <= 0) {
+      return failure("Cloudflare analytics origin pagination did not progress.");
+    }
+    previousPosition = position;
+    if (cursor !== "first") {
+      const againstCursor = compareOriginPosition(position, cursor);
+      if (host < cursor.host) {
+        return failure("Cloudflare analytics origin pagination did not progress.");
+      }
+      // The page starts at the cursor host again. Rows at or before the cursor are already counted.
+      if (againstCursor <= 0) {
+        continue;
+      }
+    }
+    // Bot probes can carry ports or IP literals. They are not site hosts and must not leave the Worker.
+    if (host.includes(":") || /^\d+(?:\.\d+){3}$/.test(host)) {
+      continue;
+    }
+    if (!isCustomHostnameFqdn(host.toLowerCase())) {
+      return failure("Cloudflare returned an invalid analytics hostname.");
+    }
+    const normalizedHost = host.toLowerCase();
+    const rowTotals = emptyOriginTotals();
+    rowTotals.requests = row.count;
+    rowTotals.secondsByHour[hourIndex] = row.count * row.avg.originResponseDurationMs / 1000;
+    let hostTotals = totals.get(normalizedHost);
+    if (hostTotals === undefined) {
+      hostTotals = emptyOriginTotals();
+      totals.set(normalizedHost, hostTotals);
+    }
+    if (!addOriginTotals(hostTotals, rowTotals)) {
+      return failure("Normalized origin totals are unusable.");
+    }
+  }
+  let nextCursor: OriginCursor | null = null;
+  if (raw.length === limit && previousPosition !== null) {
+    // A full page that ends at or before the cursor would ask for the same page again.
+    if (cursor !== "first" && compareOriginPosition(previousPosition, cursor) <= 0) {
+      return failure("Cloudflare analytics origin pagination did not progress.");
+    }
+    nextCursor = previousPosition;
+  }
+  return { totals, nextCursor };
+}
+
 async function analyticsPage(
   token: string,
   zoneId: string,
   windowStart: string,
   windowEnd: string,
-  cursors: Partial<Record<Alias, string>>,
+  cursors: PageCursors,
   limit: number,
   budget: RequestBudget,
-): Promise<{ ok: true; pages: Partial<Record<Alias, HostPage>> } | CollectionFailure> {
+): Promise<{ ok: true; pages: AnalyticsPages } | CollectionFailure> {
   const response = await cloudflareRead("/graphql", token, budget, analyticsQuery(zoneId, windowStart, windowEnd, cursors, limit));
   if (!response.ok) {
     return response;
@@ -295,7 +456,7 @@ async function analyticsPage(
   if (!isRecord(zone)) {
     return failure("Cloudflare returned an invalid analytics zone.");
   }
-  const pages: Partial<Record<Alias, HostPage>> = {};
+  const pages: AnalyticsPages = {};
   for (const alias of ["all", "cached"] as const) {
     const cursor = cursors[alias];
     if (cursor === undefined) {
@@ -307,6 +468,15 @@ async function analyticsPage(
     }
     pages[alias] = page;
   }
+  const originCursor = cursors.origin;
+  if (originCursor !== undefined) {
+    const windowStartMs = Date.parse(windowStart);
+    const originPage = readOriginPage(zone.origin, originCursor, limit, windowStartMs);
+    if ("ok" in originPage) {
+      return originPage;
+    }
+    pages.origin = originPage;
+  }
   return { ok: true, pages };
 }
 
@@ -317,8 +487,11 @@ async function zoneCounts(
   windowEnd: string,
   budget: RequestBudget,
 ): Promise<{ ok: true; hosts: HostCacheStats[] } | CollectionFailure> {
-  const cursors: Partial<Record<Alias, string>> = { all: "", cached: "" };
+  const cursors: PageCursors = { all: "", cached: "", origin: "first" };
   const counts = { all: new Map<string, number>(), cached: new Map<string, number>() };
+  const originTotals = new Map<string, OriginTotals>();
+  // MAX_HOSTS applies to the union of the hosts of all three aliases.
+  const knownHosts = new Set<string>();
   while (Object.keys(cursors).length > 0) {
     const response = await analyticsPage(token, zoneId, windowStart, windowEnd, cursors, HOST_PAGE_SIZE, budget);
     if (!response.ok) {
@@ -335,7 +508,8 @@ async function zoneCounts(
           return failure("Accumulated request counts are unusable.");
         }
         counts[alias].set(host, total);
-        if (counts[alias].size > MAX_HOSTS) {
+        knownHosts.add(host);
+        if (knownHosts.size > MAX_HOSTS) {
           return failure("Analytics host limit exceeded; collection is incomplete.");
         }
       }
@@ -343,6 +517,28 @@ async function zoneCounts(
         delete cursors[alias];
       } else {
         cursors[alias] = page.nextCursor;
+      }
+    }
+    const originPage = response.pages.origin;
+    if (originPage !== undefined) {
+      for (const [host, pageTotals] of originPage.totals) {
+        let hostTotals = originTotals.get(host);
+        if (hostTotals === undefined) {
+          hostTotals = emptyOriginTotals();
+          originTotals.set(host, hostTotals);
+        }
+        if (!addOriginTotals(hostTotals, pageTotals)) {
+          return failure("Accumulated origin totals are unusable.");
+        }
+        knownHosts.add(host);
+        if (knownHosts.size > MAX_HOSTS) {
+          return failure("Analytics host limit exceeded; collection is incomplete.");
+        }
+      }
+      if (originPage.nextCursor === null) {
+        delete cursors.origin;
+      } else {
+        cursors.origin = originPage.nextCursor;
       }
     }
   }
@@ -353,8 +549,15 @@ async function zoneCounts(
     }
   }
   const hosts: HostCacheStats[] = [];
-  for (const [host, pages200] of counts.all) {
-    hosts.push({ host, pages200, cached200: counts.cached.get(host) ?? 0 });
+  for (const host of knownHosts) {
+    const origin = originTotals.get(host) ?? emptyOriginTotals();
+    hosts.push({
+      host,
+      pages200: counts.all.get(host) ?? 0,
+      cached200: counts.cached.get(host) ?? 0,
+      originRequests: origin.requests,
+      originSecondsByHour: origin.secondsByHour,
+    });
   }
   return { ok: true, hosts };
 }
@@ -393,6 +596,13 @@ export async function actuateZoneCacheStats(params: ZoneCacheStatsParams, env: E
           !Number.isFinite(existing.cached200) || existing.cached200 > existing.pages200) {
         return { ...failure("Aggregated request counts are unusable."), op };
       }
+      // The hourly array is summed in place; the request count is a plain number, so write it back.
+      const existingOrigin: OriginTotals = { requests: existing.originRequests, secondsByHour: existing.originSecondsByHour };
+      const contributionOrigin: OriginTotals = { requests: contribution.originRequests, secondsByHour: contribution.originSecondsByHour };
+      if (!addOriginTotals(existingOrigin, contributionOrigin)) {
+        return { ...failure("Aggregated origin totals are unusable."), op };
+      }
+      existing.originRequests = existingOrigin.requests;
     }
   }
   return { ok: true, op, windowStart, windowEnd, hosts: [...hosts.values()].sort((left, right) => left.host.localeCompare(right.host)) };
@@ -412,8 +622,8 @@ export async function probeAnalyticsScope(env: Env): Promise<AnalyticsScopeRepor
     const windowEnd = new Date(Math.floor(Date.now() / CACHE_STATS_HOUR_MS) * CACHE_STATS_HOUR_MS).toISOString();
     const windowStart = new Date(Date.parse(windowEnd) - CACHE_STATS_WINDOW_MS).toISOString();
     for (const zoneId of zones.ids) {
-      // A single row per alias proves read access without collecting every host during onboarding.
-      const result = await analyticsPage(token, zoneId, windowStart, windowEnd, { all: "", cached: "" }, 1, budget);
+      // A single row per alias, origin included, proves read access without collecting every host during onboarding.
+      const result = await analyticsPage(token, zoneId, windowStart, windowEnd, { all: "", cached: "", origin: "first" }, 1, budget);
       if (!result.ok) {
         failed = result;
         break;
