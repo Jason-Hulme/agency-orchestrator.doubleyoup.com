@@ -1294,6 +1294,7 @@ describe("per-op params validation (Worker side — twin of the app's rules)", (
       "ip-lock-cell-ips-set",
       "ip-lock-state",
       "media-backup-drive-token",
+      "media-backup-full-archive-read",
       "media-backup-read-credential",
       "media-bucket-protect",
       "media-bulk-credential",

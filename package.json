@@ -18,7 +18,8 @@
     "policy:gate-selftest": "sh scripts/policy-gate-selftest.sh",
     "embed-session-gate": "node scripts/embed-session-gate.mjs",
     "proof:media": "node scripts/proof-media.mjs",
-    "proof:media-backup-read": "node scripts/proof-media-backup-read.mjs"
+    "proof:media-backup-read": "node scripts/proof-media-backup-read.mjs",
+    "proof:media-backup-full-archive-read": "node scripts/proof-media-backup-full-archive-read.mjs"
   },
   "devDependencies": {
     "@cloudflare/vitest-pool-workers": "^0.22.0",

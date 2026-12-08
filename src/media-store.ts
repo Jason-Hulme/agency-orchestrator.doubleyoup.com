@@ -439,6 +439,17 @@ export async function listMediaObjects(
     return { error: await s3ErrorDetail(`listing ${prefix}`, response) };
   }
   const xml = await response.text();
+  return parseListObjectsV2Page(xml, prefix);
+}
+
+/**
+ * Parse one ListObjectsV2 answer: its <Contents> entries and, when the page is truncated, its continuation token.
+ * Shared with media-backup-full-archive-read (actuate-media.ts), which lists the Tier-2 S3_BUCKET, not a media bucket.
+ */
+export function parseListObjectsV2Page(
+  xml: string,
+  prefix: string,
+): { entries: MediaTrashEntry[]; nextCursor: string | null } | { error: string } {
   const entries: MediaTrashEntry[] = [];
   const contentsRe = /<Contents>([\s\S]*?)<\/Contents>/g;
   for (let match = contentsRe.exec(xml); match !== null; match = contentsRe.exec(xml)) {

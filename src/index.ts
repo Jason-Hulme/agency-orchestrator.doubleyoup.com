@@ -41,7 +41,8 @@
 //                     the site's own live keys, never trash/.
 //   POST /media/backup-actuate
 //                   — agency-orchestrator#122: the cell backup runner redeems the app's signed
-//                     media-backup-read-credential and media-backup-drive-token jobs. Same ed25519
+//                     media-backup-read-credential, media-backup-drive-token and
+//                     media-backup-full-archive-read jobs. Same ed25519
 //                     check and single-use nonce as /actuate; every other op is refused (403). It is
 //                     under /media/ so the cell's own egress IPs reach it; /actuate stays platform-only.
 //   GET  /enroll-host — hub#476: the manual enrol command for a self-hosted server Cloudflare cannot
@@ -250,11 +251,16 @@ const ACTUATE_BODY_MAX_BYTES = 4 * 1024 * 1024;
 // platform list only: it runs every op, including the ones that create VMs, write DNS and change the IP
 // lock itself, so a cell IP must never reach it. This route is under /media/, which the IP lock opens to
 // the cell list (the `IP_LOCK` KV value the platform writes with ip-lock-cell-ips-set) and the platform
-// list. It runs only the two ops the runner needs, each one signed by the app exactly like an /actuate
+// list. It runs only the ops the runner needs, each one signed by the app exactly like an /actuate
 // job (the runner only forwards the app's envelope; it holds no signing key).
 const MEDIA_BACKUP_ACTUATE_ACTION = "backup-actuate";
-const MEDIA_BACKUP_ACTUATE_OPS: readonly DispatchOp[] = ["media-backup-read-credential", "media-backup-drive-token"];
-// Both jobs carry small params (a bucket and two prefixes, or nothing), so the body cap is small too.
+const MEDIA_BACKUP_ACTUATE_OPS: readonly DispatchOp[] = [
+  "media-backup-read-credential",
+  "media-backup-drive-token",
+  // agency-orchestrator#133 (hub#892): the newest Tier-2 full archive of one site, copied next to its media.
+  "media-backup-full-archive-read",
+];
+// Every job carries small params (a bucket and two prefixes, a slug and a TTL, or nothing), so the body cap is small too.
 const MEDIA_BACKUP_ACTUATE_BODY_MAX_BYTES = 16 * 1024;
 
 // POST /actuate — Direction-B signed dispatch. Body: { job, signature }. Every allowlisted op.
@@ -262,7 +268,7 @@ async function handleActuate(request: Request, env: Env): Promise<Response> {
   return runSignedDispatch(request, env, { routeLabel: "actuate", maxBodyBytes: ACTUATE_BODY_MAX_BYTES, allowedOps: null });
 }
 
-// POST /media/backup-actuate — the same signed dispatch, for the two media backup ops only.
+// POST /media/backup-actuate — the same signed dispatch, for the media backup ops only.
 async function handleMediaBackupActuate(request: Request, env: Env): Promise<Response> {
   return runSignedDispatch(request, env, {
     routeLabel: "media backup-actuate",
