@@ -80,7 +80,140 @@ export const WAF_SYNC_BASELINE_DESCRIPTIONS: readonly string[] = [
   ...WAF_RULE_DESCRIPTIONS,
   WAF_XMLRPC_DESCRIPTION,
   WAF_PROBE_PATHS_DESCRIPTION,
+  // agency-orchestrator#132: the two list rules. Listed here so they classify as ours (never foreign)
+  // and, like every baseline rule, are never deleted by the op.
+  "doubleyoup-edge-list-block",
+  "doubleyoup-edge-list-challenge",
 ];
+
+// ── app-owned IP lists (agency-orchestrator#132) ──────────────────────────────────────
+// The app owns two account-level IP lists: one blocked, one challenged. Each has exactly one rule in
+// the zone custom ruleset, `ip.src in $<list>`. A list name takes only lowercase letters, digits and
+// `_` (Cloudflare's list-name alphabet). Lists are found by name, and are ours only when their
+// description also carries EDGE_LIST_DESCRIPTION_MARKER, so a hand list is never written.
+
+export type EdgeListKind = "block" | "challenge";
+
+export const EDGE_LIST_KINDS: readonly EdgeListKind[] = ["block", "challenge"];
+
+export const EDGE_BLOCK_LIST_NAME = "doubleyoup_ban_block";
+export const EDGE_CHALLENGE_LIST_NAME = "doubleyoup_ban_challenge";
+
+export const EDGE_BLOCK_LIST_RULE_DESCRIPTION = "doubleyoup-edge-list-block";
+export const EDGE_CHALLENGE_LIST_RULE_DESCRIPTION = "doubleyoup-edge-list-challenge";
+
+/** The start of an app list's description. The zone tag follows it (D7: the pair is bound to one zone). */
+export const EDGE_LIST_DESCRIPTION_MARKER = "doubleyoup app ban list; zone=";
+
+export function edgeListName(kind: EdgeListKind): string {
+  if (kind === "block") {
+    return EDGE_BLOCK_LIST_NAME;
+  }
+  return EDGE_CHALLENGE_LIST_NAME;
+}
+
+export function edgeListRuleDescription(kind: EdgeListKind): string {
+  if (kind === "block") {
+    return EDGE_BLOCK_LIST_RULE_DESCRIPTION;
+  }
+  return EDGE_CHALLENGE_LIST_RULE_DESCRIPTION;
+}
+
+/** The description written on an app list at its creation: the marker and the zone tag it is bound to. */
+export function edgeListDescription(zoneTag: string): string {
+  return `${EDGE_LIST_DESCRIPTION_MARKER}${zoneTag}`;
+}
+
+/**
+ * The zone tag an app list is bound to, read from its description, or null when the description is
+ * not ours (the list was made by hand, so the op must never write to it).
+ */
+export function edgeListBoundZone(description: string | undefined): string | null {
+  if (description === undefined || !description.startsWith(EDGE_LIST_DESCRIPTION_MARKER)) {
+    return null;
+  }
+  const zoneTag = description.slice(EDGE_LIST_DESCRIPTION_MARKER.length);
+  if (zoneTag.length === 0) {
+    return null;
+  }
+  return zoneTag;
+}
+
+/** The rule of one app list: always enabled, like the chunk rules, and bot-guarded like every ban. */
+export function buildEdgeListRule(kind: EdgeListKind): WafRule {
+  return {
+    description: edgeListRuleDescription(kind),
+    expression: withBotGuard(`ip.src in $${edgeListName(kind)}`),
+    action: edgeChunkAction(kind),
+    enabled: true,
+  };
+}
+
+// ── the bot guard (Decision (genius) D4) ──────────────────────────────────────────────
+// Every ban expression (list rules, block chunks, challenge chunks) exempts Cloudflare's verified
+// bots, so a ban can never block a search engine crawler. withBotGuard is the ONE place that renders
+// it; the result reports `botGuard: true`, and the app continues a human ban only when it sees that.
+
+const BOT_GUARD_PREFIX = "(";
+const BOT_GUARD_SUFFIX = ") and not cf.client.bot";
+
+/** `(<expression>) and not cf.client.bot`. */
+export function withBotGuard(expression: string): string {
+  return `${BOT_GUARD_PREFIX}${expression}${BOT_GUARD_SUFFIX}`;
+}
+
+/** The characters withBotGuard adds to an expression. */
+export const BOT_GUARD_LENGTH = BOT_GUARD_PREFIX.length + BOT_GUARD_SUFFIX.length;
+
+/**
+ * The inner expression of a bot-guarded expression, or the expression itself when it is not wrapped
+ * (a chunk written before the guard existed, or edited by hand). Unwrapped only when the opening
+ * parenthesis closes exactly before the suffix, so `(a) or (b) and not cf.client.bot` is not cut.
+ */
+export function withoutBotGuard(expression: string): string {
+  if (!expression.startsWith(BOT_GUARD_PREFIX) || !expression.endsWith(BOT_GUARD_SUFFIX)) {
+    return expression;
+  }
+  const innerEnd = expression.length - BOT_GUARD_SUFFIX.length;
+  const closingIndex = indexOfMatchingParenthesis(expression, 0);
+  if (closingIndex !== innerEnd) {
+    return expression;
+  }
+  return expression.slice(BOT_GUARD_PREFIX.length, innerEnd);
+}
+
+/** The index of the `)` that closes the `(` at `openIndex`, outside quoted strings, or -1. */
+function indexOfMatchingParenthesis(expression: string, openIndex: number): number {
+  let depth = 0;
+  let inQuotedString = false;
+  let index = openIndex;
+  while (index < expression.length) {
+    const character = expression[index];
+    if (inQuotedString) {
+      if (character === "\\") {
+        index += 2;
+        continue;
+      }
+      if (character === '"') {
+        inQuotedString = false;
+      }
+      index += 1;
+      continue;
+    }
+    if (character === '"') {
+      inQuotedString = true;
+    } else if (character === "(") {
+      depth += 1;
+    } else if (character === ")") {
+      depth -= 1;
+      if (depth === 0) {
+        return index;
+      }
+    }
+    index += 1;
+  }
+  return -1;
+}
 
 /** Chunk rule descriptions are this prefix + the chunk number. */
 export const EDGE_BLOCK_CHUNK_PREFIX = "doubleyoup-edge-block:";
@@ -94,6 +227,12 @@ export const LEGACY_WAF_RULE_PREFIXES: readonly string[] = ["doubleyoup-ban:", "
  * (WAF_EXPRESSION_MAX_LENGTH); the 96 spare characters are a margin, not a budget anything uses.
  */
 export const EDGE_CHUNK_MAX_LENGTH = 4000;
+
+/**
+ * The most characters the joined clauses of one chunk may hold: EDGE_CHUNK_MAX_LENGTH less the bot
+ * guard that wraps them (D4), so a wrapped chunk still fits in EDGE_CHUNK_MAX_LENGTH.
+ */
+export const EDGE_CHUNK_CLAUSE_BUDGET = EDGE_CHUNK_MAX_LENGTH - BOT_GUARD_LENGTH;
 
 /** Joins two clauses inside a chunk expression. */
 const CLAUSE_SEPARATOR = " or ";
@@ -292,7 +431,7 @@ export function buildProbePathsRule(
 export function buildEdgeChunkRule(kind: EdgeChunkKind, chunkNumber: number, clauses: readonly string[]): WafRule {
   return {
     description: edgeChunkDescription(kind, chunkNumber),
-    expression: joinChunkClauses(clauses),
+    expression: withBotGuard(joinChunkClauses(clauses)),
     action: edgeChunkAction(kind),
     enabled: true,
   };
@@ -479,7 +618,7 @@ export function buildEdgeClauses(
   entries: readonly EdgeClauseEntry[],
   excludedHosts: readonly string[],
   platformCheckIps: readonly string[] = [],
-  maxLength: number = EDGE_CHUNK_MAX_LENGTH,
+  maxLength: number = EDGE_CHUNK_CLAUSE_BUDGET,
 ): EdgeClausesVerdict {
   const clauses = new Set<string>();
   for (const entry of entries) {
@@ -610,7 +749,9 @@ function joinedLength(distinctClauses: Iterable<string>): number {
  * replaces them with the canonical text. Inside a quoted string a backslash escapes the next
  * character (the Rules language's escaping), though no clause of ours contains one.
  */
-export function splitChunkExpression(expression: string): string[] {
+export function splitChunkExpression(guardedExpression: string): string[] {
+  // A chunk carries the bot guard (D4); the clauses are inside it. A chunk without it splits as is.
+  const expression = withoutBotGuard(guardedExpression);
   const clauses: string[] = [];
   let depth = 0;
   let inQuotedString = false;
@@ -695,7 +836,7 @@ export interface EdgeChunkPlan {
 export function planStickyChunks(
   existingChunks: readonly ExistingEdgeChunk[],
   wantedClauses: readonly string[],
-  maxLength: number = EDGE_CHUNK_MAX_LENGTH,
+  maxLength: number = EDGE_CHUNK_CLAUSE_BUDGET,
 ): EdgeChunkPlan[] {
   const wanted = new Set(wantedClauses);
   const placedClauses = new Set<string>();

@@ -61,6 +61,7 @@ import {
   rateLimitRuleCapForPlan,
 } from "../src/edge-rate-limit.js";
 import {
+  EDGE_CHUNK_CLAUSE_BUDGET,
   EDGE_CHUNK_MAX_LENGTH,
   EDGE_STATIC_EXTENSIONS,
   WAF_SYNC_BASELINE_DESCRIPTIONS,
@@ -76,7 +77,14 @@ import {
   joinChunkClauses,
   planStickyChunks,
   splitChunkExpression,
+  withBotGuard,
   wafXmlrpcExpression,
+  EDGE_BLOCK_LIST_NAME,
+  EDGE_BLOCK_LIST_RULE_DESCRIPTION,
+  EDGE_CHALLENGE_LIST_NAME,
+  EDGE_CHALLENGE_LIST_RULE_DESCRIPTION,
+  buildEdgeListRule,
+  edgeListDescription,
   type EdgeClauseEntry,
 } from "../src/edge-waf-sync.js";
 import { PROBE_PATH_PATTERNS } from "../src/edge-probe-paths-patterns.js";
@@ -258,6 +266,17 @@ interface FakeWrite {
   body?: Record<string, unknown>;
 }
 
+/** One account IP list in the fake (agency-orchestrator#132). */
+interface FakeList {
+  id: string;
+  name: string;
+  kind: string;
+  description: string;
+  items: Array<{ id: string; ip: string }>;
+}
+
+const FAKE_ACCOUNT_ID = "acct-1";
+
 const PHASE_NAMES: Record<FakePhase, string> = {
   custom: "http_request_firewall_custom",
   managed: "http_request_firewall_managed",
@@ -312,6 +331,16 @@ class FakeCloudflare {
   /** A fake clock (ms) that every request moves on by `msPerRequest`; tests hand `() => clockMs` to the run. */
   clockMs = 0;
   msPerRequest = 0;
+  /** The account's IP lists (agency-orchestrator#132). */
+  lists: FakeList[] = [];
+  /** Every list write, in order, as "<METHOD> <list name>[ items]". */
+  listWrites: string[] = [];
+  /** When true, every list call answers HTTP 403 (the token lacks Account Filter Lists Edit). */
+  denyListCalls = false;
+  /** When true, only list WRITES answer HTTP 403 (reads work). */
+  denyListWrites = false;
+  /** The page size of the list-items endpoint. */
+  listItemsPageSize = 500;
   private nextId = 1;
 
   constructor(customRules: FakeRule[] | null) {
@@ -424,9 +453,12 @@ class FakeCloudflare {
     if (typeof init?.body === "string") body = JSON.parse(init.body) as Record<string, unknown>;
 
     if (path === "/client/v4/zones" && method === "GET") {
-      const zone: Record<string, unknown> = { id: "zone-1", name: parsed.searchParams.get("name") };
+      const zone: Record<string, unknown> = { id: "zone-1", name: parsed.searchParams.get("name"), account: { id: FAKE_ACCOUNT_ID } };
       if (this.plan !== null) zone.plan = { legacy_id: this.plan };
       return jsonResponse({ success: true, result: [zone] });
+    }
+    if (path.startsWith(`/client/v4/accounts/${FAKE_ACCOUNT_ID}/rules/lists`)) {
+      return this.handleList(method, path, parsed.searchParams, init?.body);
     }
     for (const candidate of FAKE_PHASES) {
       if (path !== `/client/v4/zones/zone-1/rulesets/phases/${PHASE_NAMES[candidate]}/entrypoint` || method !== "GET") continue;
@@ -513,6 +545,62 @@ class FakeCloudflare {
     }
     if (phase === "custom") this.snapshots.push(cloneRules(this.customRules ?? []));
     return jsonResponse({ success: true, result: { id: rulesetId, rules: cloneRules(this.rulesOf(phase) ?? []) } });
+  }
+
+  /** The account lists API, as Cloudflare documents it (list, create, items read with cursors, items add/delete). */
+  private handleList(method: string, path: string, query: URLSearchParams, rawBody: BodyInit | null | undefined): Response {
+    if (this.denyListCalls || (this.denyListWrites && method !== "GET")) {
+      return jsonResponse({ success: false, errors: [{ code: 10000, message: "Authentication error" }] }, 403);
+    }
+    const body: unknown = typeof rawBody === "string" ? JSON.parse(rawBody) : undefined;
+    const base = `/client/v4/accounts/${FAKE_ACCOUNT_ID}/rules/lists`;
+    if (path === base && method === "GET") {
+      const result = this.lists.map((list) => ({
+        id: list.id,
+        name: list.name,
+        kind: list.kind,
+        description: list.description,
+        num_items: list.items.length,
+      }));
+      return jsonResponse({ success: true, result });
+    }
+    if (path === base && method === "POST") {
+      const request = body as { name: string; kind: string; description: string };
+      if (this.lists.some((list) => list.name === request.name)) {
+        return jsonResponse({ success: false, errors: [{ code: 10001, message: "duplicate list name" }] }, 400);
+      }
+      const list: FakeList = { id: `list-${this.nextId}`, name: request.name, kind: request.kind, description: request.description, items: [] };
+      this.nextId += 1;
+      this.lists.push(list);
+      this.listWrites.push(`POST ${list.name}`);
+      return jsonResponse({ success: true, result: { id: list.id, name: list.name, kind: list.kind, description: list.description } });
+    }
+    const itemsMatch = new RegExp(`^${base}/([^/]+)/items$`).exec(path);
+    if (itemsMatch === null) throw new Error(`unexpected list call ${method} ${path}`);
+    const list = this.lists.find((candidate) => candidate.id === decodeURIComponent(itemsMatch[1] as string));
+    if (list === undefined) return jsonResponse({ success: false, errors: [{ message: "list not found" }] }, 404);
+    if (method === "GET") {
+      const start = Number(query.get("cursor") ?? "0");
+      const page = list.items.slice(start, start + this.listItemsPageSize);
+      const nextStart = start + this.listItemsPageSize;
+      const resultInfo = nextStart < list.items.length ? { cursors: { after: String(nextStart) } } : { cursors: {} };
+      return jsonResponse({ success: true, result: page, result_info: resultInfo });
+    }
+    if (method === "DELETE") {
+      const removeIds = new Set(((body as { items: Array<{ id: string }> }).items ?? []).map((item) => item.id));
+      list.items = list.items.filter((item) => !removeIds.has(item.id));
+      this.listWrites.push(`DELETE ${list.name} items`);
+      return jsonResponse({ success: true, result: { operation_id: `op-${this.nextId++}` } });
+    }
+    if (method === "POST") {
+      for (const item of body as Array<{ ip: string }>) {
+        list.items.push({ id: `item-${this.nextId}`, ip: item.ip });
+        this.nextId += 1;
+      }
+      this.listWrites.push(`POST ${list.name} items`);
+      return jsonResponse({ success: true, result: { operation_id: `op-${this.nextId++}` } });
+    }
+    throw new Error(`unexpected list call ${method} ${path}`);
   }
 }
 
@@ -717,7 +805,7 @@ describe("waf-edge-sync: golden rule text", () => {
     );
     expect(buildEdgeChunkRule("block", 3, clauses)).toEqual({
       description: "doubleyoup-edge-block:3",
-      expression: '(ip.src in {192.0.2.1} and http.host in {"a.example.com"}) or http.host in {"b.example.com"}',
+      expression: '((ip.src in {192.0.2.1} and http.host in {"a.example.com"}) or http.host in {"b.example.com"}) and not cf.client.bot',
       action: "block",
       enabled: true,
     });
@@ -759,6 +847,8 @@ describe("waf-edge-sync: golden rule text", () => {
       WAF_EXEC_SKIP_DESCRIPTION,
       WAF_XMLRPC_DESCRIPTION,
       WAF_PROBE_PATHS_DESCRIPTION,
+      "doubleyoup-edge-list-block",
+      "doubleyoup-edge-list-challenge",
     ]);
     expect(classifyWafRuleDescription("doubleyoup-edge-block:12")).toEqual({ owner: "chunk", kind: "block", chunkNumber: 12 });
     expect(classifyWafRuleDescription("doubleyoup-edge-challenge:1")).toEqual({ owner: "chunk", kind: "challenge", chunkNumber: 1 });
@@ -1189,12 +1279,16 @@ describe("waf-edge-sync: platformCheckIps (hub#709)", () => {
   it("the size check measures the longer `all` clause: hosts that fit without the exemption are split with it", () => {
     const hosts: string[] = [];
     const withoutKey = () => `(lower(http.host) in {${[...hosts].sort().map((host) => `"${host}"`).join(" ")}} and ${STATIC_EXEMPTION})`;
-    for (let index = 0; withoutKey().length < EDGE_CHUNK_MAX_LENGTH - 30; index += 1) {
+    for (let index = 0; withoutKey().length < EDGE_CHUNK_CLAUSE_BUDGET - 30; index += 1) {
       hosts.push(`u${index}.${"x".repeat(50)}.example.net`);
     }
     // The last host may overshoot; drop hosts until the clause without the key just fits.
-    while (withoutKey().length > EDGE_CHUNK_MAX_LENGTH) hosts.pop();
-    expect(`${withoutKey().slice(0, -1)}${PLATFORM_EXEMPTION})`.length).toBeGreaterThan(EDGE_CHUNK_MAX_LENGTH);
+    while (withoutKey().length > EDGE_CHUNK_CLAUSE_BUDGET) hosts.pop();
+    // Pad with one filler host so the clause ends ~5 characters short of the budget (a host adds its length + 3).
+    const gap = EDGE_CHUNK_CLAUSE_BUDGET - withoutKey().length;
+    if (gap >= 22) hosts.push(`f${"x".repeat(gap - 8 - 13)}.example.net`);
+    expect(withoutKey().length).toBeLessThanOrEqual(EDGE_CHUNK_CLAUSE_BUDGET);
+    expect(`${withoutKey().slice(0, -1)}${PLATFORM_EXEMPTION})`.length).toBeGreaterThan(EDGE_CHUNK_CLAUSE_BUDGET);
 
     const bare = buildEdgeClauses([{ hosts, ips: [], uas: [], all: true }], EXCLUDED_HOSTS);
     if (!bare.ok) throw new Error(bare.reason);
@@ -1204,7 +1298,7 @@ describe("waf-edge-sync: platformCheckIps (hub#709)", () => {
     if (!exempted.ok) throw new Error(exempted.reason);
     expect(exempted.clauses).toHaveLength(2);
     for (const clause of exempted.clauses) {
-      expect(clause.length).toBeLessThanOrEqual(EDGE_CHUNK_MAX_LENGTH);
+      expect(clause.length).toBeLessThanOrEqual(EDGE_CHUNK_CLAUSE_BUDGET);
       expect(clause.endsWith(`${PLATFORM_EXEMPTION})`)).toBe(true);
     }
     // The packer counts the full text: the two clauses cannot share one chunk.
@@ -1287,7 +1381,7 @@ describe("waf-edge-sync: platformCheckIps (hub#709)", () => {
     const first = await actuateWafEdgeSync(validParams({ challenge }), envWithToken());
     if (!first.ok) throw new Error(`${first.code}: ${first.detail}`);
     const chunkBefore = fake.customRules?.find((rule) => rule.description === "doubleyoup-edge-challenge:1");
-    expect(chunkBefore?.expression).toBe(`(lower(http.host) in {"a.example.com"} and ${STATIC_EXEMPTION})`);
+    expect(chunkBefore?.expression).toBe(withBotGuard(`(lower(http.host) in {"a.example.com"} and ${STATIC_EXEMPTION})`));
 
     const second = await actuateWafEdgeSync(validParams({ challenge, platformCheckIps: PLATFORM_IPS }), envWithToken());
     if (!second.ok) throw new Error(`${second.code}: ${second.detail}`);
@@ -1296,7 +1390,7 @@ describe("waf-edge-sync: platformCheckIps (hub#709)", () => {
     expect(second.deleted).toEqual([]);
     expect(second.patched).toEqual(["doubleyoup-edge-challenge:1"]);
     const chunkAfter = fake.customRules?.find((rule) => rule.description === "doubleyoup-edge-challenge:1");
-    expect(chunkAfter?.expression).toBe(`(lower(http.host) in {"a.example.com"} and ${STATIC_EXEMPTION}${PLATFORM_EXEMPTION})`);
+    expect(chunkAfter?.expression).toBe(withBotGuard(`(lower(http.host) in {"a.example.com"} and ${STATIC_EXEMPTION}${PLATFORM_EXEMPTION})`));
     expect(chunkAfter?.id).toBe(chunkBefore?.id);
   });
 });
@@ -1575,7 +1669,7 @@ describe("waf-edge-sync: baseline.rateLimitExemptHosts (doubleyoup#849)", () => 
       expect(expression, description).not.toContain(CUSTOM_HOST);
     }
     expect(withKey.get(WAF_FRONTEND_GEO_DESCRIPTION)).toContain(`not (http.host in ${excludedHostSet})`);
-    expect(withKey.get("doubleyoup-edge-challenge:1")).toBe(`(not http.host in ${excludedHostSet} and ${STATIC_EXEMPTION})`);
+    expect(withKey.get("doubleyoup-edge-challenge:1")).toBe(withBotGuard(`(not http.host in ${excludedHostSet} and ${STATIC_EXEMPTION})`));
   });
 
   it("actuation: a job without the key renders today's rate-limit and probe-path text", async () => {
@@ -1854,6 +1948,8 @@ describe("waf-edge-sync: actuation", () => {
       legacyDeleted: [],
       chunks: { block: 1, challenge: 1 },
       managedRuleset: "not-requested",
+      botGuard: true,
+      ownInfraSkipRule: "unset",
       rateLimit: { ok: true, created: [], patched: [], deleted: [], omittedClauses: [] },
     } satisfies WafEdgeSyncResult);
     expect(writeLog(fake)).toEqual(["POST entrypoint"]);
@@ -1861,12 +1957,12 @@ describe("waf-edge-sync: actuation", () => {
     const bodies = baselineBodies();
     expect(fake.customRules?.[1]).toMatchObject(bodies.country);
     expect(fake.customRules?.[0]).toMatchObject({
-      expression: '(ip.src in {192.0.2.7} and lower(http.host) in {"a.example.com"})',
+      expression: withBotGuard('(ip.src in {192.0.2.7} and lower(http.host) in {"a.example.com"})'),
       action: "block",
       enabled: true,
     });
     expect(fake.customRules?.[4]).toMatchObject({
-      expression: `(lower(http.host) in {"a.example.com"} and ${STATIC_EXEMPTION})`,
+      expression: withBotGuard(`(lower(http.host) in {"a.example.com"} and ${STATIC_EXEMPTION})`),
       action: "managed_challenge",
     });
 
@@ -2160,8 +2256,8 @@ describe("waf-edge-sync: actuation", () => {
     );
     if (!result.ok) throw new Error(result.detail);
     expect(writeLog(fake)).toEqual(["PATCH doubleyoup-edge-block:1", "PATCH doubleyoup-edge-block:1"]);
-    expect(fake.writes[0]?.body?.expression).toBe(joinChunkClauses([kept, leaving, arriving]));
-    expect(fake.writes[1]?.body?.expression).toBe(joinChunkClauses([kept, arriving]));
+    expect(fake.writes[0]?.body?.expression).toBe(withBotGuard(joinChunkClauses([kept, leaving, arriving])));
+    expect(fake.writes[1]?.body?.expression).toBe(withBotGuard(joinChunkClauses([kept, arriving])));
     expect(result.patched).toEqual(["doubleyoup-edge-block:1"]);
   });
 
@@ -2491,7 +2587,7 @@ describe("waf-edge-sync: overlapping runs", () => {
       ["PATCH", "first-copy"],
       ["DELETE", "second-copy"],
     ]);
-    expect(fake.customRules?.find((rule) => rule.id === "first-copy")?.expression).toBe(joinChunkClauses([clauseA, clauseB]));
+    expect(fake.customRules?.find((rule) => rule.id === "first-copy")?.expression).toBe(withBotGuard(joinChunkClauses([clauseA, clauseB])));
     expect(result.patched).toEqual(["doubleyoup-edge-block:1"]);
     expect(result.deleted).toEqual(["doubleyoup-edge-block:1"]);
     expect(result.chunks).toEqual({ block: 1, challenge: 0 });
@@ -3095,7 +3191,7 @@ describe("waf-edge-sync: Amendment A10 (review regressions)", () => {
       if (!result.ok) throw new Error(`${handEdit}: ${result.code}: ${result.detail}`);
       expect(fake.writes, handEdit).toHaveLength(1);
       expect(fake.writes[0], handEdit).toMatchObject({ method: "PATCH", ruleId: "c1" });
-      expect(fake.writes[0]?.body?.expression, handEdit).toBe(joinChunkClauses([wanted]));
+      expect(fake.writes[0]?.body?.expression, handEdit).toBe(withBotGuard(joinChunkClauses([wanted])));
       // The wanted clause is in the chunk before and after the patch.
       for (const state of [startRules, ...fake.snapshots]) {
         expect(state.find((rule) => rule.id === "c1")?.expression, handEdit).toContain(wanted);
@@ -3112,7 +3208,7 @@ describe("waf-edge-sync: Amendment A10 (review regressions)", () => {
     const gained = await actuateWafEdgeSync(validParams({ block: [ban1, ban2] }), envWithToken());
     if (!gained.ok) throw new Error(`${gained.code}: ${gained.detail}`);
     expect(writeLog(fake)).toEqual(["PATCH doubleyoup-edge-block:1"]);
-    expect(fake.writes[0]?.body?.expression).toBe(joinChunkClauses([wanted, siteIpClause("192.0.2.8", ["a.example.com"])]));
+    expect(fake.writes[0]?.body?.expression).toBe(withBotGuard(joinChunkClauses([wanted, siteIpClause("192.0.2.8", ["a.example.com"])])));
     vi.restoreAllMocks();
 
     // Re-review probe F13: a raw string whose quote the splitter misreads, with a gained clause.
@@ -3131,7 +3227,7 @@ describe("waf-edge-sync: Amendment A10 (review regressions)", () => {
     const rewritten = await actuateWafEdgeSync(validParams({ block: shopBans }), envWithToken());
     if (!rewritten.ok) throw new Error(`${rewritten.code}: ${rewritten.detail}`);
     expect(writeLog(misreadZone)).toEqual(["PATCH doubleyoup-edge-block:1"]);
-    expect(misreadZone.writes[0]?.body?.expression).toBe(joinChunkClauses([shopWanted, shopGained]));
+    expect(misreadZone.writes[0]?.body?.expression).toBe(withBotGuard(joinChunkClauses([shopWanted, shopGained])));
   });
 });
 
@@ -3190,7 +3286,7 @@ describe("waf-edge-sync: A10 re-review (probe3 and probe4)", () => {
     const result = await actuateWafEdgeSync(validParams({ block: [shopBan("192.0.2.1")] }), envWithToken());
     if (!result.ok) throw new Error(`${result.code}: ${result.detail}`);
     expect(writeLog(fake)).toEqual(["PATCH doubleyoup-edge-block:1"]);
-    expect(fake.customRules?.[0]).toMatchObject({ id: "c1", expression: joinChunkClauses([shopClause("192.0.2.1")]), enabled: true });
+    expect(fake.customRules?.[0]).toMatchObject({ id: "c1", expression: withBotGuard(joinChunkClauses([shopClause("192.0.2.1")])), enabled: true });
   });
 
   it("R4: on Free, a change to the agent skip does not block an expired-ban removal in the same run", async () => {
@@ -3203,7 +3299,7 @@ describe("waf-edge-sync: A10 re-review (probe3 and probe4)", () => {
     const result = await actuateWafEdgeSync(validParams({ block: [shopBan("192.0.2.1")], baseline: wider }), envWithToken());
     if (!result.ok) throw new Error(`${result.code}: ${result.detail}`);
     expect([...writeLog(fake)].sort()).toEqual(["PATCH doubleyoup-edge-block:1", `PATCH ${WAF_EXEC_SKIP_DESCRIPTION}`].sort());
-    expect(fake.customRules?.[0]?.expression).toBe(joinChunkClauses([shopClause("192.0.2.1")]));
+    expect(fake.customRules?.[0]?.expression).toBe(withBotGuard(joinChunkClauses([shopClause("192.0.2.1")])));
   });
 
   // probe3 N2.
@@ -3261,7 +3357,7 @@ describe("waf-edge-sync: A10 re-review (probe3 and probe4)", () => {
     for (const state of [startRules, ...fake.snapshots]) expect(clauseInForce(state, wanted)).toBe(true);
     const chunks = (fake.customRules ?? []).filter((rule) => (rule.description ?? "").startsWith("doubleyoup-edge-block:"));
     expect(chunks).toHaveLength(1);
-    expect(chunks[0]?.expression).toBe(joinChunkClauses([wanted]));
+    expect(chunks[0]?.expression).toBe(withBotGuard(joinChunkClauses([wanted])));
   });
 
   // probe3 N6: pins the A10 decision that a duplicate counts as a rule in the zone.
@@ -3920,7 +4016,7 @@ describe("waf-edge-sync: run limits (deadline, request timeout, subrequest budge
     expect(first.detail).toContain("Stopped before: move rule");
     expect(writeLog(fake)).toEqual(["PATCH doubleyoup-edge-block:1", "PATCH doubleyoup-edge-block:1"]);
     expect(fake.customRules?.find((rule) => rule.id === "c1")?.expression).toBe(
-      joinChunkClauses([staying, siteIpClause("192.0.2.3", ["shop.example.org"])]),
+      withBotGuard(joinChunkClauses([staying, siteIpClause("192.0.2.3", ["shop.example.org"])])),
     );
 
     fake.writes = [];
@@ -4515,7 +4611,7 @@ describe("waf-edge-sync: random add/remove sequences (property)", () => {
         const kind = description.startsWith("doubleyoup-edge-block:") ? "block" : "challenge";
         expect(clauses.size).toBeGreaterThan(0);
         const rule = finalRules.find((candidate) => candidate.description === description) as FakeRule;
-        expect(rule.expression).toBe(joinChunkClauses([...clauses]));
+        expect(rule.expression).toBe(withBotGuard(joinChunkClauses([...clauses])));
         expect((rule.expression ?? "").length).toBeLessThanOrEqual(EDGE_CHUNK_MAX_LENGTH);
         for (const clause of clauses) finalPresent.push(`${kind}|${clause}`);
       }
@@ -4989,3 +5085,392 @@ describe("waf-edge-sync: probe-path rule (hub#835 Part B)", () => {
     expect(fresh.customDescriptions()).not.toContain(WAF_PROBE_PATHS_DESCRIPTION);
   });
 });
+
+// ── the app-owned IP lists (agency-orchestrator#132) ─────────────────────────────────────
+
+describe("waf-edge-sync: app-owned IP lists (agency-orchestrator#132)", () => {
+  const OWN_LIST_DESCRIPTION = edgeListDescription("zone-1");
+  const SKIP_RULE: FakeRule = {
+    id: "own-infra-skip",
+    description: "agency own infra",
+    expression: "ip.src in {192.0.2.200}",
+    action: "skip",
+    enabled: true,
+    action_parameters: { ruleset: "current" },
+  };
+  const blockSiteEntry = [{ key: "ban1", hosts: ["a.example.com"], ips: ["192.0.2.7"], uas: [] }];
+  const challengeSiteEntry = [{ key: "ch1", hosts: ["a.example.com"], ips: ["192.0.2.8"], uas: [] }];
+
+  /** An app list as a previous run left it. */
+  function appList(name: string, ips: string[], description = OWN_LIST_DESCRIPTION): FakeList {
+    return {
+      id: `existing-${name}`,
+      name,
+      kind: "ip",
+      description,
+      items: ips.map((ip, index) => ({ id: `existing-${name}-${index}`, ip })),
+    };
+  }
+
+  /** The zone after a first sync with both lists, so a test can start from a settled state. */
+  async function settledZone(extraRules: FakeRule[] = [], extraParams: Record<string, unknown> = {}): Promise<FakeCloudflare> {
+    const fake = new FakeCloudflare([...extraRules, ...baselineRulesInOrder()]).install();
+    const first = await actuateWafEdgeSync(
+      validParams({ lists: { block: ["192.0.2.1"], challenge: ["2001:db8::1"] }, ...extraParams }),
+      envWithToken(),
+    );
+    expect(first.ok).toBe(true);
+    fake.writes = [];
+    fake.listWrites = [];
+    fake.requests = [];
+    return fake;
+  }
+
+  it("params: accepts block/challenge lists and ownInfraSkipRuleId; refuses a third list and unsorted items", () => {
+    const accepted = validateWafEdgeSyncParams(
+      rawParams({ lists: { block: ["192.0.2.1", "192.0.2.2"], challenge: [] }, ownInfraSkipRuleId: "abc123" }),
+    );
+    expect(accepted.ok).toBe(true);
+    if (accepted.ok) {
+      expect(accepted.params.lists).toEqual({ block: ["192.0.2.1", "192.0.2.2"], challenge: [] });
+      expect(accepted.params.ownInfraSkipRuleId).toBe("abc123");
+    }
+    const withoutLists = validateWafEdgeSyncParams(rawParams());
+    expect(withoutLists.ok && "lists" in withoutLists.params).toBe(false);
+
+    const thirdList = validateWafEdgeSyncParams(rawParams({ lists: { block: [], challenge: [], allow: [] } }));
+    expect(thirdList.ok).toBe(false);
+    const unsorted = validateWafEdgeSyncParams(rawParams({ lists: { block: ["192.0.2.2", "192.0.2.1"] } }));
+    expect(unsorted).toMatchObject({ ok: false });
+    const duplicate = validateWafEdgeSyncParams(rawParams({ lists: { block: ["192.0.2.1", "192.0.2.1"] } }));
+    expect(duplicate).toMatchObject({ ok: false });
+    const notAnIp = validateWafEdgeSyncParams(rawParams({ lists: { block: ["not-an-ip"] } }));
+    expect(notAnIp).toMatchObject({ ok: false });
+    const badRuleId = validateWafEdgeSyncParams(rawParams({ ownInfraSkipRuleId: "has space" }));
+    expect(badRuleId).toMatchObject({ ok: false });
+  });
+
+  it("first sync creates both lists bound to the zone, fills them, and adds one rule per list before the chunks", async () => {
+    const fake = new FakeCloudflare(baselineRulesInOrder()).install();
+    const result = await actuateWafEdgeSync(
+      validParams({ block: blockSiteEntry, lists: { block: ["192.0.2.1", "2001:db8::1"], challenge: ["192.0.2.9"] } }),
+      envWithToken(),
+    );
+    expect(result).toMatchObject({ ok: true, botGuard: true, ownInfraSkipRule: "unset" });
+    expect(fake.lists.map((list) => [list.name, list.kind, list.description, list.items.map((item) => item.ip)])).toEqual([
+      [EDGE_BLOCK_LIST_NAME, "ip", OWN_LIST_DESCRIPTION, ["192.0.2.1", "2001:db8::1"]],
+      [EDGE_CHALLENGE_LIST_NAME, "ip", OWN_LIST_DESCRIPTION, ["192.0.2.9"]],
+    ]);
+    expect(fake.customDescriptions().slice(0, 3)).toEqual([
+      EDGE_BLOCK_LIST_RULE_DESCRIPTION,
+      EDGE_CHALLENGE_LIST_RULE_DESCRIPTION,
+      "doubleyoup-edge-block:1",
+    ]);
+    const blockListRule = fake.customRules?.find((rule) => rule.description === EDGE_BLOCK_LIST_RULE_DESCRIPTION);
+    expect(blockListRule).toMatchObject({
+      expression: `(ip.src in $${EDGE_BLOCK_LIST_NAME}) and not cf.client.bot`,
+      action: "block",
+      enabled: true,
+    });
+    const challengeListRule = fake.customRules?.find((rule) => rule.description === EDGE_CHALLENGE_LIST_RULE_DESCRIPTION);
+    expect(challengeListRule).toMatchObject({
+      expression: `(ip.src in $${EDGE_CHALLENGE_LIST_NAME}) and not cf.client.bot`,
+      action: "managed_challenge",
+    });
+    // The lists are written before the rules that read them.
+    expect(fake.requests.findIndex((request) => request.includes("/rules/lists"))).toBeLessThan(
+      fake.requests.findIndex((request) => request.startsWith("POST /client/v4/zones/")),
+    );
+    if (result.ok) {
+      expect(result.lists).toMatchObject({
+        block: { name: EDGE_BLOCK_LIST_NAME, created: true, added: 2, removed: 0 },
+        challenge: { name: EDGE_CHALLENGE_LIST_NAME, created: true, added: 1, removed: 0 },
+      });
+      expect(result.created).toContain(EDGE_BLOCK_LIST_NAME);
+    }
+  });
+
+  it("a no-change sync makes no writes at all", async () => {
+    const fake = await settledZone();
+    const again = await actuateWafEdgeSync(
+      validParams({ lists: { block: ["192.0.2.1"], challenge: ["2001:db8::1"] } }),
+      envWithToken(),
+    );
+    expect(again).toMatchObject({ ok: true, created: [], patched: [], deleted: [] });
+    expect(fake.writes).toEqual([]);
+    expect(fake.listWrites).toEqual([]);
+  });
+
+  it("one IP change makes a single list patch and no rule write", async () => {
+    const fake = await settledZone();
+    const changed = await actuateWafEdgeSync(
+      validParams({ lists: { block: ["192.0.2.1", "192.0.2.2"], challenge: ["2001:db8::1"] } }),
+      envWithToken(),
+    );
+    expect(changed).toMatchObject({ ok: true, patched: [EDGE_BLOCK_LIST_NAME] });
+    expect(fake.listWrites).toEqual([`POST ${EDGE_BLOCK_LIST_NAME} items`]);
+    expect(fake.writes).toEqual([]);
+    expect(fake.lists[0]?.items.map((item) => item.ip)).toEqual(["192.0.2.1", "192.0.2.2"]);
+
+    // A removal is one items DELETE; an empty array empties the list.
+    const emptied = await actuateWafEdgeSync(validParams({ lists: { block: [] } }), envWithToken());
+    expect(emptied.ok).toBe(true);
+    expect(fake.listWrites.slice(1)).toEqual([`DELETE ${EDGE_BLOCK_LIST_NAME} items`]);
+    expect(fake.lists[0]?.items).toEqual([]);
+  });
+
+  it("reads list items across pages", async () => {
+    const fake = new FakeCloudflare(baselineRulesInOrder()).install();
+    fake.listItemsPageSize = 2;
+    const ips = ["192.0.2.1", "192.0.2.2", "192.0.2.3", "192.0.2.4", "192.0.2.5"];
+    fake.lists = [appList(EDGE_BLOCK_LIST_NAME, ips)];
+    const result = await actuateWafEdgeSync(validParams({ lists: { block: ips } }), envWithToken());
+    expect(result.ok).toBe(true);
+    expect(fake.listWrites).toEqual([]);
+  });
+
+  it("a job without list fields leaves the lists and their rules alone", async () => {
+    const fake = await settledZone();
+    const listsBefore = JSON.stringify(fake.lists);
+    const rulesBefore = fake.customDescriptions();
+    const result = await actuateWafEdgeSync(validParams(), envWithToken());
+    expect(result.ok).toBe(true);
+    expect(result).not.toHaveProperty("lists");
+    expect(fake.requests.some((request) => request.includes("/rules/lists"))).toBe(false);
+    expect(JSON.stringify(fake.lists)).toBe(listsBefore);
+    expect(fake.customDescriptions()).toEqual(rulesBefore);
+    expect(fake.writes).toEqual([]);
+  });
+
+  it("refuses to write to a hand list with an app list name, writing nothing", async () => {
+    const fake = new FakeCloudflare(baselineRulesInOrder()).install();
+    fake.lists = [appList(EDGE_BLOCK_LIST_NAME, ["192.0.2.50"], "made by hand")];
+    const result = await actuateWafEdgeSync(validParams({ lists: { block: ["192.0.2.1"] } }), envWithToken());
+    expect(result).toMatchObject({ ok: false, code: "invalid" });
+    expect(fake.listWrites).toEqual([]);
+    expect(fake.writes).toEqual([]);
+    expect(fake.lists[0]?.items.map((item) => item.ip)).toEqual(["192.0.2.50"]);
+  });
+
+  it("D7: refuses list-zone-conflict before any write when the lists are bound to another zone", async () => {
+    const fake = new FakeCloudflare(baselineRulesInOrder()).install();
+    fake.lists = [appList(EDGE_CHALLENGE_LIST_NAME, ["192.0.2.50"], edgeListDescription("zone-other"))];
+    // The job names only the block list: the pair is one unit, so the challenge list's binding counts too.
+    const result = await actuateWafEdgeSync(validParams({ lists: { block: ["192.0.2.1"] } }), envWithToken());
+    expect(result).toMatchObject({ ok: false, code: "list-zone-conflict" });
+    expect(fake.listWrites).toEqual([]);
+    expect(fake.writes).toEqual([]);
+    expect(fake.lists).toHaveLength(1);
+  });
+
+  it("refuses capExceeded, writing nothing, over the account's list cap or item cap", async () => {
+    const handLists = Array.from({ length: 9 }, (_, index) => appList(`agency_list_${index}`, [], "agency list"));
+    const listCapFake = new FakeCloudflare(baselineRulesInOrder()).install();
+    listCapFake.lists = handLists;
+    const overLists = await actuateWafEdgeSync(validParams({ lists: { block: [], challenge: [] } }), envWithToken());
+    expect(overLists).toMatchObject({ ok: false, code: "capExceeded" });
+    expect(listCapFake.listWrites).toEqual([]);
+    expect(listCapFake.writes).toEqual([]);
+    vi.restoreAllMocks();
+
+    const handItems = Array.from({ length: 9999 }, (_, index) => `2001:db8::${index.toString(16)}`);
+    const itemCapFake = new FakeCloudflare(baselineRulesInOrder()).install();
+    itemCapFake.lists = [appList("agency_big_list", handItems, "agency list")];
+    const overItems = await actuateWafEdgeSync(validParams({ lists: { block: ["192.0.2.1", "192.0.2.2"] } }), envWithToken());
+    expect(overItems).toMatchObject({ ok: false, code: "capExceeded" });
+    expect(itemCapFake.listWrites).toEqual([]);
+    expect(itemCapFake.writes).toEqual([]);
+  });
+
+  it("the list rules count toward the custom-rule cap: refused before any write, lists included", async () => {
+    // Pro allows 20; reservedSlots 3 leaves 17. 10 foreign + 6 baseline = 16, and two list rules make 18.
+    const foreign: FakeRule[] = Array.from({ length: 10 }, (_, index) => ({
+      id: `f-${index}`,
+      description: `agency-rule-${index}`,
+      expression: `http.host eq "f${index}.example.com"`,
+      action: "block",
+      enabled: true,
+    }));
+    const fake = new FakeCloudflare([...foreign, ...baselineRulesInOrder()]).install();
+    const result = await actuateWafEdgeSync(validParams({ lists: { block: ["192.0.2.1"], challenge: [] } }), envWithToken());
+    expect(result).toMatchObject({ ok: false, code: "capExceeded" });
+    expect(fake.writes).toEqual([]);
+    expect(fake.listWrites).toEqual([]);
+    expect(fake.lists).toEqual([]);
+  });
+
+  it("token-scope-missing when the token lacks the list permission (read or first write denied)", async () => {
+    const readDenied = new FakeCloudflare(baselineRulesInOrder()).install();
+    readDenied.denyListCalls = true;
+    const onRead = await actuateWafEdgeSync(validParams({ lists: { block: ["192.0.2.1"] } }), envWithToken());
+    expect(onRead).toMatchObject({ ok: false, code: "token-scope-missing" });
+    expect((onRead as { detail: string }).detail).toContain("Account Filter Lists");
+    expect(readDenied.writes).toEqual([]);
+    vi.restoreAllMocks();
+
+    const writeDenied = new FakeCloudflare(baselineRulesInOrder()).install();
+    writeDenied.denyListWrites = true;
+    const onWrite = await actuateWafEdgeSync(validParams({ lists: { block: ["192.0.2.1"] } }), envWithToken());
+    expect(onWrite).toMatchObject({ ok: false, code: "token-scope-missing" });
+    expect(writeDenied.writes).toEqual([]);
+  });
+
+  it("D10: reports unset, not-found and not-skip, and then keeps the list rules before the chunks", async () => {
+    const lists = { block: ["192.0.2.1"] };
+    const unset = new FakeCloudflare([SKIP_RULE, ...baselineRulesInOrder()]).install();
+    const unsetResult = await actuateWafEdgeSync(validParams({ block: blockSiteEntry, lists }), envWithToken());
+    expect(unsetResult).toMatchObject({ ok: true, ownInfraSkipRule: "unset" });
+    expect(unset.customDescriptions().slice(0, 3)).toEqual([
+      "agency own infra",
+      EDGE_BLOCK_LIST_RULE_DESCRIPTION,
+      "doubleyoup-edge-block:1",
+    ]);
+    vi.restoreAllMocks();
+
+    const notFound = new FakeCloudflare([SKIP_RULE, ...baselineRulesInOrder()]).install();
+    const notFoundResult = await actuateWafEdgeSync(
+      validParams({ block: blockSiteEntry, lists, ownInfraSkipRuleId: "no-such-rule" }),
+      envWithToken(),
+    );
+    expect(notFoundResult).toMatchObject({ ok: true, ownInfraSkipRule: "not-found" });
+    expect(notFound.customDescriptions().indexOf(EDGE_BLOCK_LIST_RULE_DESCRIPTION)).toBeLessThan(
+      notFound.customDescriptions().indexOf("doubleyoup-edge-block:1"),
+    );
+    vi.restoreAllMocks();
+
+    const logRule: FakeRule = { ...SKIP_RULE, id: "own-infra-log", action: "log", action_parameters: undefined };
+    const notSkip = new FakeCloudflare([logRule, ...baselineRulesInOrder()]).install();
+    const notSkipResult = await actuateWafEdgeSync(
+      validParams({ block: blockSiteEntry, lists, ownInfraSkipRuleId: "own-infra-log" }),
+      envWithToken(),
+    );
+    expect(notSkipResult).toMatchObject({ ok: true, ownInfraSkipRule: "not-skip" });
+    expect(notSkip.customRules?.find((rule) => rule.id === "own-infra-log")).toMatchObject({ action: "log" });
+
+    // An id that names one of OUR rules is not the agency's skip rule.
+    vi.restoreAllMocks();
+    const ours = new FakeCloudflare(baselineRulesInOrder()).install();
+    const oursResult = await actuateWafEdgeSync(validParams({ lists, ownInfraSkipRuleId: "b-skip" }), envWithToken());
+    expect(oursResult).toMatchObject({ ok: true, ownInfraSkipRule: "not-found" });
+    expect(ours.customDescriptions()[0]).toBe(EDGE_BLOCK_LIST_RULE_DESCRIPTION);
+  });
+
+  it("D10: with a valid skip rule id the order is skip rule -> list rules -> chunks, and the skip rule is never written", async () => {
+    // The skip rule sits BELOW the chunks: the list rules follow it there.
+    const challengeChunk = { id: "c-ch", ...buildEdgeChunkRule("challenge", 1, [siteIpClause("192.0.2.8", ["a.example.com"])]) } as FakeRule;
+    const fake = new FakeCloudflare([...baselineRulesInOrder(), challengeChunk, SKIP_RULE]).install();
+    const result = await actuateWafEdgeSync(
+      validParams({
+        challenge: challengeSiteEntry,
+        lists: { block: ["192.0.2.1"], challenge: ["2001:db8::1"] },
+        ownInfraSkipRuleId: SKIP_RULE.id,
+      }),
+      envWithToken(),
+    );
+    expect(result).toMatchObject({ ok: true, ownInfraSkipRule: "found" });
+    const descriptions = fake.customDescriptions();
+    const skipIndex = descriptions.indexOf("agency own infra");
+    expect(descriptions.slice(skipIndex, skipIndex + 3)).toEqual([
+      "agency own infra",
+      EDGE_BLOCK_LIST_RULE_DESCRIPTION,
+      EDGE_CHALLENGE_LIST_RULE_DESCRIPTION,
+    ]);
+    expect(fake.writes.some((write) => write.description === "agency own infra")).toBe(false);
+    expect(fake.customRules?.find((rule) => rule.id === SKIP_RULE.id)).toEqual(SKIP_RULE);
+
+    // The skip rule above the chunks: skip -> list rules -> block chunk.
+    vi.restoreAllMocks();
+    const above = new FakeCloudflare([SKIP_RULE, ...baselineRulesInOrder()]).install();
+    const aboveResult = await actuateWafEdgeSync(
+      validParams({ block: blockSiteEntry, lists: { block: ["192.0.2.1"] }, ownInfraSkipRuleId: SKIP_RULE.id }),
+      envWithToken(),
+    );
+    expect(aboveResult).toMatchObject({ ok: true, ownInfraSkipRule: "found" });
+    expect(above.customDescriptions().slice(0, 3)).toEqual([
+      "agency own infra",
+      EDGE_BLOCK_LIST_RULE_DESCRIPTION,
+      "doubleyoup-edge-block:1",
+    ]);
+
+    // A second sync with the same job writes nothing.
+    above.writes = [];
+    above.listWrites = [];
+    const again = await actuateWafEdgeSync(
+      validParams({ block: blockSiteEntry, lists: { block: ["192.0.2.1"] }, ownInfraSkipRuleId: SKIP_RULE.id }),
+      envWithToken(),
+    );
+    expect(again).toMatchObject({ ok: true, ownInfraSkipRule: "found" });
+    expect(above.writes).toEqual([]);
+    expect(above.listWrites).toEqual([]);
+  });
+
+  it("D10: an existing list rule moves directly after the skip rule once the job names it", async () => {
+    const fake = await settledZone([SKIP_RULE]);
+    const result = await actuateWafEdgeSync(
+      validParams({ lists: { block: ["192.0.2.1"], challenge: ["2001:db8::1"] }, ownInfraSkipRuleId: SKIP_RULE.id }),
+      envWithToken(),
+    );
+    expect(result).toMatchObject({ ok: true, ownInfraSkipRule: "found" });
+    const descriptions = fake.customDescriptions();
+    const skipIndex = descriptions.indexOf("agency own infra");
+    expect(descriptions.slice(skipIndex + 1, skipIndex + 3)).toEqual([
+      EDGE_BLOCK_LIST_RULE_DESCRIPTION,
+      EDGE_CHALLENGE_LIST_RULE_DESCRIPTION,
+    ]);
+    expect(fake.listWrites).toEqual([]);
+  });
+
+  it("D4: list rules, block chunks and challenge chunks all carry the bot guard; a second sync writes nothing", async () => {
+    const fake = new FakeCloudflare(baselineRulesInOrder()).install();
+    const job = validParams({ block: blockSiteEntry, challenge: challengeSiteEntry, lists: { block: ["192.0.2.1"], challenge: [] } });
+    const first = await actuateWafEdgeSync(job, envWithToken());
+    expect(first).toMatchObject({ ok: true, botGuard: true });
+    const banRules = (fake.customRules ?? []).filter(
+      (rule) => rule.description?.startsWith("doubleyoup-edge-block:") ||
+        rule.description?.startsWith("doubleyoup-edge-challenge:") ||
+        rule.description?.startsWith("doubleyoup-edge-list-"),
+    );
+    expect(banRules.map((rule) => rule.description).sort()).toEqual([
+      "doubleyoup-edge-block:1",
+      "doubleyoup-edge-challenge:1",
+      EDGE_BLOCK_LIST_RULE_DESCRIPTION,
+      EDGE_CHALLENGE_LIST_RULE_DESCRIPTION,
+    ]);
+    for (const rule of banRules) {
+      expect(rule.expression?.endsWith(") and not cf.client.bot")).toBe(true);
+    }
+    expect(fake.customRules?.find((rule) => rule.description === EDGE_BLOCK_LIST_RULE_DESCRIPTION)?.expression).toBe(
+      buildEdgeListRule("block").expression,
+    );
+    fake.writes = [];
+    fake.listWrites = [];
+    const second = await actuateWafEdgeSync(job, envWithToken());
+    expect(second).toMatchObject({ ok: true, created: [], patched: [], deleted: [] });
+    expect(fake.writes).toEqual([]);
+    expect(fake.listWrites).toEqual([]);
+  });
+
+  it("D4: a chunk written before the guard is rewritten once at the first sync, then never again", async () => {
+    const clause = siteIpClause("192.0.2.7", ["a.example.com"]);
+    const unguarded = buildEdgeChunkRule("block", 1, [clause]);
+    const fake = new FakeCloudflare([
+      { id: "c1", ...unguarded, expression: withoutGuardForTest(unguarded.expression) } as FakeRule,
+      ...baselineRulesInOrder(),
+    ]).install();
+    const first = await actuateWafEdgeSync(validParams({ block: blockSiteEntry }), envWithToken());
+    expect(first).toMatchObject({ ok: true, patched: ["doubleyoup-edge-block:1"] });
+    expect(writeLog(fake)).toEqual(["PATCH doubleyoup-edge-block:1"]);
+    expect(fake.customRules?.find((rule) => rule.id === "c1")?.expression).toBe(unguarded.expression);
+    fake.writes = [];
+    const second = await actuateWafEdgeSync(validParams({ block: blockSiteEntry }), envWithToken());
+    expect(second.ok).toBe(true);
+    expect(fake.writes).toEqual([]);
+  });
+});
+
+/** A chunk expression as it was before the bot guard (D4): the guard's wrapper removed. */
+function withoutGuardForTest(guarded: string): string {
+  const suffix = ") and not cf.client.bot";
+  expect(guarded.startsWith("(") && guarded.endsWith(suffix)).toBe(true);
+  return guarded.slice(1, guarded.length - suffix.length);
+}
