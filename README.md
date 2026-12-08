@@ -289,7 +289,10 @@ jobs use the existing HTTP 401 response. A verified collection returns HTTP 200:
   "op": "zone-cache-stats",
   "windowStart": "2026-12-03T10:00:00.000Z",
   "windowEnd": "2026-12-04T10:00:00.000Z",
-  "hosts": [{ "host": "www.customer.example", "pages200": 1250, "cached200": 1000 }]
+  "hosts": [{
+    "host": "www.customer.example", "pages200": 1250, "cached200": 1000,
+    "originRequests": 3100, "originSecondsByHour": [12.5, 8.25, 0, "… 24 values in all"]
+  }]
 }
 ```
 
@@ -307,9 +310,27 @@ not row counts or percentages. Empty cached results mean zero cached requests;
 a successful empty `hosts` means no matching requests. No synthetic zero rows
 are added for hosts absent from analytics.
 
+A third alias, `origin`, reports the web node time that each host's requests used.
+It queries the same window with only `originResponseDurationMs_gt: 0` (no source,
+content type, status, path, user agent or cache filter: editors, `admin-ajax`,
+`wp-json`, monitors and bots are all load), grouped by `clientRequestHTTPHost` and
+`datetimeHour`, with `count` and `avg { originResponseDurationMs }`. For each host,
+`originRequests` sums the counts, and `originSecondsByHour` holds exactly 24 values:
+hour 0 is the first hour of the window, and the value is the sum of
+`count × avg / 1000` for that hour (0 for an hour with no row). The origin time is
+wait time, not CPU, and it is an estimate from Cloudflare's adaptive sampling. The
+`hosts` list is the union of the hosts of `all` and `origin`: a host with only origin
+rows has `pages200: 0` and `cached200: 0`, and a host with no origin rows has
+`originRequests: 0` and 24 zeros. The host limit applies to that union. An origin hour
+outside the window, or a negative or non-finite value, fails the whole measurement.
+
 Total and cached aliases page independently in ascending host order using internal
-host cursors. Port-bearing hosts and IP literals are excluded, host names are
-lowercased, and duplicate hosts across selected zones are summed. No URLs, client
+host cursors. The origin alias pages in ascending (host, hour) order: a page that
+ends in the middle of a host makes the next page start at that host again
+(`clientRequestHTTPHost_geq`) and skip the rows at or before the last (host, hour)
+it has counted; a page that makes no progress fails the measurement. All three
+aliases share one request budget. Port-bearing hosts and IP literals are excluded,
+host names are lowercased, and duplicate hosts across selected zones are summed. No URLs, client
 IPs, cookies, credentials or raw analytics leave the Worker.
 
 A failed zone, missing scope, GraphQL error, malformed/inconsistent count or

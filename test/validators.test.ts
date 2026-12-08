@@ -502,7 +502,7 @@ describe("validateCfDns", () => {
       },
       {
         match: (u) => u === "https://api.cloudflare.com/client/v4/graphql",
-        respond: () => jsonResponse({ data: { viewer: { zones: [{ all: [], cached: [] }] } } }),
+        respond: () => jsonResponse({ data: { viewer: { zones: [{ all: [], cached: [], origin: [] }] } } }),
       },
     ]);
     vi.stubGlobal("fetch", fetchMock);
