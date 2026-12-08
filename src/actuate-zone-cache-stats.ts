@@ -195,6 +195,10 @@ function analyticsQuery(
       requestSource: "eyeball",
       edgeResponseContentTypeName: "html",
       edgeResponseStatus: 200,
+      // Editor requests under /wp-admin/ are never cached, so counting them would lower the figure without saying anything about the cache.
+      clientRequestPath_notlike: "/wp-admin/%",
+      // The Uptime Kuma monitor uses a cache buster, so its requests never come from the cache.
+      userAgent_notlike: "%Uptime-Kuma%",
     };
     if (alias === "cached") {
       filter.cacheStatus_in = ["hit", "stale", "updating"];

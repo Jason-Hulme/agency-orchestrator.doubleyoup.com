@@ -16,6 +16,10 @@
 //     trash/, at most 1 hour, and refuses any other prefix, permission field or TTL;
 //   - media-backup-drive-token (agency-orchestrator#90) takes no params, mints with the fixed Drive scope from the
 //     agency's own GCP_SERVICE_ACCOUNT_KEY, and never echoes Google's answer or the token in a failure or a log;
+//   - media-backup-full-archive-read (agency-orchestrator#133) takes only { slug, ttlSeconds }, lists <slug>/ in the
+//     Worker's own S3_BUCKET (path style with S3_ENDPOINT, virtual-hosted AWS without), picks the newest
+//     <slug>/<date>[T<time>Z]-full.tar.gz by LastModified across pages, and presigns a GET of that one key; a 403 is
+//     tier2-unreadable and missing S3_* is tier2-not-configured, never with a secret or a provider body;
 //   - no answer or error carries MEDIA_SITE_SECRET, the R2 token or its derived S3 secret.
 
 import { describe, it, expect, vi, afterEach, beforeEach } from "vitest";
@@ -29,6 +33,7 @@ import { DISPATCH_OP_REGISTRY } from "../src/ops.js";
 import {
   mediaLiveKeyViolation,
   validateMediaBackupDriveTokenParams,
+  validateMediaBackupFullArchiveReadParams,
   validateMediaBackupReadCredentialParams,
   validateMediaBucketProtectParams,
   validateMediaBulkCredentialParams,
@@ -50,6 +55,7 @@ import {
   MEDIA_TRASH_EXPIRE_SECONDS,
   MEDIA_TRASH_LOCK_SECONDS,
   actuateMediaBackupDriveToken,
+  actuateMediaBackupFullArchiveRead,
   actuateMediaBackupReadCredential,
   actuateMediaBucketProtect,
   actuateMediaBulkCredential,
@@ -62,7 +68,7 @@ import { presignS3Put } from "../src/sigv4.js";
 
 const mediaParamsSource: string = rawMediaParamsSource as string;
 // The app's copy of src/dispatch-params-media.ts pins the SAME value. Change both twins and both pins together.
-const MEDIA_PARAMS_SHA256 = "c614fe5862e6399f0a6868d70726b89781c7bfbf46562570f9bda709596b9f5d";
+const MEDIA_PARAMS_SHA256 = "62427a399756335b67fc4d8f68b066ef46c6fb67996010d9308aa2dbc7a93c39";
 
 const ACCOUNT_ID = "043e3bdaf4a6849a2d745269084c0e5f";
 const R2_TOKEN = "r2-provision-token-must-not-be-echoed";
@@ -465,7 +471,7 @@ afterEach(() => {
 // ── registry + twin ────────────────────────────────────────────────────────────────────────────────────
 
 describe("hub#222 registry and twin", () => {
-  it("all eight ops are allowlisted and registered", () => {
+  it("all nine ops are allowlisted and registered", () => {
     const ops = [
       "media-bucket-protect",
       "media-site-credential-install",
@@ -475,6 +481,7 @@ describe("hub#222 registry and twin", () => {
       "media-bulk-credential",
       "media-backup-read-credential",
       "media-backup-drive-token",
+      "media-backup-full-archive-read",
     ] as const;
     for (const op of ops) {
       expect(DISPATCH_OPS).toContain(op);
@@ -1997,5 +2004,289 @@ describe("agency-orchestrator#90 media-backup-drive-token", () => {
       ok: false,
       detail: "GCP_SERVICE_ACCOUNT_KEY is not configured on this Worker.",
     });
+  });
+});
+
+// ── agency-orchestrator#133: media-backup-full-archive-read ───────────────────────────────────────────
+
+const TIER2_BUCKET = "agency-tier2-backups";
+const TIER2_OTHER_BUCKET = "agency-tier1-restic";
+const TIER2_ACCESS_KEY_ID = "AKIAEXAMPLETIER2KEY";
+const TIER2_SECRET = "tier2-secret-access-key-must-never-be-echoed";
+const TIER2_PROVIDER_BODY_MARKER = "provider-body-must-not-be-echoed";
+
+interface Tier2Object {
+  key: string;
+  lastModified: string;
+  size: number;
+  etag: string;
+}
+
+interface Tier2Call {
+  method: string;
+  url: URL;
+  authorization: string | null;
+}
+
+/**
+ * A fake Tier-2 S3 store behind the fetch mock. It answers ListObjectsV2 (with `pageSize` keys per page and a
+ * continuation token) and HEAD of one object. `refuse` answers 403 AccessDenied for the list or the HEAD.
+ */
+function mockTier2Store(
+  objects: Tier2Object[],
+  options: { pageSize?: number; refuse?: "list" | "head"; bucketHostStyle?: "path" | "virtual" } = {},
+): Tier2Call[] {
+  const calls: Tier2Call[] = [];
+  const pageSize = options.pageSize ?? 1000;
+  vi.spyOn(globalThis, "fetch").mockImplementation(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const rawUrl = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    const url = new URL(rawUrl);
+    const method = init?.method ?? "GET";
+    const headers = new Headers(init?.headers);
+    calls.push({ method, url, authorization: headers.get("authorization") });
+    const denied = `<?xml version="1.0"?><Error><Code>AccessDenied</Code><Message>${TIER2_PROVIDER_BODY_MARKER} ${TIER2_SECRET}</Message></Error>`;
+    if (url.searchParams.get("list-type") === "2") {
+      if (options.refuse === "list") {
+        return new Response(denied, { status: 403 });
+      }
+      const prefix = url.searchParams.get("prefix") ?? "";
+      const matching = objects.filter((object) => object.key.startsWith(prefix)).sort((a, b) => (a.key < b.key ? -1 : 1));
+      const start = Number(url.searchParams.get("continuation-token") ?? "0");
+      const page = matching.slice(start, start + pageSize);
+      const truncated = start + pageSize < matching.length;
+      let xml = `<?xml version="1.0" encoding="UTF-8"?><ListBucketResult><Name>${TIER2_BUCKET}</Name><Prefix>${prefix}</Prefix>`;
+      xml += `<IsTruncated>${truncated ? "true" : "false"}</IsTruncated>`;
+      if (truncated) {
+        xml += `<NextContinuationToken>${start + pageSize}</NextContinuationToken>`;
+      }
+      for (const object of page) {
+        xml += `<Contents><Key>${object.key}</Key><LastModified>${object.lastModified}</LastModified>`;
+        xml += `<ETag>&quot;${object.etag}&quot;</ETag><Size>${object.size}</Size><StorageClass>STANDARD</StorageClass></Contents>`;
+      }
+      xml += "</ListBucketResult>";
+      return new Response(xml, { status: 200, headers: { "content-type": "application/xml" } });
+    }
+    if (method === "HEAD") {
+      if (options.refuse === "head") {
+        return new Response(null, { status: 403 });
+      }
+      return new Response(null, { status: 200, headers: { etag: '"head-etag"' } });
+    }
+    return new Response("unexpected request", { status: 500 });
+  });
+  return calls;
+}
+
+function tier2Env(overrides: Partial<Env> = {}): Env {
+  return env({
+    S3_ACCESS_KEY_ID: TIER2_ACCESS_KEY_ID,
+    S3_SECRET_ACCESS_KEY: TIER2_SECRET,
+    S3_BUCKET: TIER2_BUCKET,
+    S3_BACKUP_BUCKET: TIER2_OTHER_BUCKET,
+    S3_ENDPOINT: S3_ENDPOINT,
+    ...overrides,
+  } as Partial<Env>);
+}
+
+function archive(key: string, lastModified: string, size = 1234): Tier2Object {
+  return { key, lastModified, size, etag: fakeEtag(key) };
+}
+
+describe("agency-orchestrator#133 media-backup-full-archive-read", () => {
+  it("the validator takes exactly { slug, ttlSeconds }", () => {
+    expect(validateMediaBackupFullArchiveReadParams({ slug: "acme", ttlSeconds: 900 })).toEqual({
+      ok: true,
+      params: { slug: "acme", ttlSeconds: 900 },
+    });
+    for (const field of ["bucket", "prefix", "key", "endpoint", "method"]) {
+      expect(validateMediaBackupFullArchiveReadParams({ slug: "acme", ttlSeconds: 900, [field]: "x" })).toEqual({
+        ok: false,
+        reason: `media-backup-full-archive-read does not take "${field}"`,
+      });
+    }
+    expect(validateMediaBackupFullArchiveReadParams(null).ok).toBe(false);
+    expect(validateMediaBackupFullArchiveReadParams([]).ok).toBe(false);
+    expect(validateMediaBackupFullArchiveReadParams({ ttlSeconds: 900 }).ok).toBe(false);
+  });
+
+  it("the validator refuses a slug with / or .., or outside the platform slug rule", () => {
+    for (const slug of ["acme/other", "../acme", "acme/..", "..", "acme.", "Acme", "-acme", "acme-", "", "a".repeat(47), 7]) {
+      expect(validateMediaBackupFullArchiveReadParams({ slug, ttlSeconds: 900 }).ok).toBe(false);
+    }
+    expect(validateMediaBackupFullArchiveReadParams({ slug: "a", ttlSeconds: 900 }).ok).toBe(true);
+    expect(validateMediaBackupFullArchiveReadParams({ slug: "a".repeat(46), ttlSeconds: 900 }).ok).toBe(true);
+  });
+
+  it("the validator holds ttlSeconds to a whole number from 60 to 3600", () => {
+    expect(validateMediaBackupFullArchiveReadParams({ slug: "acme", ttlSeconds: 60 }).ok).toBe(true);
+    expect(validateMediaBackupFullArchiveReadParams({ slug: "acme", ttlSeconds: 3600 }).ok).toBe(true);
+    for (const ttlSeconds of [59, 3601, 0, -60, 600.5, "600", null, undefined]) {
+      expect(validateMediaBackupFullArchiveReadParams({ slug: "acme", ttlSeconds })).toEqual({
+        ok: false,
+        reason: "ttlSeconds must be a whole number from 60 to 3600",
+      });
+    }
+  });
+
+  it("R2 (S3_ENDPOINT set): lists S3_BUCKET path-style and presigns a GET of the newest full archive", async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(NOW);
+    const calls = mockTier2Store([
+      archive("acme/2026-11-01-full.tar.gz", "2026-11-01T03:10:00.000Z"),
+      archive("acme/2026-11-03-full.tar.gz", "2026-11-03T03:10:00.000Z", 98765),
+      archive("acme/2026-11-02-full.tar.gz", "2026-11-02T03:10:00.000Z"),
+    ]);
+    const result = await actuateMediaBackupFullArchiveRead({ slug: "acme", ttlSeconds: 900 }, tier2Env());
+    expect(result).toMatchObject({
+      ok: true,
+      op: "media-backup-full-archive-read",
+      found: true,
+      key: "acme/2026-11-03-full.tar.gz",
+      size: 98765,
+      etag: fakeEtag("acme/2026-11-03-full.tar.gz"),
+      lastModified: "2026-11-03T03:10:00.000Z",
+      expiresAt: new Date(NOW + 900 * 1000).toISOString(),
+      ttlSeconds: 900,
+    });
+    if (!result.ok || !result.found) {
+      throw new Error("expected a found archive");
+    }
+    const presigned = new URL(result.url);
+    expect(`${presigned.origin}${presigned.pathname}`).toBe(`${S3_ENDPOINT}/${TIER2_BUCKET}/acme/2026-11-03-full.tar.gz`);
+    expect(presigned.searchParams.get("X-Amz-Expires")).toBe("900");
+    expect(presigned.searchParams.get("X-Amz-Credential")?.startsWith(`${TIER2_ACCESS_KEY_ID}/`)).toBe(true);
+    expect(result.url).not.toContain(TIER2_SECRET);
+
+    const list = calls[0];
+    expect(list.method).toBe("GET");
+    expect(`${list.url.origin}${list.url.pathname}`).toBe(`${S3_ENDPOINT}/${TIER2_BUCKET}`);
+    expect(list.url.searchParams.get("prefix")).toBe("acme/");
+    expect(calls[1].method).toBe("HEAD");
+    expect(calls[1].url.pathname).toBe(`/${TIER2_BUCKET}/acme/2026-11-03-full.tar.gz`);
+    // Only S3_BUCKET is ever touched; S3_BACKUP_BUCKET (Tier-1) is never read, and nothing is written or deleted.
+    for (const call of calls) {
+      expect(call.url.toString()).not.toContain(TIER2_OTHER_BUCKET);
+      expect(["GET", "HEAD"]).toContain(call.method);
+    }
+  });
+
+  it("AWS S3 (no S3_ENDPOINT): uses the virtual-hosted bucket URL in S3_REGION", async () => {
+    const calls = mockTier2Store([archive("acme/2026-11-03-full.tar.gz", "2026-11-03T03:10:00.000Z")]);
+    const result = await actuateMediaBackupFullArchiveRead(
+      { slug: "acme", ttlSeconds: 600 },
+      tier2Env({ S3_ENDPOINT: undefined, S3_REGION: "eu-west-2" }),
+    );
+    if (!result.ok || !result.found) {
+      throw new Error("expected a found archive");
+    }
+    const awsHost = `${TIER2_BUCKET}.s3.eu-west-2.amazonaws.com`;
+    const presigned = new URL(result.url);
+    expect(presigned.host).toBe(awsHost);
+    expect(presigned.pathname).toBe("/acme/2026-11-03-full.tar.gz");
+    expect(presigned.searchParams.get("X-Amz-Credential")).toContain("/eu-west-2/s3/aws4_request");
+    expect(calls[0].url.host).toBe(awsHost);
+    expect(calls[0].url.pathname).toBe("/");
+    expect(calls[0].authorization).toContain("/eu-west-2/s3/aws4_request");
+    expect(calls[1].url.host).toBe(awsHost);
+  });
+
+  it("keeps only the full archives of this slug: the timestamp form counts, -db.sql.gz and other slugs do not", async () => {
+    mockTier2Store([
+      archive("acme/2026-11-03-full.tar.gz", "2026-11-03T03:10:00.000Z"),
+      archive("acme/2026-11-03T151500Z-full.tar.gz", "2026-11-03T15:15:30.000Z"),
+      archive("acme/2026-11-04-db.sql.gz", "2026-11-04T03:10:00.000Z"),
+      archive("acme/2026-11-04-full.tar.gz.part", "2026-11-04T03:11:00.000Z"),
+      archive("acme/nested/2026-11-04-full.tar.gz", "2026-11-04T03:12:00.000Z"),
+      archive("acme-staging/2026-11-05-full.tar.gz", "2026-11-05T03:10:00.000Z"),
+      archive("acmex/2026-11-05-full.tar.gz", "2026-11-05T03:10:00.000Z"),
+    ]);
+    const result = await actuateMediaBackupFullArchiveRead({ slug: "acme", ttlSeconds: 600 }, tier2Env());
+    expect(result).toMatchObject({ ok: true, found: true, key: "acme/2026-11-03T151500Z-full.tar.gz" });
+  });
+
+  it("picks the newest by LastModified, not by key name", async () => {
+    mockTier2Store([
+      archive("acme/2026-11-05-full.tar.gz", "2026-11-05T03:10:00.000Z"),
+      archive("acme/2026-11-04-full.tar.gz", "2026-11-06T09:00:00.000Z"),
+    ]);
+    const result = await actuateMediaBackupFullArchiveRead({ slug: "acme", ttlSeconds: 600 }, tier2Env());
+    expect(result).toMatchObject({ ok: true, found: true, key: "acme/2026-11-04-full.tar.gz" });
+  });
+
+  it("follows continuation tokens across pages", async () => {
+    const objects: Tier2Object[] = [];
+    for (let day = 1; day <= 9; day += 1) {
+      const date = `2026-10-0${day}`;
+      objects.push(archive(`acme/${date}-db.sql.gz`, `${date}T03:00:00.000Z`));
+      objects.push(archive(`acme/${date}-full.tar.gz`, `${date}T03:10:00.000Z`));
+    }
+    const calls = mockTier2Store(objects, { pageSize: 4 });
+    const result = await actuateMediaBackupFullArchiveRead({ slug: "acme", ttlSeconds: 600 }, tier2Env());
+    expect(result).toMatchObject({ ok: true, found: true, key: "acme/2026-10-09-full.tar.gz" });
+    const listCalls = calls.filter((call) => call.url.searchParams.get("list-type") === "2");
+    expect(listCalls.length).toBe(5);
+    expect(listCalls[0].url.searchParams.has("continuation-token")).toBe(false);
+    expect(listCalls[1].url.searchParams.get("continuation-token")).toBe("4");
+  });
+
+  it("answers found:false when no key matches, and presigns nothing", async () => {
+    const calls = mockTier2Store([archive("acme/2026-11-04-db.sql.gz", "2026-11-04T03:10:00.000Z")]);
+    const result = await actuateMediaBackupFullArchiveRead({ slug: "acme", ttlSeconds: 600 }, tier2Env());
+    expect(result).toEqual({ ok: true, op: "media-backup-full-archive-read", found: false });
+    expect(calls.every((call) => call.method === "GET")).toBe(true);
+  });
+
+  it("a 403 on the list is tier2-unreadable with one log line, and never echoes the secret or the provider body", async () => {
+    mockTier2Store([], { refuse: "list" });
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const result = await actuateMediaBackupFullArchiveRead({ slug: "acme", ttlSeconds: 600 }, tier2Env());
+    expect(result).toMatchObject({ ok: false, op: "media-backup-full-archive-read", reason: "tier2-unreadable" });
+    if (result.ok) {
+      throw new Error("expected a refusal");
+    }
+    expect(result.detail).toContain("HTTP 403 (AccessDenied)");
+    const text = JSON.stringify(result);
+    expect(text).not.toContain(TIER2_SECRET);
+    expect(text).not.toContain(TIER2_PROVIDER_BODY_MARKER);
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(String(warn.mock.calls[0][0])).toContain("tier2-unreadable");
+    expect(String(warn.mock.calls[0][0])).not.toContain(TIER2_SECRET);
+  });
+
+  it("a key that can list but not read the archive (403 on HEAD) is tier2-unreadable, with no URL", async () => {
+    mockTier2Store([archive("acme/2026-11-03-full.tar.gz", "2026-11-03T03:10:00.000Z")], { refuse: "head" });
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const result = await actuateMediaBackupFullArchiveRead({ slug: "acme", ttlSeconds: 600 }, tier2Env());
+    expect(result).toMatchObject({ ok: false, reason: "tier2-unreadable" });
+    expect(JSON.stringify(result)).not.toContain("X-Amz-Signature");
+  });
+
+  it("missing S3_* is tier2-not-configured, without a store call; S3_BACKUP_BUCKET alone does not count", async () => {
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    for (const missing of ["S3_ACCESS_KEY_ID", "S3_SECRET_ACCESS_KEY", "S3_BUCKET"] as const) {
+      const result = await actuateMediaBackupFullArchiveRead({ slug: "acme", ttlSeconds: 600 }, tier2Env({ [missing]: undefined }));
+      expect(result).toMatchObject({ ok: false, op: "media-backup-full-archive-read", reason: "tier2-not-configured" });
+    }
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(warn).toHaveBeenCalledTimes(3);
+  });
+
+  it("refuses rather than guess when the prefix has more pages than the bound", async () => {
+    const objects: Tier2Object[] = [];
+    for (let index = 0; index < 25; index += 1) {
+      objects.push(archive(`acme/x-${String(index).padStart(3, "0")}`, "2026-11-01T00:00:00.000Z"));
+    }
+    mockTier2Store(objects, { pageSize: 1 });
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const result = await actuateMediaBackupFullArchiveRead({ slug: "acme", ttlSeconds: 600 }, tier2Env());
+    expect(result).toMatchObject({ ok: false, reason: "tier2-unreadable" });
+  });
+
+  it("is a registered dispatch op whose registry validator refuses a bucket field", () => {
+    expect(DISPATCH_OPS).toContain("media-backup-full-archive-read");
+    expect(DISPATCH_OP_REGISTRY["media-backup-full-archive-read"].validateParams({ slug: "acme", ttlSeconds: 600, bucket: "x" }).ok).toBe(
+      false,
+    );
   });
 });
