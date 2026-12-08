@@ -1225,6 +1225,7 @@ describe("per-op params validation (Worker side — twin of the app's rules)", (
     expect(Object.keys(DISPATCH_OP_REGISTRY).sort()).toEqual([
       "cache-purge",
       "cache-rule-upsert",
+      "cf-graphql-read",
       "cf-tunnel-config",
       "cf-tunnel-connections-get",
       "cf-tunnel-create",

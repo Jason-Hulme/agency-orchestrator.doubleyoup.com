@@ -119,6 +119,8 @@
 import type { Env } from "./env.js";
 import { actuateZoneCacheStats, type ZoneCacheStatsResult } from "./actuate-zone-cache-stats.js";
 import { validateZoneCacheStatsParams, type ZoneCacheStatsParams } from "./dispatch-params-zone-cache-stats.js";
+import { actuateCfGraphqlRead, type CfGraphqlReadResult } from "./actuate-cf-graphql-read.js";
+import { validateCfGraphqlReadParams, type CfGraphqlReadParams } from "./dispatch-params-cf-graphql-read.js";
 import {
   validateIpLockCellIpsSetParams,
   validateIpLockStateParams,
@@ -423,7 +425,7 @@ import {
 /** A fully-typed op definition: validate/actuate agree on the params type P. */
 interface OpDefinition<P> {
   validateParams(raw: unknown): ParamsVerdict<P>;
-  actuate(params: P, env: Env): Promise<ActuateResult | HostOpResult | HostSessionOpResult | ZoneCacheStatsResult | IpLockOpResult>;
+  actuate(params: P, env: Env): Promise<ActuateResult | HostOpResult | HostSessionOpResult | ZoneCacheStatsResult | CfGraphqlReadResult | IpLockOpResult>;
 }
 
 /**
@@ -433,7 +435,7 @@ interface OpDefinition<P> {
  */
 export interface RegisteredOp {
   validateParams(raw: unknown): ParamsVerdict<unknown>;
-  actuate(params: unknown, env: Env): Promise<ActuateResult | HostOpResult | HostSessionOpResult | ZoneCacheStatsResult | IpLockOpResult>;
+  actuate(params: unknown, env: Env): Promise<ActuateResult | HostOpResult | HostSessionOpResult | ZoneCacheStatsResult | CfGraphqlReadResult | IpLockOpResult>;
 }
 
 function defineOp<P>(definition: OpDefinition<P>): RegisteredOp {
@@ -461,6 +463,10 @@ export const DISPATCH_OP_REGISTRY: Record<DispatchOp, RegisteredOp> = {
   "zone-cache-stats": defineOp<ZoneCacheStatsParams>({
     validateParams: validateZoneCacheStatsParams,
     actuate: actuateZoneCacheStats,
+  }),
+  "cf-graphql-read": defineOp<CfGraphqlReadParams>({
+    validateParams: validateCfGraphqlReadParams,
+    actuate: actuateCfGraphqlRead,
   }),
   "cache-purge": defineOp<CachePurgeParams>({
     validateParams: validateCachePurgeParams,
