@@ -53,6 +53,7 @@ import type {
   GcpInstanceRestartParams,
   ProvisionSshKeysParams,
   WafRuleUpsertParams,
+  WafEdgeSyncLists,
   WafEdgeSyncParams,
   WafEdgeSyncRateLimit,
   GcpInstanceGetParams,
@@ -110,6 +111,13 @@ import {
 import {
   buildEdgeChunkRule,
   buildEdgeClauses,
+  buildEdgeListRule,
+  EDGE_LIST_KINDS,
+  edgeListBoundZone,
+  edgeListDescription,
+  edgeListName,
+  edgeListRuleDescription,
+  type EdgeListKind,
   chunkClausesForPlanning,
   buildXmlrpcRule,
   buildProbePathsRule,
@@ -2934,7 +2942,9 @@ export type WafEdgeSyncRefusalCode =
   | "invalid"
   | "notConfigured"
   | "cloudflare"
-  | "busy";
+  | "busy"
+  | "list-zone-conflict"
+  | "token-scope-missing";
 
 /** The rule descriptions a run wrote, by kind of write. Legacy deletions count as deletes. */
 export interface WafEdgeSyncLanded {
@@ -2984,7 +2994,37 @@ interface WafEdgeSyncApplied {
   chunks: { block: number; challenge: number };
   /** The Cloudflare Managed Ruleset, with waf-rule-upsert's values ("not-requested" when not in the job). */
   managedRuleset: ManagedRulesetStatus;
+  /** D4: every ban rule (list rules and chunks) carries `and not cf.client.bot`. D3 reads it. */
+  botGuard: true;
+  /** D10: where the list rules went. `found` = directly after the agency's own-infra skip rule. */
+  ownInfraSkipRule: OwnInfraSkipRuleState;
+  /** agency-orchestrator#132: the app-owned IP lists. Present only when the job carried `lists`. */
+  lists?: WafEdgeSyncListsReport;
 }
+
+/**
+ * The own-infra skip rule (D10). `found`: the job's id names a foreign `skip` rule in the zone custom
+ * ruleset, and the list rules sit directly after it. Any other state puts the list rules at the
+ * default place, before the block chunks: `unset` (no id in the job), `not-found` (no foreign rule
+ * with that id), `not-skip` (the rule's action is not `skip`).
+ */
+export type OwnInfraSkipRuleState = "found" | "unset" | "not-found" | "not-skip";
+
+/**
+ * One app-owned list after the run. Cloudflare applies item changes asynchronously: `operationIds`
+ * are the bulk operations this run started (none when the list already held the job's items). The
+ * next sync re-reads the list, so an operation that failed is resent then.
+ */
+export interface WafEdgeSyncListReport {
+  name: string;
+  listId: string;
+  created: boolean;
+  added: number;
+  removed: number;
+  operationIds: string[];
+}
+
+export type WafEdgeSyncListsReport = Partial<Record<EdgeListKind, WafEdgeSyncListReport>>;
 
 /** The custom part refused, writing nothing there. */
 interface WafEdgeSyncRefused {
@@ -3027,6 +3067,12 @@ interface DesiredSyncRule {
   definition: WafRule;
   /** The id of the rule carrying this description in the zone (after phase A: always set). */
   ruleId: string | null;
+  /**
+   * Set on the first rule of an ordering segment (D10). Rules of one segment are ordered among
+   * themselves only, never against another segment. `afterRuleId`: the FOREIGN rule the segment goes
+   * directly after (the own-infra skip rule), or null for a segment with no anchor.
+   */
+  startsSegment?: { afterRuleId: string | null };
 }
 
 /**
@@ -3117,6 +3163,305 @@ function idOfCreatedRule(reply: CloudflareRuleset, description: string, knownIds
     }
   }
   return null;
+}
+
+// ── app-owned IP lists (agency-orchestrator#132) ─────────────────────────────────────
+// The app owns two account-level IP lists (edge-waf-sync.ts: names, rules, the zone binding). Every
+// sync that carries `lists` sends each named list's FULL item set: the run adds what is missing and
+// removes what is extra. A list is the app's only when it has our name AND our description marker,
+// so a hand list is never written. The pair is bound to the zone of its first sync (D7): a sync for
+// another zone of the same account is refused before any write. All list reads happen before the
+// refusal checks, all list writes before the rule writes (a rule `ip.src in $name` needs its list).
+
+// The list calls need an ACCOUNT permission the WAF calls do not. Widening an agency token is the
+// platform owner's step, so the detail names the permission exactly.
+const EDGE_LISTS_DENIED_DETAIL =
+  'Cloudflare denied the IP list call — CF_DNS_API_TOKEN needs the "Account Filter Lists Edit" permission ' +
+  "(shown as Account → Account Filter Lists → Edit in the API-token editor) on the zone's account.";
+
+// Cloudflare's Pro caps, per ACCOUNT and shared with the agency's own hand lists: 10 lists and 10,000
+// items across all lists. Higher plans allow more; refusing at the Pro values is the safe side.
+const EDGE_ACCOUNT_LIST_CAP = 10;
+const EDGE_ACCOUNT_LIST_ITEM_CAP = 10000;
+// The largest page the list-items endpoint returns.
+const EDGE_LIST_ITEMS_PAGE_SIZE = 500;
+
+/** One account list, as the lists API returns it (only the fields we read). */
+interface CloudflareIpList {
+  id?: string;
+  name?: string;
+  description?: string;
+  kind?: string;
+  num_items?: number;
+}
+
+/** One list item, as the list-items API returns it (only the fields we read). */
+interface CloudflareIpListItem {
+  id?: string;
+  ip?: string;
+}
+
+/** A failed list call. `denied`: Cloudflare answered 401 or 403 (the token lacks the list permission). */
+type EdgeListCallFailure = CloudflareWriteFailure & { denied?: true };
+
+/** One call to the account lists API. Returns the envelope's `result` and the next-page cursor, if any. */
+async function callEdgeListApi(
+  token: string,
+  method: "GET" | "POST" | "DELETE",
+  url: string,
+  body: unknown,
+  signal: AbortSignal,
+): Promise<{ result: unknown; nextCursor: string | null } | EdgeListCallFailure> {
+  const init: RequestInit = { method, headers: cloudflareHeaders(token), signal };
+  if (body !== undefined) {
+    init.body = JSON.stringify(body);
+  }
+  let response: Response;
+  try {
+    response = await fetch(url, init);
+  } catch (err) {
+    return { error: `could not reach Cloudflare for the IP list call: ${errorMessage(err)}`, unanswered: true };
+  }
+  if (response.status === 401 || response.status === 403) {
+    await response.text().catch(() => "");
+    return { error: EDGE_LISTS_DENIED_DETAIL, denied: true };
+  }
+  const envelope = (await response.json().catch(() => null)) as (CloudflareEnvelope & { result_info?: unknown }) | null;
+  if (!envelope?.success) {
+    return {
+      error: `IP list call failed with HTTP ${response.status}${cloudflareErrorMessage(envelope)}.`,
+      httpStatus: response.status,
+    };
+  }
+  let nextCursor: string | null = null;
+  const resultInfo = envelope.result_info as { cursors?: { after?: unknown } } | undefined;
+  const after = resultInfo?.cursors?.after;
+  if (typeof after === "string" && after.length > 0) {
+    nextCursor = after;
+  }
+  return { result: envelope.result, nextCursor };
+}
+
+/** What the run does to one app list. */
+interface EdgeListWork {
+  kind: EdgeListKind;
+  name: string;
+  /** null = the list does not exist yet and is created (empty) first. */
+  listId: string | null;
+  addIps: string[];
+  removeItemIds: string[];
+}
+
+type EdgeListPlanOutcome = { ok: true; work: EdgeListWork[] } | WafEdgeSyncRefused | { stopped: string; step: string };
+
+/**
+ * Read the account's lists (and the items of each app list the job names), check ownership, the zone
+ * binding and the account caps, and plan the writes. Reads only: every refusal here writes nothing.
+ */
+async function planEdgeLists(
+  token: string,
+  accountId: string,
+  zoneTag: string,
+  zoneName: string,
+  lists: WafEdgeSyncLists,
+  budget: EdgeSyncRunBudget,
+): Promise<EdgeListPlanOutcome> {
+  const listsPath = `${CF_API}/accounts/${encodeURIComponent(accountId)}/rules/lists`;
+  const readPermit = budget.beginCall();
+  if (!readPermit.ok) {
+    return { stopped: readPermit.reason, step: "read the account's IP lists" };
+  }
+  const listsReply = await callEdgeListApi(token, "GET", listsPath, undefined, readPermit.signal);
+  if ("error" in listsReply) {
+    return edgeListReadRefusal(zoneName, listsReply, "read the account's IP lists");
+  }
+  if (!Array.isArray(listsReply.result)) {
+    return wafEdgeSyncRefusal(zoneName, "cloudflare", "Cloudflare returned the account's IP lists in an unexpected shape.");
+  }
+  const accountLists = listsReply.result as CloudflareIpList[];
+
+  // Ownership and the zone binding of BOTH app lists, whichever keys the job carries: the pair is one unit.
+  const existingAppLists = new Map<EdgeListKind, CloudflareIpList>();
+  for (const kind of EDGE_LIST_KINDS) {
+    const name = edgeListName(kind);
+    const list = accountLists.find((candidate) => candidate.name === name);
+    if (list === undefined) {
+      continue;
+    }
+    const boundZone = edgeListBoundZone(list.description);
+    if (boundZone === null || list.kind !== "ip") {
+      return wafEdgeSyncRefusal(
+        zoneName,
+        "invalid",
+        `refusing to change anything: the account already holds a list named "${name}" that the app did not create ` +
+          "(its description has no doubleyoup zone binding, or it is not an IP list). The op never writes to a hand list: " +
+          "rename or delete that list in the Cloudflare dashboard, then re-run.",
+      );
+    }
+    if (boundZone !== zoneTag) {
+      return wafEdgeSyncRefusal(
+        zoneName,
+        "list-zone-conflict",
+        `refusing to change anything: the account's app IP lists are bound to zone ${boundZone}, not to zone ${zoneName} ` +
+          `(${zoneTag}). One list pair per account serves one zone; send list fields only in that zone's sync.`,
+      );
+    }
+    if (typeof list.id !== "string" || list.id.length === 0) {
+      return wafEdgeSyncRefusal(zoneName, "cloudflare", `Cloudflare returned the list "${name}" without an id.`);
+    }
+    existingAppLists.set(kind, list);
+  }
+
+  let listsToCreate = 0;
+  for (const kind of EDGE_LIST_KINDS) {
+    if (lists[kind] !== undefined && !existingAppLists.has(kind)) {
+      listsToCreate += 1;
+    }
+  }
+  if (listsToCreate > 0 && accountLists.length + listsToCreate > EDGE_ACCOUNT_LIST_CAP) {
+    return wafEdgeSyncRefusal(
+      zoneName,
+      "capExceeded",
+      `refusing to change anything: the account holds ${accountLists.length} lists and this run must create ` +
+        `${listsToCreate}, over Cloudflare's cap of ${EDGE_ACCOUNT_LIST_CAP} lists per account (shared with the ` +
+        "agency's own lists). Delete a list the agency no longer needs, then re-run.",
+    );
+  }
+
+  const work: EdgeListWork[] = [];
+  let totalAdds = 0;
+  let totalRemoves = 0;
+  for (const kind of EDGE_LIST_KINDS) {
+    const wantedIps = lists[kind];
+    if (wantedIps === undefined) {
+      continue;
+    }
+    const name = edgeListName(kind);
+    const existingList = existingAppLists.get(kind);
+    if (existingList === undefined) {
+      work.push({ kind, name, listId: null, addIps: [...wantedIps], removeItemIds: [] });
+      totalAdds += wantedIps.length;
+      continue;
+    }
+    const listId = existingList.id as string;
+    const items = await readEdgeListItems(token, `${listsPath}/${encodeURIComponent(listId)}/items`, zoneName, name, budget);
+    if (!("items" in items)) {
+      return items;
+    }
+    const wanted = new Set(wantedIps);
+    const held = new Set<string>();
+    const removeItemIds: string[] = [];
+    for (const item of items.items) {
+      if (typeof item.id !== "string" || item.id.length === 0 || typeof item.ip !== "string") {
+        return wafEdgeSyncRefusal(zoneName, "cloudflare", `Cloudflare returned an item of list "${name}" without an id or IP.`);
+      }
+      if (wanted.has(item.ip) && !held.has(item.ip)) {
+        held.add(item.ip);
+        continue;
+      }
+      removeItemIds.push(item.id);
+    }
+    const addIps = wantedIps.filter((ip) => !held.has(ip));
+    totalAdds += addIps.length;
+    totalRemoves += removeItemIds.length;
+    work.push({ kind, name, listId, addIps, removeItemIds });
+  }
+
+  // Removals are sent before additions, so the account's peak is today's total less the removals plus the additions.
+  let accountItems = 0;
+  for (const list of accountLists) {
+    if (typeof list.num_items === "number") {
+      accountItems += list.num_items;
+    }
+  }
+  const itemsAfterRun = accountItems - totalRemoves + totalAdds;
+  if (totalAdds > 0 && itemsAfterRun > EDGE_ACCOUNT_LIST_ITEM_CAP) {
+    return wafEdgeSyncRefusal(
+      zoneName,
+      "capExceeded",
+      `refusing to change anything: the account's lists hold ${accountItems} items and this run would leave ${itemsAfterRun}, ` +
+        `over Cloudflare's cap of ${EDGE_ACCOUNT_LIST_ITEM_CAP} items across all lists of the account (shared with the ` +
+        "agency's own lists). Remove items from a list the agency no longer needs, or shorten the ban lists.",
+    );
+  }
+  return { ok: true, work };
+}
+
+/** Every item of one list, page by page. Each page is one budgeted call. */
+async function readEdgeListItems(
+  token: string,
+  itemsPath: string,
+  zoneName: string,
+  listName: string,
+  budget: EdgeSyncRunBudget,
+): Promise<{ items: CloudflareIpListItem[] } | WafEdgeSyncRefused | { stopped: string; step: string }> {
+  const items: CloudflareIpListItem[] = [];
+  let cursor: string | null = null;
+  for (;;) {
+    const query = new URLSearchParams({ per_page: String(EDGE_LIST_ITEMS_PAGE_SIZE) });
+    if (cursor !== null) {
+      query.set("cursor", cursor);
+    }
+    const permit = budget.beginCall();
+    if (!permit.ok) {
+      return { stopped: permit.reason, step: `read the items of list "${listName}"` };
+    }
+    const page = await callEdgeListApi(token, "GET", `${itemsPath}?${query.toString()}`, undefined, permit.signal);
+    if ("error" in page) {
+      return edgeListReadRefusal(zoneName, page, `read the items of list "${listName}"`);
+    }
+    if (!Array.isArray(page.result)) {
+      return wafEdgeSyncRefusal(zoneName, "cloudflare", `Cloudflare returned the items of list "${listName}" in an unexpected shape.`);
+    }
+    items.push(...(page.result as CloudflareIpListItem[]));
+    if (page.nextCursor === null) {
+      return { items };
+    }
+    cursor = page.nextCursor;
+  }
+}
+
+/** A failed list READ: token-scope-missing when Cloudflare denied it, else a Cloudflare refusal. Reads are never UNKNOWN. */
+function edgeListReadRefusal(zoneName: string, failure: EdgeListCallFailure, step: string): WafEdgeSyncRefused {
+  if (failure.denied === true) {
+    return wafEdgeSyncRefusal(zoneName, "token-scope-missing", failure.error);
+  }
+  return wafEdgeSyncRefusal(zoneName, "cloudflare", `could not ${step}: ${failure.error}`);
+}
+
+/** The `operation_id` of a list-items write, or "" when the reply does not carry one. */
+function edgeListOperationId(result: unknown): string {
+  if (typeof result !== "object" || result === null) {
+    return "";
+  }
+  const operationId = (result as { operation_id?: unknown }).operation_id;
+  if (typeof operationId !== "string") {
+    return "";
+  }
+  return operationId;
+}
+
+/**
+ * The own-infra skip rule's state (D10). Found only by the job's id, and only among FOREIGN rules: the
+ * agency's own rule. Never looked up by name, and never written.
+ */
+function ownInfraSkipRuleFor(
+  existingRules: readonly CloudflareRulesetRule[],
+  skipRuleId: string | undefined,
+): { state: OwnInfraSkipRuleState; ruleId: string | null } {
+  if (skipRuleId === undefined) {
+    return { state: "unset", ruleId: null };
+  }
+  const rule = existingRules.find(
+    (candidate) => candidate.id === skipRuleId && classifyWafRuleDescription(candidate.description).owner === "foreign",
+  );
+  if (rule === undefined) {
+    return { state: "not-found", ruleId: null };
+  }
+  if (rule.action !== "skip") {
+    return { state: "not-skip", ruleId: null };
+  }
+  return { state: "found", ruleId: skipRuleId };
 }
 
 /** The plans Cloudflare's custom-rule allowance treats as Free: Free itself, and any plan we do not know. */
@@ -3238,7 +3583,7 @@ async function syncEdgeZone(params: WafEdgeSyncParams, token: string, budget: Ed
 
   // The custom part may not spend the rate-limit part's reserve, so the off switch can still run.
   budget.hold(EDGE_SYNC_RATE_LIMIT_RESERVE);
-  const custom = await syncCustomRules(params, token, zone.id, zone.planLegacyId, zonePath, budget);
+  const custom = await syncCustomRules(params, token, zone.id, zone.planLegacyId, zone.accountId, zonePath, budget);
   budget.releaseHold(EDGE_SYNC_RATE_LIMIT_RESERVE);
   let customOutcome = "The custom rules were applied.";
   if (!custom.ok && custom.code === "writeFailed") {
@@ -3279,6 +3624,7 @@ async function syncCustomRules(
   token: string,
   zoneId: string,
   planLegacyId: string | null,
+  accountId: string | null,
   zonePath: string,
   budget: EdgeSyncRunBudget,
 ): Promise<WafEdgeSyncCustomOutcome> {
@@ -3428,9 +3774,29 @@ async function syncCustomRules(
     const existing = existingBaseline.get(definition.description);
     desiredRules.push({ description: definition.description, definition, ruleId: existing?.id ?? null });
   };
-  // Top to bottom (spec step 6): block chunks, the two baseline blocks, xmlrpc, the probe paths,
-  // challenge chunks, the two baseline challenges, the agent skip. A ban block therefore beats every
-  // challenge, and the agent skip (a skip of a LATER phase, not a terminating action) can sit last.
+  // agency-orchestrator#132: the list rules. A list the job names gets its rule; an existing list rule
+  // stays (a job without that list leaves the list and its rule alone). Block before challenge.
+  const listRules: WafRule[] = [];
+  for (const kind of EDGE_LIST_KINDS) {
+    const jobNamesList = params.lists?.[kind] !== undefined;
+    const ruleExists = existingBaseline.has(edgeListRuleDescription(kind));
+    if (jobNamesList || ruleExists) {
+      listRules.push(buildEdgeListRule(kind));
+    }
+  }
+  // D10: directly after the agency's own-infra skip rule when the job's id names one, else before the
+  // block chunks. The skip rule is foreign: it anchors our list rules and is never written itself.
+  const ownInfraSkipRule = ownInfraSkipRuleFor(existingRules, params.ownInfraSkipRuleId);
+
+  // Top to bottom (spec step 6): [the list rules], block chunks, the two baseline blocks, xmlrpc, the
+  // probe paths, challenge chunks, the two baseline challenges, the agent skip. A ban block therefore
+  // beats every challenge, and the agent skip (a skip of a LATER phase, not a terminating action) can
+  // sit last. With a found skip rule the list rules are their own segment after it, listed last here.
+  if (ownInfraSkipRule.ruleId === null) {
+    for (const listRule of listRules) {
+      addBaselineRule(listRule);
+    }
+  }
   addChunkRules("block");
   addBaselineRule(builtBaseline.rules.countryBlock);
   addBaselineRule(builtBaseline.rules.wpAdminGeo);
@@ -3446,6 +3812,15 @@ async function syncCustomRules(
   addBaselineRule(builtBaseline.rules.loginGate);
   addBaselineRule(builtBaseline.rules.frontendGeo);
   addBaselineRule(builtBaseline.rules.execSkip);
+  if (ownInfraSkipRule.ruleId !== null) {
+    for (let listIndex = 0; listIndex < listRules.length; listIndex += 1) {
+      const segmentStartIndex = desiredRules.length;
+      addBaselineRule(listRules[listIndex] as WafRule);
+      if (listIndex === 0) {
+        (desiredRules[segmentStartIndex] as DesiredSyncRule).startsSegment = { afterRuleId: ownInfraSkipRule.ruleId };
+      }
+    }
+  }
 
   // 5. Does the run ADD enforcement? Only these count: a create, a chunk that gains clauses, and a
   //    baseline block or challenge rule that ends ENABLED with a changed definition (switched on, or a
@@ -3559,6 +3934,23 @@ async function syncCustomRules(
     }
   }
 
+  // 6b. The app-owned IP lists: read, check ownership, the zone binding (D7) and the account caps. Reads
+  //     only, so every refusal here still writes nothing.
+  let listWork: EdgeListWork[] = [];
+  if (params.lists !== undefined) {
+    if (accountId === null) {
+      return wafEdgeSyncRefusal(zoneName, "cloudflare", `Cloudflare did not return the account of zone ${zoneName}, so its IP lists cannot be found.`);
+    }
+    const listPlan = await planEdgeLists(token, accountId, zoneId, zoneName, params.lists, budget);
+    if ("stopped" in listPlan) {
+      return edgeSyncStopped(zoneName, listPlan.stopped, listPlan.step, { created: [], patched: [], deleted: [] });
+    }
+    if (!listPlan.ok) {
+      return listPlan;
+    }
+    listWork = listPlan.work;
+  }
+
   // 7. The writes. Every Cloudflare call goes through the run's budget first (gatedWrite,
   //    gatedDelete, the Managed Ruleset gate). When it refuses — subrequests or time used up — the
   //    run stops BEFORE that call with `writeFailed` and what landed; the next run continues. So the
@@ -3629,6 +4021,82 @@ async function syncCustomRules(
       patched.push(description);
     }
   };
+
+  // The list writes come first: a rule `ip.src in $<list>` cannot be created before its list exists.
+  // A created list is reported in `created`, a list whose items changed in `patched`, by list name.
+  const listsReport: WafEdgeSyncListsReport = {};
+  const listsPath = `${CF_API}/accounts/${encodeURIComponent(accountId ?? "")}/rules/lists`;
+  const gatedListWrite = async (
+    method: "POST" | "DELETE",
+    url: string,
+    body: unknown,
+    step: string,
+  ): Promise<{ result: unknown } | WafEdgeSyncRefused | WafEdgeSyncWriteFailed> => {
+    const permit = budget.beginCall();
+    if (!permit.ok) {
+      return stopBefore(permit.reason, step);
+    }
+    const reply = await callEdgeListApi(token, method, url, body, permit.signal);
+    const nothingLandedYet = created.length === 0 && patched.length === 0;
+    if ("error" in reply && reply.denied === true && nothingLandedYet) {
+      return wafEdgeSyncRefusal(zoneName, "token-scope-missing", reply.error);
+    }
+    const settled = budget.settleWrite(reply, permit.signal);
+    if ("error" in settled) {
+      return writeFailure(`could not ${step}: ${settled.error}`);
+    }
+    return { result: settled.result };
+  };
+  for (const work of listWork) {
+    const report: WafEdgeSyncListReport = {
+      name: work.name,
+      listId: work.listId ?? "",
+      created: false,
+      added: 0,
+      removed: 0,
+      operationIds: [],
+    };
+    if (work.listId === null) {
+      const createReply = await gatedListWrite(
+        "POST",
+        listsPath,
+        { name: work.name, kind: "ip", description: edgeListDescription(zoneId) },
+        `create the IP list "${work.name}"`,
+      );
+      if (!("result" in createReply)) {
+        return createReply;
+      }
+      const newListId = (createReply.result as CloudflareIpList | null)?.id;
+      created.push(work.name);
+      if (typeof newListId !== "string" || newListId.length === 0) {
+        return writeFailure(`Cloudflare created the IP list "${work.name}" but did not return its id.`);
+      }
+      report.listId = newListId;
+      report.created = true;
+    }
+    const itemsPath = `${listsPath}/${encodeURIComponent(report.listId)}/items`;
+    if (work.removeItemIds.length > 0) {
+      const removeBody = { items: work.removeItemIds.map((itemId) => ({ id: itemId })) };
+      const removeReply = await gatedListWrite("DELETE", itemsPath, removeBody, `remove items from the IP list "${work.name}"`);
+      if (!("result" in removeReply)) {
+        return removeReply;
+      }
+      notePatched(work.name);
+      report.removed = work.removeItemIds.length;
+      report.operationIds.push(edgeListOperationId(removeReply.result));
+    }
+    if (work.addIps.length > 0) {
+      const addBody = work.addIps.map((ip) => ({ ip }));
+      const addReply = await gatedListWrite("POST", itemsPath, addBody, `add items to the IP list "${work.name}"`);
+      if (!("result" in addReply)) {
+        return addReply;
+      }
+      notePatched(work.name);
+      report.added = work.addIps.length;
+      report.operationIds.push(edgeListOperationId(addReply.result));
+    }
+    listsReport[work.kind] = report;
+  }
 
   // A zone with no custom rules gets them all in one create, already in order: nothing to move.
   const createsWholeEntrypoint = ruleset === null;
@@ -3833,11 +4301,22 @@ async function syncCustomRules(
   // precede it moves to just after that rule. Only our rules move. A move changes which of our rules
   // answers first, never whether a ban is in force, so it waits until everything else has landed.
   // The PATCH carries the full definition (see upsertOneWafRule for why never a position-only body).
-  for (let index = 1; index < desiredRules.length && !createsWholeEntrypoint; index += 1) {
+  for (let index = 0; index < desiredRules.length && !createsWholeEntrypoint; index += 1) {
     const desired = desiredRules[index] as DesiredSyncRule;
     const ruleId = desired.ruleId as string;
-    const predecessorId = (desiredRules[index - 1] as DesiredSyncRule).ruleId as string;
-    if (indexOfRule(ruleset, ruleId) > indexOfRule(ruleset, predecessorId)) {
+    const predecessorId = predecessorIdFor(desiredRules, index);
+    if (predecessorId === null) {
+      continue;
+    }
+    // The first list rule goes DIRECTLY after the own-infra skip rule (D10); every other rule only
+    // needs to sit somewhere after its predecessor.
+    const mustBeAdjacent = desired.startsSegment !== undefined;
+    const ruleIndex = indexOfRule(ruleset, ruleId);
+    const predecessorIndex = indexOfRule(ruleset, predecessorId);
+    if (mustBeAdjacent && ruleIndex === predecessorIndex + 1) {
+      continue;
+    }
+    if (!mustBeAdjacent && ruleIndex > predecessorIndex) {
       continue;
     }
     const body: Record<string, unknown> = { ...desired.definition, position: { after: predecessorId } };
@@ -3888,6 +4367,9 @@ async function syncCustomRules(
       challenge: countLiveChunks(chunkPlans.challenge),
     },
     managedRuleset,
+    botGuard: true,
+    ownInfraSkipRule: ownInfraSkipRule.state,
+    ...(params.lists !== undefined ? { lists: listsReport } : {}),
   };
 }
 
@@ -4221,19 +4703,53 @@ function countLiveChunks(plans: readonly EdgeChunkPlan[]): number {
  * at the end of the phase.
  */
 function placementFor(desiredRules: readonly DesiredSyncRule[], index: number): { before: string } | { after: string } | null {
-  for (let earlier = index - 1; earlier >= 0; earlier -= 1) {
+  // Only rules of the same ordering segment place each other (D10: the list rules after the skip rule).
+  const segmentStart = segmentStartOf(desiredRules, index);
+  for (let earlier = index - 1; earlier >= segmentStart; earlier -= 1) {
     const ruleId = (desiredRules[earlier] as DesiredSyncRule).ruleId;
     if (ruleId !== null) {
       return { after: ruleId };
     }
   }
+  const anchorId = (desiredRules[segmentStart] as DesiredSyncRule).startsSegment?.afterRuleId ?? null;
+  if (anchorId !== null) {
+    return { after: anchorId };
+  }
   for (let later = index + 1; later < desiredRules.length; later += 1) {
-    const ruleId = (desiredRules[later] as DesiredSyncRule).ruleId;
-    if (ruleId !== null) {
-      return { before: ruleId };
+    const laterRule = desiredRules[later] as DesiredSyncRule;
+    if (laterRule.startsSegment !== undefined) {
+      break;
+    }
+    if (laterRule.ruleId !== null) {
+      return { before: laterRule.ruleId };
     }
   }
   return null;
+}
+
+/** The index of the first rule of the ordering segment that holds `desiredRules[index]` (0 without segments). */
+function segmentStartOf(desiredRules: readonly DesiredSyncRule[], index: number): number {
+  for (let candidate = index; candidate > 0; candidate -= 1) {
+    if ((desiredRules[candidate] as DesiredSyncRule).startsSegment !== undefined) {
+      return candidate;
+    }
+  }
+  return 0;
+}
+
+/**
+ * The rule `desiredRules[index]` must sit after, for the final moves: the rule of ours just before it,
+ * or for the first rule of a segment the segment's foreign anchor (null = no constraint).
+ */
+function predecessorIdFor(desiredRules: readonly DesiredSyncRule[], index: number): string | null {
+  const desired = desiredRules[index] as DesiredSyncRule;
+  if (desired.startsSegment !== undefined) {
+    return desired.startsSegment.afterRuleId;
+  }
+  if (index === 0) {
+    return null;
+  }
+  return (desiredRules[index - 1] as DesiredSyncRule).ruleId;
 }
 
 /** The result's view of the phase after the run: the rule count, the foreign rules and the pre-empting skips. */
