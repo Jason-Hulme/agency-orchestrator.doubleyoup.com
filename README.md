@@ -298,7 +298,9 @@ all zones visible to its own `CF_DNS_API_TOKEN`. It processes every selected zon
 including Cloudflare-for-SaaS customer hosts returned by that zone's analytics.
 It queries `httpRequestsAdaptiveGroups` on `[windowStart, windowEnd)` with
 `requestSource: eyeball`, `edgeResponseContentTypeName: html` and
-`edgeResponseStatus: 200`, grouped only by `clientRequestHTTPHost`. `pages200` sums
+`edgeResponseStatus: 200`, `clientRequestPath_notlike: /wp-admin/%` (editor requests
+are left out) and `userAgent_notlike: %Uptime-Kuma%` (the uptime monitor is left out),
+grouped only by `clientRequestHTTPHost`. `pages200` sums
 request counts; `cached200` uses the same filters plus exactly `hit`, `stale` and
 `updating`. These are Cloudflare adaptive counts, potentially sampled estimates,
 not row counts or percentages. Empty cached results mean zero cached requests;

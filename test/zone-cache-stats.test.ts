@@ -122,6 +122,8 @@ describe("collection query and scope", () => {
         requestSource: "eyeball",
         edgeResponseContentTypeName: "html",
         edgeResponseStatus: 200,
+        clientRequestPath_notlike: "/wp-admin/%",
+        userAgent_notlike: "%Uptime-Kuma%",
       };
       expect(query.variables).toEqual({
         zoneTag: ZONE_ID,
@@ -414,7 +416,8 @@ describe("Analytics Read advisory", () => {
     mockAnalytics((query) => {
       queries.push(query);
       expect(query.query).toContain("limit: 1");
-      expect(query.variables.allFilter).toMatchObject({ datetime_geq: WINDOW_START, datetime_lt: WINDOW_END, edgeResponseStatus: 200, edgeResponseContentTypeName: "html", requestSource: "eyeball" });
+      expect(query.variables.allFilter).toMatchObject({ datetime_geq: WINDOW_START, datetime_lt: WINDOW_END, edgeResponseStatus: 200, edgeResponseContentTypeName: "html", requestSource: "eyeball", clientRequestPath_notlike: "/wp-admin/%", userAgent_notlike: "%Uptime-Kuma%" });
+      expect(query.variables.cachedFilter).toMatchObject({ clientRequestPath_notlike: "/wp-admin/%", userAgent_notlike: "%Uptime-Kuma%" });
       expect(query.variables.cachedFilter?.cacheStatus_in).toEqual(["hit", "stale", "updating"]);
       return analytics();
     }, [ZONE, { id: SECOND_ZONE_ID, name: "second.example" }]);
