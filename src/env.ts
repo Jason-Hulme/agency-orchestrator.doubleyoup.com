@@ -184,6 +184,14 @@ export interface Env {
   // without that pair (from a platform older than those params). Use both or neither.
   CELL_FILE_AGENT_URL?: string;
   CELL_FILE_AGENT_TOKEN?: string;
+  // agency-orchestrator#129 (planning/64 §6.2, §9): the agency's GATEWAY cell-agent, which runs the agent-cli
+  // watcher. agent-cli-event-key-install posts the per-cell event key to `${CELL_GATEWAY_AGENT_URL}/agent-cli-event-key-install`
+  // and agent-cli-remove posts to `/agent-cli-remove`, with `Authorization: Bearer ${CELL_GATEWAY_AGENT_TOKEN}`.
+  // The app's signed jobs of these two ops name no gateway, so this pair is the only target; there is NO fallback to
+  // CELL_AGENT_URL (the web node runs no watcher). Unset => both ops answer ok:false and send nothing. Use both or
+  // neither, set only as Worker secrets. Same v1 single-cell limit as CELL_AGENT_URL above.
+  CELL_GATEWAY_AGENT_URL?: string;
+  CELL_GATEWAY_AGENT_TOKEN?: string;
   /** hub#43 L7: the Cloudflare account id R2_PROVISION_API_TOKEN must belong to. When set, the media ops refuse any other account. */
   R2_EXPECTED_ACCOUNT_ID?: string;
 

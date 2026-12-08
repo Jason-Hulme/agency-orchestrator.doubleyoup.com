@@ -259,6 +259,9 @@ describe("ip-lock routes", () => {
     expect(ipLockListsForRoute(ENROLL_HOST_PATH)).toEqual(["admin"]);
     expect(ipLockListsForRoute("/media/site-123/upload")).toEqual(["cell", "platform"]);
     expect(ipLockListsForRoute("/media/backup-actuate")).toEqual(["cell", "platform"]);
+    expect(ipLockListsForRoute("/agent-cli/login")).toEqual(["cell", "platform"]);
+    expect(ipLockListsForRoute("/agent-cli/save")).toEqual(["cell", "platform"]);
+    expect(ipLockListsForRoute("/agent-cli/end")).toEqual(["cell", "platform"]);
     expect(ipLockListsForRoute("/nope")).toBeNull();
   });
 

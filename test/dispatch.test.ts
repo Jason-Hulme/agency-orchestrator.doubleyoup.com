@@ -1259,6 +1259,8 @@ describe("per-op params validation (Worker side — twin of the app's rules)", (
 
   it("the op registry has exactly the allowlisted ops, each with validateParams + actuate", () => {
     expect(Object.keys(DISPATCH_OP_REGISTRY).sort()).toEqual([
+      "agent-cli-event-key-install",
+      "agent-cli-remove",
       "cache-purge",
       "cache-rule-upsert",
       "cf-graphql-read",

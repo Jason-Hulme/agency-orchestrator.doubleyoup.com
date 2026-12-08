@@ -62,6 +62,7 @@ export default defineConfig({
             "test/provision-ssh-keys.test.ts",
             "test/ip-lock.test.ts",
             "test/cf-graphql-read.test.ts",
+            "test/agent-cli-events.test.ts",
           ],
         },
       },

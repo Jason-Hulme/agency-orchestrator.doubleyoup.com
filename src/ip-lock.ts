@@ -423,6 +423,8 @@ async function cellIpList(env: Env): Promise<IpNetwork[]> {
  * route /media/backup-actuate (agency-orchestrator#122, src/index.ts).
  */
 export const MEDIA_ROUTE_PREFIX = "/media/";
+/** agency-orchestrator#129: the signed agent-cli event routes of the cell's gateway watcher (agent-cli-events.ts). */
+export const AGENT_CLI_ROUTE_PREFIX = "/agent-cli/";
 
 /**
  * The lists a route accepts, or null when the route is not locked (an unknown path, which gets the
@@ -435,6 +437,8 @@ export const MEDIA_ROUTE_PREFIX = "/media/";
  *
  * /media/* takes the cell list: the sites and the cell's backup runner call it from the cell's own egress
  * IPs. /actuate never takes the cell list; the runner's two signed ops go through /media/backup-actuate.
+ *
+ * /agent-cli/* takes the same lists as /media/*: the gateway watcher calls it from the cell's own egress IPs.
  */
 export function ipLockListsForRoute(path: string): IpLockListName[] | null {
   if (path === "/actuate" || path === "/health") {
@@ -447,6 +451,9 @@ export function ipLockListsForRoute(path: string): IpLockListName[] | null {
     return ["admin"];
   }
   if (path.startsWith(MEDIA_ROUTE_PREFIX)) {
+    return ["cell", "platform"];
+  }
+  if (path.startsWith(AGENT_CLI_ROUTE_PREFIX)) {
     return ["cell", "platform"];
   }
   return null;

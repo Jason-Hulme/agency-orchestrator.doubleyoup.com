@@ -133,6 +133,13 @@ import {
   readComputeRouterNatIps,
   type IpLockOpResult,
 } from "./actuate-ip-lock.js";
+import {
+  validateAgentCliEventKeyInstallParams,
+  validateAgentCliRemoveParams,
+  type AgentCliEventKeyInstallParams,
+  type AgentCliRemoveParams,
+} from "./dispatch-params-agent-cli.js";
+import { actuateAgentCliEventKeyInstall, actuateAgentCliRemove, type AgentCliOpResult } from "./actuate-agent-cli.js";
 import type { DispatchOp } from "./dispatch-verify.js";
 import {
   type CustomHostnameDeleteParams,
@@ -425,10 +432,19 @@ import {
   actuateHostSessionRouteUpsert,
 } from "./actuate-host-session.js";
 
+/**
+ * agency-orchestrator#129: what an actuator may need from the request that carried the job. Only
+ * agent-cli-event-key-install reads it (this Worker's own origin, for the gateway's event URL).
+ */
+export interface ActuateContext {
+  /** This Worker's public origin as the platform reached it, `https://<host>`. */
+  workerOrigin: string;
+}
+
 /** A fully-typed op definition: validate/actuate agree on the params type P. */
 interface OpDefinition<P> {
   validateParams(raw: unknown): ParamsVerdict<P>;
-  actuate(params: P, env: Env): Promise<ActuateResult | HostOpResult | HostSessionOpResult | ZoneCacheStatsResult | CfGraphqlReadResult | IpLockOpResult>;
+  actuate(params: P, env: Env, context?: ActuateContext): Promise<ActuateResult | HostOpResult | HostSessionOpResult | ZoneCacheStatsResult | CfGraphqlReadResult | IpLockOpResult | AgentCliOpResult>;
 }
 
 /**
@@ -438,14 +454,14 @@ interface OpDefinition<P> {
  */
 export interface RegisteredOp {
   validateParams(raw: unknown): ParamsVerdict<unknown>;
-  actuate(params: unknown, env: Env): Promise<ActuateResult | HostOpResult | HostSessionOpResult | ZoneCacheStatsResult | CfGraphqlReadResult | IpLockOpResult>;
+  actuate(params: unknown, env: Env, context?: ActuateContext): Promise<ActuateResult | HostOpResult | HostSessionOpResult | ZoneCacheStatsResult | CfGraphqlReadResult | IpLockOpResult | AgentCliOpResult>;
 }
 
 function defineOp<P>(definition: OpDefinition<P>): RegisteredOp {
   return {
     validateParams: definition.validateParams,
     // Sound because handleActuate only passes this entry's own validated params (see above).
-    actuate: (params, env) => definition.actuate(params as P, env),
+    actuate: (params, env, context) => definition.actuate(params as P, env, context),
   };
 }
 
@@ -624,6 +640,15 @@ export const DISPATCH_OP_REGISTRY: Record<DispatchOp, RegisteredOp> = {
   "provision-ssh-keys": defineOp<ProvisionSshKeysParams>({
     validateParams: validateProvisionSshKeysParams,
     actuate: (params) => actuateProvisionSshKeys(params),
+  }),
+  // agency-orchestrator#129 (planning/64 §6.2, §9): per-person saved Claude Code / Codex files on the gateway.
+  "agent-cli-remove": defineOp<AgentCliRemoveParams>({
+    validateParams: validateAgentCliRemoveParams,
+    actuate: (params, env) => actuateAgentCliRemove(params, env),
+  }),
+  "agent-cli-event-key-install": defineOp<AgentCliEventKeyInstallParams>({
+    validateParams: validateAgentCliEventKeyInstallParams,
+    actuate: (params, env, context) => actuateAgentCliEventKeyInstall(params, env, context),
   }),
   "gcp-instance-get": defineOp<GcpInstanceGetParams>({
     validateParams: validateGcpInstanceGetParams,
