@@ -29,6 +29,7 @@ import type {
   DnsRecordDeleteParams,
   CachePurgeParams,
   CacheRuleUpsertParams,
+  TrackingParamRuleUpsertParams,
   CfTunnelCreateParams,
   CfTunnelConfigParams,
   CfTunnelDeleteParams,
@@ -92,6 +93,15 @@ import {
   edgeCacheRuleDrifted,
   edgeCacheRulesInOrder,
   type EdgeCacheRule,
+  TRACKING_RULE_DESCRIPTIONS,
+  applyTrackingParamRules,
+  buildTrackingParamRules,
+  trackingRuleBody,
+  trackingRuleDrifted,
+  trackingRulesSwitchedOn,
+  type ListedPhaseRule,
+  type TrackingParamRule,
+  type TrackingParamRuleOutcome,
 } from "./edge-cache-rule.js";
 import {
   CLOUDFLARE_MANAGED_RULESET_ID,
@@ -224,6 +234,21 @@ export type CacheRuleUpsertResult =
       otherCacheRules: string[];
     }
   | { ok: false; op: "cache-rule-upsert"; zone: string; detail: string };
+
+// tracking-param-rule-upsert reports each of its three rules in apply order (the orchestrator's
+// agency-dispatch.ts result shape). `notPresent` is true when onlyIfPresent found none of the three
+// rules and nothing was written. `plan` is the zone's plan.legacy_id, sent when the rules were switched on.
+export type TrackingParamRuleUpsertResult =
+  | {
+      ok: true;
+      op: "tracking-param-rule-upsert";
+      zone: string;
+      enabled: boolean;
+      notPresent: boolean;
+      plan?: string;
+      rules: TrackingParamRuleOutcome[];
+    }
+  | { ok: false; op: "tracking-param-rule-upsert"; zone: string; detail: string };
 
 /**
  * What one upsert did to one WAF rule: created it (or created the entrypoint with it), PATCHed its
@@ -867,6 +892,7 @@ export type ActuateResult =
   | DnsRecordGetResult
   | CachePurgeResult
   | CacheRuleUpsertResult
+  | TrackingParamRuleUpsertResult
   | WafRuleUpsertResult
   // hub#44 phase 2: every platform rule of an agency zone in one pass.
   | WafEdgeSyncResult
@@ -2297,6 +2323,265 @@ export async function actuateCacheRuleUpsert(
     bypassAction: bypassOutcome.action,
     otherCacheRules,
   };
+}
+
+// ── tracking-param-rule-upsert ───────────────────────────────────────────────────────
+// Apply the THREE tracking-parameter Transform Rules (hub#747, edge-cache-rule.ts "TRACKING QUERY
+// PARAMETERS") to an agency zone with the agency's own CF_DNS_API_TOKEN, which needs
+// Zone → Transform Rules: Edit (a deploy-time scope add):
+//   1. GET /zones?name=<zone>                                   -> one zone id + plan.legacy_id
+//   2. GET /zones/:zid/rulesets/phases/<phase>/entrypoint      for http_request_transform and
+//      http_response_headers_transform (404 = the phase has no rules yet)
+//   3. applyTrackingParamRules (edge-cache-rule.ts, the orchestrator's twin) checks the per-phase rule
+//      budget of the plan BEFORE any write, then writes rule 3, 2, 1 (switch-off: 1, 2, 3). Each rule
+//      is found by its stable description: absent => POST append (or POST the entrypoint), drifted =>
+//      PATCH in place, equal => nothing. Every other rule in the agency's rulesets stays untouched.
+// The rule bodies are built HERE from the suffix and the opted-out hosts: the job never carries a
+// parameter name or an expression. IDEMPOTENT, so a retry with a fresh job converges on the same rules.
+
+const TRACKING_RULES_DENIED_DETAIL =
+  "Cloudflare denied the Transform Rules change — CF_DNS_API_TOKEN needs Zone → Transform Rules: Edit on this zone.";
+
+function trackingRuleFailure(zone: string, detail: string): TrackingParamRuleUpsertResult {
+  return { ok: false, op: "tracking-param-rule-upsert", zone, detail };
+}
+
+/**
+ * Thrown by the zone-access callbacks below. applyTrackingParamRules is shared with the orchestrator
+ * and takes callbacks that return plain values, so a Cloudflare failure leaves it as an exception and
+ * actuateTrackingParamRuleUpsert turns it back into a structured failure.
+ */
+class TrackingRuleCloudflareError extends Error {}
+
+/** Read one phase's entrypoint ruleset. `missing` = Cloudflare answered 404 (the phase has no rules yet). */
+async function getTrackingPhaseEntrypoint(
+  token: string,
+  zoneId: string,
+  phase: string,
+): Promise<{ ruleset: CloudflareRuleset } | { missing: true } | { error: string }> {
+  let response: Response;
+  try {
+    response = await fetch(
+      `${CF_API}/zones/${encodeURIComponent(zoneId)}/rulesets/phases/${phase}/entrypoint`,
+      { headers: { authorization: `Bearer ${token}`, accept: "application/json" } },
+    );
+  } catch (err) {
+    return { error: `could not reach Cloudflare to read the ${phase} rules: ${errorMessage(err)}` };
+  }
+  if (response.status === 404) {
+    await response.text().catch(() => "");
+    return { missing: true };
+  }
+  if (response.status === 401 || response.status === 403) {
+    await response.text().catch(() => "");
+    return { error: TRACKING_RULES_DENIED_DETAIL };
+  }
+  const body = (await response.json().catch(() => null)) as CloudflareEnvelope | null;
+  const ruleset = body?.result as CloudflareRuleset | undefined;
+  if (!body?.success || !ruleset || typeof ruleset.id !== "string") {
+    return { error: `${phase} rules read failed with HTTP ${response.status}${cloudflareErrorMessage(body)}.` };
+  }
+  return { ruleset };
+}
+
+/** One ruleset write (create entrypoint / append rule / patch rule). Each returns the updated ruleset. */
+async function writeTrackingRuleset(
+  token: string,
+  method: "POST" | "PATCH",
+  url: string,
+  body: unknown,
+): Promise<{ ruleset: CloudflareRuleset } | { error: string }> {
+  let response: Response;
+  try {
+    response = await fetch(url, { method, headers: cloudflareHeaders(token), body: JSON.stringify(body) });
+  } catch (err) {
+    return { error: `could not reach Cloudflare to write the Transform Rule: ${errorMessage(err)}` };
+  }
+  if (response.status === 401 || response.status === 403) {
+    await response.text().catch(() => "");
+    return { error: TRACKING_RULES_DENIED_DETAIL };
+  }
+  const envelope = (await response.json().catch(() => null)) as CloudflareEnvelope | null;
+  if (!envelope?.success) {
+    return { error: `Transform Rule write failed with HTTP ${response.status}${cloudflareErrorMessage(envelope)}.` };
+  }
+  return { ruleset: (envelope.result ?? {}) as CloudflareRuleset };
+}
+
+/**
+ * Upsert one tracking rule against its phase's ruleset as we currently know it (null = the phase has
+ * no entrypoint yet). Returns the ruleset to carry into the next write of the same phase.
+ */
+async function upsertOneTrackingRule(
+  token: string,
+  zonePath: string,
+  ruleset: CloudflareRuleset | null,
+  desired: TrackingParamRule,
+): Promise<{ created: boolean; updated: boolean; ruleId: string; ruleset: CloudflareRuleset } | { error: string }> {
+  const body = trackingRuleBody(desired);
+
+  // No rules in this phase yet: create the entrypoint holding just this rule. POST (not PUT) fails
+  // cleanly if an entrypoint appeared since our read, instead of replacing the agency's own rules.
+  if (ruleset === null) {
+    const created = await writeTrackingRuleset(token, "POST", `${zonePath}/rulesets`, {
+      name: "default",
+      kind: "zone",
+      phase: desired.phase,
+      rules: [body],
+    });
+    if ("error" in created) {
+      return created;
+    }
+    return { created: true, updated: false, ruleId: cacheRuleIdIn(created.ruleset, desired.description), ruleset: created.ruleset };
+  }
+
+  const rulesetId = ruleset.id as string;
+  const rulesetPath = `${zonePath}/rulesets/${encodeURIComponent(rulesetId)}`;
+  const existing = (ruleset.rules ?? []).find((candidate) => candidate.description === desired.description);
+  if (existing === undefined) {
+    const appended = await writeTrackingRuleset(token, "POST", `${rulesetPath}/rules`, body);
+    if ("error" in appended) {
+      return appended;
+    }
+    // Carry Cloudflare's reply when it lists rules (it carries the new id); else our own copy.
+    let next = appended.ruleset;
+    if (!Array.isArray(next.rules)) {
+      next = { ...ruleset, rules: [...(ruleset.rules ?? []), { ...body, id: "" }] };
+    }
+    return { created: true, updated: false, ruleId: cacheRuleIdIn(next, desired.description), ruleset: next };
+  }
+
+  const existingId = existing.id ?? "";
+  if (!trackingRuleDrifted(existing, desired)) {
+    return { created: false, updated: false, ruleId: existingId, ruleset };
+  }
+  if (!existingId) {
+    return { error: `Cloudflare returned our rule "${desired.description}" without an id — cannot update it.` };
+  }
+  const patched = await writeTrackingRuleset(token, "PATCH", `${rulesetPath}/rules/${encodeURIComponent(existingId)}`, body);
+  if ("error" in patched) {
+    return patched;
+  }
+  const replaced = (ruleset.rules ?? []).map((rule) => (rule.id === existingId ? { ...body, id: existingId } : rule));
+  return { created: false, updated: true, ruleId: existingId, ruleset: { ...ruleset, rules: replaced } };
+}
+
+/**
+ * Apply the three tracking-parameter Transform Rules with the agency's own CF_DNS_API_TOKEN. Returns
+ * a structured result; never throws for a Cloudflare-side failure. Never touches any other rule.
+ */
+export async function actuateTrackingParamRuleUpsert(
+  params: TrackingParamRuleUpsertParams,
+  env: Env,
+): Promise<TrackingParamRuleUpsertResult> {
+  // The validator already proved the suffix is "-production.<zone>"; this re-derives the zone.
+  const zoneName = edgeCacheZoneFromHostSuffix(params.hostSuffix);
+  if (zoneName === null) {
+    return trackingRuleFailure(params.hostSuffix, "hostSuffix is not \"-production.\" + a zone name.");
+  }
+
+  const token = env.CF_DNS_API_TOKEN;
+  if (!token) {
+    return trackingRuleFailure(zoneName, "CF_DNS_API_TOKEN is not configured on this Worker.");
+  }
+
+  // Pure: refuses too many hosts or an over-long expression before any API call.
+  const built = buildTrackingParamRules({
+    hostSuffix: params.hostSuffix,
+    excludedHosts: params.excludedHosts,
+    enabled: params.enabled,
+  });
+  if (!built.ok) {
+    return trackingRuleFailure(zoneName, built.reason);
+  }
+
+  // Fail closed unless the agency's own token can see EXACTLY this zone. The plan rides along.
+  const zone = await resolveZoneId(token, zoneName);
+  if ("error" in zone) {
+    return trackingRuleFailure(zoneName, zone.error);
+  }
+  const zonePath = `${CF_API}/zones/${encodeURIComponent(zone.id)}`;
+
+  // Each phase's ruleset is read ONCE and then carried in memory from write to write, so a missing
+  // entrypoint is created exactly once (Cloudflare allows one per phase per zone).
+  const rulesetsByPhase = new Map<string, CloudflareRuleset | null>();
+  const listedRules: ListedPhaseRule[] = [];
+
+  let outcome;
+  try {
+    outcome = await applyTrackingParamRules(built.rules, { onlyIfPresent: params.onlyIfPresent }, {
+      readPlan: async () => zone.planLegacyId,
+      listPhaseRules: async (phase) => {
+        const entrypoint = await getTrackingPhaseEntrypoint(token, zone.id, phase);
+        if ("error" in entrypoint) {
+          throw new TrackingRuleCloudflareError(entrypoint.error);
+        }
+        if ("missing" in entrypoint) {
+          rulesetsByPhase.set(phase, null);
+          return [];
+        }
+        const rules = entrypoint.ruleset.rules ?? [];
+        // Fail closed BEFORE any write (both phases are listed first): two rules carrying one of our
+        // descriptions is ambiguous, because patching one would leave the other in force.
+        for (const description of TRACKING_RULE_DESCRIPTIONS) {
+          const matchCount = rules.filter((rule) => rule.description === description).length;
+          if (matchCount > 1) {
+            throw new TrackingRuleCloudflareError(
+              `${matchCount} rules in ${phase} already carry the description "${description}" — ambiguous, refusing to change any of them.`,
+            );
+          }
+        }
+        rulesetsByPhase.set(phase, entrypoint.ruleset);
+        listedRules.push(...rules);
+        return rules;
+      },
+      upsertRule: async (rule) => {
+        const upserted = await upsertOneTrackingRule(token, zonePath, rulesetsByPhase.get(rule.phase) ?? null, rule);
+        if ("error" in upserted) {
+          throw new TrackingRuleCloudflareError(upserted.error);
+        }
+        rulesetsByPhase.set(rule.phase, upserted.ruleset);
+        return { ruleId: upserted.ruleId, created: upserted.created, updated: upserted.updated };
+      },
+    });
+  } catch (err) {
+    if (err instanceof TrackingRuleCloudflareError) {
+      return trackingRuleFailure(zoneName, err.message);
+    }
+    throw err;
+  }
+
+  if (outcome.kind === "refused") {
+    return trackingRuleFailure(zoneName, `refused before any write: ${outcome.reason}`);
+  }
+  if (outcome.kind === "not-present") {
+    return {
+      ok: true,
+      op: "tracking-param-rule-upsert",
+      zone: zoneName,
+      enabled: false,
+      notPresent: true,
+      rules: [],
+    };
+  }
+
+  // With onlyIfPresent the apply keeps the zone's own on/off state, so report the state it wrote.
+  let enabledNow = params.enabled;
+  if (params.onlyIfPresent) {
+    enabledNow = trackingRulesSwitchedOn(listedRules);
+  }
+  const result: TrackingParamRuleUpsertResult = {
+    ok: true,
+    op: "tracking-param-rule-upsert",
+    zone: zoneName,
+    enabled: enabledNow,
+    notPresent: false,
+    rules: outcome.rules,
+  };
+  if (outcome.plan !== null) {
+    result.plan = outcome.plan;
+  }
+  return result;
 }
 
 // ── waf-rule-upsert ────────────────────────────────────────────────────────────────────

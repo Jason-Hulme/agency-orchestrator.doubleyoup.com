@@ -133,58 +133,46 @@ const EDGE_CACHE_EXCLUDED_PATH_PREFIXES = [
 // Query fragments that mark a preview or a cart action: never cache them.
 const EDGE_CACHE_EXCLUDED_QUERY_FRAGMENTS = ["preview=", "add-to-cart", "wc-ajax"];
 
-// ── MARKETING QUERY PARAMETERS (utm_*, gclid, fbclid) — INVESTIGATED 2026-10-05, NOT SHIPPED ──
+// ── TRACKING QUERY PARAMETERS (utm_*, gclid, fbclid, _hsenc, ...) — DECIDED hub#747, orchestrator#429 ──
 //
-// THE PROBLEM, and it is the big one. Cloudflare's default cache key is the FULL URL including the
-// query string, so `/post/` reached from twelve ad creatives is twelve cache objects, each of which
-// has to be filled from PHP once. WP Engine does not strip these either — their Edge Full Page
-// Cache caches each unique query string as its own object — which is a large part of why a real
-// 30-day report for one of their sites shows 233,676 MISSes against 1.9M hits. Normalising these
-// params OUT OF THE CACHE KEY turns most of that column into hits. It is the biggest honest win
-// available, and it is NOT taken here. What was checked, against Cloudflare's current docs:
+// THE PROBLEM. Cloudflare's default cache key is the FULL URL including the query string, so `/post/`
+// reached from twelve ad creatives is twelve cache objects, each filled from PHP once. Normalising the
+// tracking parameters out of the request before the cache lookup turns most of those MISSes into hits.
 //
-//   1. Cache Rules -> Cache Key -> Query String (include/exclude named params).
-//      THE CLEAN FIX, and ENTERPRISE ONLY. developers.cloudflare.com/cache/how-to/cache-keys/
-//      publishes a per-plan table whose "Query string" row reads Free: No, Pro: No, Business: No,
-//      Enterprise: Yes. It is the only mechanism that changes the CACHE KEY while leaving the
-//      ORIGIN request untouched. An agency zone on anything below Enterprise is out.
+// THE DESIGN (Shape A: on by default, per-site opt-out; buildTrackingParamRules below, the
+// `tracking-param-rule-upsert` op). Three Transform Rules per zone, all built from ONE list
+// (TRACKING_QUERY_PARAMETERS). The orchestrator holds the twin of this builder for the platform zone;
+// the two must give the same text:
+//   1. a URL rewrite in `http_request_transform` that removes the listed parameters with
+//      `remove_query_args()`: a plain function, no regex, so it is writable on every plan. It runs
+//      ahead of the cache-settings phase and the cache lookup, so the cache object is the stripped URL
+//      (the orchestrator's live proof script checks exactly this before any customer zone gets the rules);
+//   2. for verified bots only (Jason, 2026-12-03), the same rewrite plus `add-to-cart`, so a crawler that
+//      follows add-to-cart links lands on the cached page. No block, no 403;
+//   3. a response-header rewrite in `http_response_headers_transform` that puts the original query back
+//      on a redirect's Location. Without it, WordPress's canonical redirect (no trailing slash -> slash)
+//      would answer the STRIPPED URL and the browser would lose the parameters for good.
+// The match side of rules 1 and 3 is the cache rule's own request side (same host, page, path, query
+// and cookie clauses, from the same arrays), so the strip never touches a request the cache would not
+// store anyway. A site that reads tracking parameters on the SERVER (form population from the query
+// string, a plugin that stamps a UTM onto an order) is listed in `excludedHosts`: its hosts are left out
+// of rules 1 and 3 and keep their full query. Browser JS is unaffected either way: a rewrite never
+// changes the browser's URL, so GA/GTM still read the parameters from window.location.
 //
-//   2. A Transform Rule (URL rewrite) stripping the params before the cache lookup.
-//      EXPRESSIBLE ON PRO, but unproven and not free of consequences.
-//      - Transform Rules are available on every plan (Free 10, Pro 25 active rules). Regular
-//        expressions are Business+, both for the `matches` operator and for `regex_replace()`, so
-//        the usual regex recipe is out below Business. BUT `remove_query_args(
-//        http.request.uri.query, "utm_source", ...)` is a plain function, not a regex, and the
-//        match side needs only `contains` — so the whole rule IS writable on Pro.
-//      - URL rewrites run in `http_request_transform`, ahead of Cache Rules
-//        (`http_request_cache_settings`) and ahead of the cache lookup. COULD NOT VERIFY from
-//        Cloudflare's own documentation that the cache key is then built from the REWRITTEN URL;
-//        their URL-rewrite page says nothing about caching. Every third-party guide asserts it,
-//        and the execution order makes it very likely, but it is the load-bearing fact and it
-//        needs one live proof (two requests differing only in `utm_source`, same `cf-cache-status`
-//        object) on a throwaway host before it goes anywhere near customer traffic.
-//      - THE TRAP: a URL rewrite strips the params from what the ORIGIN sees as well. On Pro there
-//        is no way to decouple those — decoupling is exactly the Enterprise cache-key feature
-//        above. Client-side analytics are unaffected (a rewrite never changes the browser's URL,
-//        so GA/GTM still read them from window.location), but anything reading them SERVER-side
-//        stops seeing them: Gravity Forms dynamic population from a query string, any plugin that
-//        stamps a UTM onto an order or a form submission, some affiliate plugins. That is a
-//        per-site question, not a platform-wide one, so a zone-wide rule is the wrong shape for it.
-//        It is also exactly the kind of judgement an agency must make for its own zone, which is a
-//        second reason this Worker does not grow an op for it.
+// The match test is NOT one `contains` per name: 34 of them would not fit Cloudflare's 4096-character
+// expression limit next to the host list. It is one `contains` per shared prefix (utm_, hsa_, gad_) plus
+// `contains "<name>="` for every other name (13 tests). A wider match is harmless: every
+// remove_query_args() call lists the exact 34 names, so a name that is not on the list is never removed.
 //
-//   3. nginx. It cannot do this. nginx is the ORIGIN here; the cache key is built at the Cloudflare
-//      edge before the request is ever sent to us, so nothing nginx emits can collapse two cache
-//      entries into one. Honest answer: not at this layer.
-//
-//   4. Cache Rules -> Cache Key -> "Sort query string" (`cache_key.ignore_query_strings_order`).
-//      Available on ALL plans, and DELIBERATELY NOT TAKEN. It only merges URLs that differ in
-//      param ORDER, and ad platforms emit a fixed order, so the real gain is near zero — while it
-//      would merge `?a=1&a=2` with `?a=2&a=1`, which PHP resolves to DIFFERENT values of $_GET['a'].
-//      A near-zero win is not worth any chance of serving one page's HTML for another's URL.
-//
-// So: the real fix needs an Enterprise zone, or a proven-then-opt-in Transform Rule per zone whose
-// origin-visibility cost each site has accepted. Neither belongs in this builder today.
+// WHY NOT the other options (checked against Cloudflare's docs, 2026-10-05):
+//   - Cache Rules -> Cache Key -> Query String: the clean fix (changes only the cache key, the origin
+//     still sees every parameter), but Cloudflare's per-plan table lists it as Enterprise only.
+//   - nginx: it is the ORIGIN; the cache key is built at the edge before the request reaches us.
+//   - Cache Rules -> Cache Key -> "Sort query string" (`cache_key.ignore_query_strings_order`). Available
+//     on ALL plans, and DELIBERATELY NOT TAKEN. It only merges URLs that differ in param ORDER, and ad
+//     platforms emit a fixed order, so the real gain is near zero — while it would merge `?a=1&a=2` with
+//     `?a=2&a=1`, which PHP resolves to DIFFERENT values of $_GET['a']. A near-zero win is not worth any
+//     chance of serving one page's HTML for another's URL.
 
 // Cookies that mark a visitor whose pages are personal (logged in, unlocked a password post, left
 // a comment, or has a WooCommerce cart/session). The cache rule REFUSES these requests (never store
@@ -296,12 +284,22 @@ function edgeCachePageOnHostClauses(hostSuffix: string, zone: string): string[] 
   return [edgeCacheHostClause(hostSuffix, zone), '(http.request.uri.path.extension in {"" "php" "html"})'];
 }
 
-/** The CACHE rule's expression. `hostSuffix` / `zone` must already be validated (safe to quote). */
-function edgeCacheExpression(hostSuffix: string, zone: string): string {
+/** The GET/HEAD method, host and page clauses plus the excluded path prefixes. */
+function edgeCacheMethodHostPathClauses(hostSuffix: string, zone: string): string[] {
   const clauses: string[] = ['(http.request.method in {"GET" "HEAD"})', ...edgeCachePageOnHostClauses(hostSuffix, zone)];
   for (const pathPrefix of EDGE_CACHE_EXCLUDED_PATH_PREFIXES) {
     clauses.push(`not starts_with(http.request.uri.path, "${pathPrefix}")`);
   }
+  return clauses;
+}
+
+/**
+ * The cache rule's whole request side: method, host, page, excluded paths, excluded query fragments
+ * and no personal cookie. The tracking-parameter rules reuse it, so they never touch a request the
+ * cache would not store.
+ */
+function edgeCacheRequestClauses(hostSuffix: string, zone: string): string[] {
+  const clauses = edgeCacheMethodHostPathClauses(hostSuffix, zone);
   for (const queryFragment of EDGE_CACHE_EXCLUDED_QUERY_FRAGMENTS) {
     // nosemgrep: dy-waf-raw-query-or-cookie-exemption -- a cache EXCLUSION, not a ban: the cache key is the full URL, so a page cached under an encoded query is served only for that same URL, and personal pages stay out through the cookie exclusion below.
     clauses.push(`not http.request.uri.query contains "${queryFragment}"`);
@@ -310,7 +308,12 @@ function edgeCacheExpression(hostSuffix: string, zone: string): string {
     // nosemgrep: dy-waf-raw-query-or-cookie-exemption -- a cache EXCLUSION: a forged cookie only costs a cache miss, and a real personal cookie must never be served from cache.
     clauses.push(`not http.cookie contains "${cookieFragment}"`);
   }
-  return clauses.join(" and ");
+  return clauses;
+}
+
+/** The CACHE rule's expression. `hostSuffix` / `zone` must already be validated (safe to quote). */
+function edgeCacheExpression(hostSuffix: string, zone: string): string {
+  return edgeCacheRequestClauses(hostSuffix, zone).join(" and ");
 }
 
 /**
@@ -436,6 +439,529 @@ export interface ExistingRulesetRule {
  * action_parameters or enabled. A match means the upsert does nothing.
  */
 export function edgeCacheRuleDrifted(existing: ExistingRulesetRule, desired: EdgeCacheRule): boolean {
+  if (existing.action !== desired.action) {
+    return true;
+  }
+  if (existing.expression !== desired.expression) {
+    return true;
+  }
+  if (existing.enabled !== desired.enabled) {
+    return true;
+  }
+  return !jsonValuesEqual(existing.action_parameters, desired.action_parameters);
+}
+
+// ── Tracking-parameter Transform Rules (hub#747, orchestrator#429) ──────────────────────
+// See "TRACKING QUERY PARAMETERS" above for the design. TWIN of the orchestrator's builder (the
+// platform zone), and app mirrors the two exported limits: change all three together. The
+// `tracking-param-rule-upsert` op (actuate.ts) applies these rules to an agency zone.
+
+// The same zone-name grammar as dispatch-params.ts (lowercase, two or more labels). Only [a-z0-9_.-]
+// can pass, so a valid host is safe inside a quoted Rules-language string.
+const TRACKING_DNS_LABEL = "(?!-)[a-z0-9_-]{1,63}(?<!-)";
+const TRACKING_DNS_NAME_RE = new RegExp(`^${TRACKING_DNS_LABEL}(\\.${TRACKING_DNS_LABEL})+$`);
+const TRACKING_DNS_NAME_MAX_LENGTH = 253;
+
+/** The 34 tracking parameters the rules remove. The order is the order of every remove_query_args() call. */
+export const TRACKING_QUERY_PARAMETERS: readonly string[] = [
+  "utm_source",
+  "utm_medium",
+  "utm_campaign",
+  "utm_term",
+  "utm_content",
+  "utm_id",
+  "utm_source_platform",
+  "utm_creative_format",
+  "utm_marketing_tactic",
+  "utm_device",
+  "utm_dmodel",
+  "utm_nooverride",
+  "_hsenc",
+  "_hsmi",
+  "hsa_acc",
+  "hsa_cam",
+  "hsa_grp",
+  "hsa_ad",
+  "hsa_src",
+  "hsa_net",
+  "hsa_ver",
+  "hsa_tgt",
+  "hsa_kw",
+  "hsa_mt",
+  "gad_source",
+  "gad_campaignid",
+  "fbclid",
+  "srsltid",
+  "gclid",
+  "gbraid",
+  "wbraid",
+  "_gl",
+  "mc_cid",
+  "mc_eid",
+];
+
+/** The shared prefixes the match test checks once each, instead of once for each name. */
+export const TRACKING_QUERY_PARAMETER_PREFIXES: readonly string[] = ["utm_", "hsa_", "gad_"];
+
+export const TRACKING_REQUEST_PHASE = "http_request_transform";
+export const TRACKING_RESPONSE_PHASE = "http_response_headers_transform";
+
+export const TRACKING_STRIP_RULE_DESCRIPTION = "doubleyoup: strip tracking parameters";
+export const TRACKING_BOT_ADD_TO_CART_RULE_DESCRIPTION = "doubleyoup: strip add-to-cart for verified bots";
+export const TRACKING_RESTORE_REDIRECT_RULE_DESCRIPTION = "doubleyoup: strip tracking parameters (restore redirect)";
+
+/** The descriptions of OUR three rules, in write order. Anything else in the two phases is somebody else's. */
+export const TRACKING_RULE_DESCRIPTIONS: readonly string[] = [
+  TRACKING_RESTORE_REDIRECT_RULE_DESCRIPTION,
+  TRACKING_BOT_ADD_TO_CART_RULE_DESCRIPTION,
+  TRACKING_STRIP_RULE_DESCRIPTION,
+];
+
+/** The most hosts one zone may leave out of the strip (the decided cap, hub#747). */
+export const TRACKING_EXCLUDED_HOSTS_MAX = 50;
+
+/**
+ * The most characters the left-out hosts may take, each host counted as its length + 3 (two quotes and
+ * a space). Chosen so the longest rule (the restore-redirect rule) stays at or under
+ * TRACKING_EXPRESSION_MAX_LENGTH with a 63-character zone and a full list; a unit test proves it.
+ */
+export const TRACKING_EXCLUDED_HOSTS_MAX_CHARS = 1700;
+
+/** Cloudflare's limit on one rule expression (the agency Worker's WAF_EXPRESSION_MAX_LENGTH guard). */
+export const TRACKING_EXPRESSION_MAX_LENGTH = 4096;
+
+/** The redirect status codes whose Location the restore rule may extend. */
+const TRACKING_REDIRECT_STATUS_CODES = [301, 302, 303, 307, 308];
+
+/** The query fragment the bot rule removes in addition to the tracking list. */
+const TRACKING_BOT_EXTRA_PARAMETER = "add-to-cart";
+
+/** One Transform Rule body as Cloudflare's ruleset API takes it, plus the phase it lives in. */
+export interface TrackingParamRule {
+  phase: typeof TRACKING_REQUEST_PHASE | typeof TRACKING_RESPONSE_PHASE;
+  description: string;
+  expression: string;
+  action: "rewrite";
+  action_parameters: Record<string, unknown>;
+  enabled: boolean;
+}
+
+/** The three rules for one zone. */
+export interface TrackingParamRuleSet {
+  strip: TrackingParamRule;
+  botAddToCart: TrackingParamRule;
+  restoreRedirect: TrackingParamRule;
+}
+
+export interface TrackingParamRuleInput {
+  /** "-production." + the zone name. */
+  hostSuffix: string;
+  /** The hosts of sites that opted out: lowercase DNS names, at most TRACKING_EXCLUDED_HOSTS_MAX. */
+  excludedHosts: readonly string[];
+  /** false builds the rules switched off (kept in the zone, not deleted). */
+  enabled: boolean;
+}
+
+export type TrackingParamRuleBuild = { ok: true; rules: TrackingParamRuleSet } | { ok: false; reason: string };
+
+/** True for a lowercase DNS name with at least two labels (the same grammar as a zone name). */
+function isLowercaseDnsName(value: string): boolean {
+  return value.length <= TRACKING_DNS_NAME_MAX_LENGTH && TRACKING_DNS_NAME_RE.test(value);
+}
+
+/** The characters a host list takes in the budget: each host's length + 3. */
+export function trackingExcludedHostsChars(hosts: readonly string[]): number {
+  let total = 0;
+  for (const host of hosts) {
+    total += host.length + 3;
+  }
+  return total;
+}
+
+/**
+ * The 13 tests of the parameter match, on `field`: one `contains` per shared prefix, and
+ * `contains "<name>="` for every name without one of those prefixes.
+ */
+export function trackingParameterTests(field: string): string[] {
+  const tests: string[] = [];
+  for (const prefix of TRACKING_QUERY_PARAMETER_PREFIXES) {
+    tests.push(`${field} contains "${prefix}"`);
+  }
+  for (const name of TRACKING_QUERY_PARAMETERS) {
+    const coveredByPrefix = TRACKING_QUERY_PARAMETER_PREFIXES.some((prefix) => name.startsWith(prefix));
+    if (coveredByPrefix) {
+      continue;
+    }
+    tests.push(`${field} contains "${name}="`);
+  }
+  return tests;
+}
+
+function trackingParameterMatch(field: string): string {
+  return `(${trackingParameterTests(field).join(" or ")})`;
+}
+
+/** `remove_query_args(http.request.uri.query, <extra names...>, <the 34 names>)`. */
+function removeQueryArgsExpression(extraNames: readonly string[]): string {
+  const quotedNames: string[] = [];
+  for (const name of [...extraNames, ...TRACKING_QUERY_PARAMETERS]) {
+    quotedNames.push(`"${name}"`);
+  }
+  return `remove_query_args(http.request.uri.query, ${quotedNames.join(", ")})`;
+}
+
+/** The opt-out clause, or null when no host opted out. `hosts` must already be validated, sorted and de-duplicated. */
+function excludedHostsClause(hosts: readonly string[]): string | null {
+  if (hosts.length === 0) {
+    return null;
+  }
+  const quotedHosts = hosts.map((host) => `"${host}"`);
+  return `not http.host in {${quotedHosts.join(" ")}}`;
+}
+
+/** Rule 1 and rule 3 share this: the cache rule's request side plus the opt-out clause. */
+function trackingStripRequestClauses(hostSuffix: string, zone: string, hosts: readonly string[]): string[] {
+  const clauses = edgeCacheRequestClauses(hostSuffix, zone);
+  const optOut = excludedHostsClause(hosts);
+  if (optOut !== null) {
+    clauses.push(optOut);
+  }
+  return clauses;
+}
+
+function stripRuleExpression(hostSuffix: string, zone: string, hosts: readonly string[]): string {
+  const clauses = trackingStripRequestClauses(hostSuffix, zone, hosts);
+  clauses.push(trackingParameterMatch("http.request.uri.query"));
+  return clauses.join(" and ");
+}
+
+/** Rule 2 ignores the opt-out list on purpose (Jason, 2026-12-03): a bot never needs the cart action. */
+function botAddToCartRuleExpression(hostSuffix: string, zone: string): string {
+  const clauses = edgeCacheMethodHostPathClauses(hostSuffix, zone);
+  clauses.push('cf.verified_bot_category ne ""');
+  // nosemgrep: dy-waf-raw-query-or-cookie-exemption -- a rewrite for verified bots, not a ban: an encoded add-to-cart only misses the rewrite and reaches the origin as before.
+  clauses.push(`http.request.uri.query contains "${TRACKING_BOT_EXTRA_PARAMETER}"`);
+  return clauses.join(" and ");
+}
+
+/**
+ * Rule 3 runs on the response. `http.request.uri.query` is then the REWRITTEN query and
+ * `raw.http.request.uri.query` the one the browser sent. It fires only when rule 1 stripped the whole
+ * query, so putting the raw query back loses nothing and adds nothing the visitor did not send.
+ */
+function restoreRedirectRuleExpression(hostSuffix: string, zone: string, hosts: readonly string[]): string {
+  const clauses = trackingStripRequestClauses(hostSuffix, zone, hosts);
+  clauses.push(trackingParameterMatch("raw.http.request.uri.query"));
+  clauses.push('http.request.uri.query eq ""');
+  clauses.push(`http.response.code in {${TRACKING_REDIRECT_STATUS_CODES.join(" ")}}`);
+  // A Location exists, and it has no query yet: a second "?" would corrupt the URL.
+  clauses.push('any(http.response.headers.names[*] eq "location")');
+  clauses.push('not any(http.response.headers["location"][*] contains "?")');
+  // A verified bot's add-to-cart was removed by rule 2 and must never come back on a redirect.
+  // nosemgrep: dy-waf-raw-query-or-cookie-exemption -- narrows a redirect rewrite: a request with add-to-cart in the raw query never gets its query put back, whatever the encoding of the rest.
+  clauses.push(`not raw.http.request.uri.query contains "${TRACKING_BOT_EXTRA_PARAMETER}"`);
+  return clauses.join(" and ");
+}
+
+/** The first refusal of an excluded-host list, or null when the list is fine. */
+export function trackingExcludedHostsRefusal(hosts: readonly string[]): string | null {
+  for (const host of hosts) {
+    if (!isLowercaseDnsName(host)) {
+      return `excluded host ${JSON.stringify(host)} is not a lowercase DNS name`;
+    }
+  }
+  const uniqueHosts = new Set(hosts);
+  if (uniqueHosts.size > TRACKING_EXCLUDED_HOSTS_MAX) {
+    return `${uniqueHosts.size} excluded hosts is more than the limit of ${TRACKING_EXCLUDED_HOSTS_MAX}`;
+  }
+  const characters = trackingExcludedHostsChars([...uniqueHosts]);
+  if (characters > TRACKING_EXCLUDED_HOSTS_MAX_CHARS) {
+    return `the excluded hosts take ${characters} characters, more than the limit of ${TRACKING_EXCLUDED_HOSTS_MAX_CHARS}`;
+  }
+  return null;
+}
+
+/** The first rule whose expression is over Cloudflare's limit, as a refusal, or null. */
+function trackingExpressionLengthRefusal(rules: TrackingParamRuleSet): string | null {
+  for (const rule of [rules.strip, rules.botAddToCart, rules.restoreRedirect]) {
+    if (rule.expression.length > TRACKING_EXPRESSION_MAX_LENGTH) {
+      return `rule "${rule.description}" has a ${rule.expression.length}-character expression, more than ${TRACKING_EXPRESSION_MAX_LENGTH}`;
+    }
+  }
+  return null;
+}
+
+/**
+ * Build the three rule bodies, or refuse. Every refusal happens here, before any write: a bad host
+ * suffix, a bad or too long host list, or an expression over Cloudflare's limit.
+ */
+export function buildTrackingParamRules(input: TrackingParamRuleInput): TrackingParamRuleBuild {
+  const zone = edgeCacheZoneFromHostSuffix(input.hostSuffix);
+  if (zone === null) {
+    return { ok: false, reason: `hostSuffix "${input.hostSuffix}" is not "-production." + a lowercase zone name` };
+  }
+  const hostRefusal = trackingExcludedHostsRefusal(input.excludedHosts);
+  if (hostRefusal !== null) {
+    return { ok: false, reason: hostRefusal };
+  }
+  // Sorted and de-duplicated, so the same opt-outs always give the same text and a re-run is a no-op.
+  const hosts = [...new Set(input.excludedHosts)].sort();
+  const enabled = input.enabled;
+
+  const rules: TrackingParamRuleSet = {
+    strip: {
+      phase: TRACKING_REQUEST_PHASE,
+      description: TRACKING_STRIP_RULE_DESCRIPTION,
+      expression: stripRuleExpression(input.hostSuffix, zone, hosts),
+      action: "rewrite",
+      action_parameters: { uri: { query: { expression: removeQueryArgsExpression([]) } } },
+      enabled,
+    },
+    botAddToCart: {
+      phase: TRACKING_REQUEST_PHASE,
+      description: TRACKING_BOT_ADD_TO_CART_RULE_DESCRIPTION,
+      expression: botAddToCartRuleExpression(input.hostSuffix, zone),
+      action: "rewrite",
+      // The tracking names too, so the result is the same whichever request rule runs first.
+      action_parameters: { uri: { query: { expression: removeQueryArgsExpression([TRACKING_BOT_EXTRA_PARAMETER]) } } },
+      enabled,
+    },
+    restoreRedirect: {
+      phase: TRACKING_RESPONSE_PHASE,
+      description: TRACKING_RESTORE_REDIRECT_RULE_DESCRIPTION,
+      expression: restoreRedirectRuleExpression(input.hostSuffix, zone, hosts),
+      action: "rewrite",
+      action_parameters: {
+        headers: {
+          location: {
+            operation: "set",
+            expression: 'concat(http.response.headers["location"][0], "?", raw.http.request.uri.query)',
+          },
+        },
+      },
+      enabled,
+    },
+  };
+  const lengthRefusal = trackingExpressionLengthRefusal(rules);
+  if (lengthRefusal !== null) {
+    return { ok: false, reason: lengthRefusal };
+  }
+  return { ok: true, rules };
+}
+
+/**
+ * The write order: the redirect restore first, then the bot rule, then the strip. While the rules go
+ * on one by one, no moment exists where the strip runs without the restore that undoes its effect on
+ * a redirect.
+ */
+export function trackingParamRulesWriteOrder(rules: TrackingParamRuleSet): TrackingParamRule[] {
+  return [rules.restoreRedirect, rules.botAddToCart, rules.strip];
+}
+
+/** The switch-off order: the reverse of the write order, so the strip goes off before its restore. */
+export function trackingParamRulesSwitchOffOrder(rules: TrackingParamRuleSet): TrackingParamRule[] {
+  return [rules.strip, rules.botAddToCart, rules.restoreRedirect];
+}
+
+const TRACKING_FREE_PLAN_RULE_BUDGET = 10;
+
+/** Transform Rules each phase allows, by plan (zone plan.legacy_id). */
+const TRACKING_PHASE_RULE_BUDGET_BY_PLAN: Record<string, number> = {
+  free: TRACKING_FREE_PLAN_RULE_BUDGET,
+  pro: 25,
+  business: 50,
+  enterprise: 300,
+};
+
+/** The rule budget of one phase for a plan. An unknown or unread plan counts as free. */
+export function trackingPhaseRuleBudget(plan: string | null): number {
+  if (plan === null) {
+    return TRACKING_FREE_PLAN_RULE_BUDGET;
+  }
+  const budget = TRACKING_PHASE_RULE_BUDGET_BY_PLAN[plan.toLowerCase()];
+  if (budget === undefined) {
+    return TRACKING_FREE_PLAN_RULE_BUDGET;
+  }
+  return budget;
+}
+
+/** One rule as the zone lists it in a phase (only the fields the budget and presence checks read). */
+export interface ListedPhaseRule {
+  description?: string;
+  enabled?: boolean;
+}
+
+/**
+ * The budget refusal of one phase, or null when our rules fit. Counted: our rules of this phase that
+ * the zone does not have yet, plus every enabled rule already in the phase (ours included, because a
+ * re-run keeps them). Switching our rules off never needs room.
+ */
+export function trackingPhaseBudgetRefusal(input: {
+  phase: string;
+  plan: string | null;
+  listedRules: readonly ListedPhaseRule[];
+  desiredRules: readonly TrackingParamRule[];
+}): string | null {
+  const ourRulesInPhase = input.desiredRules.filter((rule) => rule.phase === input.phase);
+  const enablingOurs = ourRulesInPhase.some((rule) => rule.enabled);
+  if (!enablingOurs) {
+    return null;
+  }
+  const listedDescriptions = new Set(input.listedRules.map((rule) => rule.description));
+  let missingOurs = 0;
+  for (const rule of ourRulesInPhase) {
+    if (!listedDescriptions.has(rule.description)) {
+      missingOurs += 1;
+    }
+  }
+  let enabledListed = 0;
+  for (const rule of input.listedRules) {
+    // A disabled one of OURS is switched on by this write, so it needs room as well.
+    const isOurs = ourRulesInPhase.some((ours) => ours.description === rule.description);
+    if (rule.enabled !== false || isOurs) {
+      enabledListed += 1;
+    }
+  }
+  const needed = missingOurs + enabledListed;
+  const budget = trackingPhaseRuleBudget(input.plan);
+  if (needed <= budget) {
+    return null;
+  }
+  return (
+    `phase ${input.phase} on plan ${input.plan ?? "unknown"} allows ${budget} rules, ` +
+    `but ours would make ${needed} (${missingOurs} new, ${enabledListed} already in use)`
+  );
+}
+
+/** What one apply did to one rule. */
+export interface TrackingParamRuleOutcome {
+  description: string;
+  phase: string;
+  ruleId: string;
+  action: "created" | "updated" | "unchanged" | "absent";
+}
+
+export type TrackingParamApplyOutcome =
+  | { kind: "applied"; plan: string | null; rules: TrackingParamRuleOutcome[] }
+  /** onlyIfPresent and the zone has none of our rules: nothing was written. */
+  | { kind: "not-present" }
+  | { kind: "refused"; reason: string };
+
+/** The zone access the apply needs. actuate.ts gives an agency zone's over the ruleset API; tests give fakes. */
+export interface TrackingParamZoneAccess {
+  /** The zone's plan.legacy_id, or null when Cloudflare did not say. */
+  readPlan(): Promise<string | null>;
+  /** Every rule in the phase's entrypoint ruleset; empty when the phase has none. */
+  listPhaseRules(phase: string): Promise<ListedPhaseRule[]>;
+  /** Find by description, PATCH in place on drift, or create. */
+  upsertRule(rule: TrackingParamRule): Promise<{ ruleId: string; created: boolean; updated: boolean }>;
+}
+
+/**
+ * The on/off state of our rules on a zone: the strip rule's state when it is listed, else on when any of
+ * our listed rules is on. Rule 1 decides because it is the one that changes what visitors get.
+ */
+export function trackingRulesSwitchedOn(listedRules: readonly ListedPhaseRule[]): boolean {
+  const stripRule = listedRules.find((rule) => rule.description === TRACKING_STRIP_RULE_DESCRIPTION);
+  if (stripRule !== undefined) {
+    return stripRule.enabled !== false;
+  }
+  return listedRules.some((rule) => {
+    const isOurs = rule.description !== undefined && TRACKING_RULE_DESCRIPTIONS.includes(rule.description);
+    return isOurs && rule.enabled !== false;
+  });
+}
+
+/** The same three rules with `enabled` set on each. */
+export function trackingParamRulesWithSwitch(rules: TrackingParamRuleSet, enabled: boolean): TrackingParamRuleSet {
+  return {
+    strip: { ...rules.strip, enabled },
+    botAddToCart: { ...rules.botAddToCart, enabled },
+    restoreRedirect: { ...rules.restoreRedirect, enabled },
+  };
+}
+
+/**
+ * Apply the three rules to one zone. With `onlyIfPresent` (the app-triggered job), a zone that has
+ * none of our rules is left alone: only an operator run puts the rules on a zone the first time. The
+ * job also keeps the zone's current on/off state; `rules.*.enabled` is then ignored.
+ * Switching off only PATCHes the rules that exist; it never creates a rule just to disable it.
+ */
+export async function applyTrackingParamRules(
+  rules: TrackingParamRuleSet,
+  options: { onlyIfPresent: boolean },
+  access: TrackingParamZoneAccess,
+): Promise<TrackingParamApplyOutcome> {
+  const requestRules = await access.listPhaseRules(TRACKING_REQUEST_PHASE);
+  const responseRules = await access.listPhaseRules(TRACKING_RESPONSE_PHASE);
+  const presentDescriptions = new Set<string>();
+  for (const rule of [...requestRules, ...responseRules]) {
+    if (rule.description !== undefined && TRACKING_RULE_DESCRIPTIONS.includes(rule.description)) {
+      presentDescriptions.add(rule.description);
+    }
+  }
+  if (options.onlyIfPresent && presentDescriptions.size === 0) {
+    return { kind: "not-present" };
+  }
+  if (options.onlyIfPresent) {
+    // The app-triggered job only refreshes the opt-out list. It keeps the on/off switch the operator set
+    // (`ensure-edge-cache --disable`), so an opt-out change never switches the strip back on.
+    const presentEnabled = trackingRulesSwitchedOn([...requestRules, ...responseRules]);
+    rules = trackingParamRulesWithSwitch(rules, presentEnabled);
+  }
+
+  const enabling = rules.strip.enabled;
+  let plan: string | null = null;
+  if (enabling) {
+    plan = await access.readPlan();
+    const desiredRules = trackingParamRulesWriteOrder(rules);
+    const phaseListings: Array<[string, ListedPhaseRule[]]> = [
+      [TRACKING_REQUEST_PHASE, requestRules],
+      [TRACKING_RESPONSE_PHASE, responseRules],
+    ];
+    for (const [phase, listedRules] of phaseListings) {
+      const refusal = trackingPhaseBudgetRefusal({ phase, plan, listedRules, desiredRules });
+      if (refusal !== null) {
+        return { kind: "refused", reason: refusal };
+      }
+    }
+  }
+
+  let order = trackingParamRulesWriteOrder(rules);
+  if (!enabling) {
+    order = trackingParamRulesSwitchOffOrder(rules);
+  }
+  const outcomes: TrackingParamRuleOutcome[] = [];
+  for (const rule of order) {
+    if (!enabling && !presentDescriptions.has(rule.description)) {
+      outcomes.push({ description: rule.description, phase: rule.phase, ruleId: "", action: "absent" });
+      continue;
+    }
+    const result = await access.upsertRule(rule);
+    let action: TrackingParamRuleOutcome["action"] = "unchanged";
+    if (result.created) {
+      action = "created";
+    } else if (result.updated) {
+      action = "updated";
+    }
+    outcomes.push({ description: rule.description, phase: rule.phase, ruleId: result.ruleId, action });
+  }
+  return { kind: "applied", plan, rules: outcomes };
+}
+
+/** The rule body the ruleset API takes: the rule without the phase it lives in. */
+export function trackingRuleBody(rule: TrackingParamRule): Omit<TrackingParamRule, "phase"> {
+  return {
+    description: rule.description,
+    expression: rule.expression,
+    action: rule.action,
+    action_parameters: rule.action_parameters,
+    enabled: rule.enabled,
+  };
+}
+
+/** True when the live tracking rule differs from ours in action, expression, action_parameters or enabled. */
+export function trackingRuleDrifted(existing: ExistingRulesetRule, desired: TrackingParamRule): boolean {
   if (existing.action !== desired.action) {
     return true;
   }

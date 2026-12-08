@@ -97,6 +97,7 @@ import {
   subnetsListNamePrefix,
   SITE_RUN_SUPERNET_CIDR,
   validateCacheRuleUpsertParams,
+  validateTrackingParamRuleUpsertParams,
   validateWafRuleUpsertParams,
   edgeCacheZoneFromHostSuffix,
   GCP_FIREWALL_PROTOCOLS,
@@ -138,6 +139,25 @@ import {
   edgeCacheRuleDrifted,
   edgeCacheRulesInOrder,
   jsonValuesEqual,
+  TRACKING_EXCLUDED_HOSTS_MAX,
+  TRACKING_EXCLUDED_HOSTS_MAX_CHARS,
+  TRACKING_EXPRESSION_MAX_LENGTH,
+  TRACKING_QUERY_PARAMETERS,
+  TRACKING_QUERY_PARAMETER_PREFIXES,
+  TRACKING_RULE_DESCRIPTIONS,
+  applyTrackingParamRules,
+  buildTrackingParamRules,
+  trackingExcludedHostsChars,
+  trackingParameterTests,
+  trackingParamRulesSwitchOffOrder,
+  trackingParamRulesWriteOrder,
+  trackingPhaseBudgetRefusal,
+  trackingPhaseRuleBudget,
+  trackingRuleDrifted,
+  type ListedPhaseRule,
+  type TrackingParamRule,
+  type TrackingParamRuleSet,
+  type TrackingParamZoneAccess,
 } from "../src/edge-cache-rule.js";
 import { DISPATCH_OP_REGISTRY, parseDispatchParams } from "../src/ops.js";
 import {
@@ -247,6 +267,22 @@ function cacheRuleJob(overrides: Partial<DispatchJob> = {}): DispatchJob {
     op: "cache-rule-upsert",
     params: JSON.stringify(CACHE_RULE_PARAMS),
     nonce: "ab12ab12ab12ab12ab12ab12ab12ab12",
+    ...overrides,
+  });
+}
+
+// A tracking-param-rule-upsert job — the three tracking-parameter Transform Rules for an agency zone.
+const TRACKING_RULE_PARAMS = {
+  hostSuffix: "-production.example.com",
+  excludedHosts: [] as string[],
+  enabled: true,
+  onlyIfPresent: false,
+};
+function trackingRuleJob(overrides: Partial<DispatchJob> = {}): DispatchJob {
+  return sampleJob({
+    op: "tracking-param-rule-upsert",
+    params: JSON.stringify(TRACKING_RULE_PARAMS),
+    nonce: "ac34ac34ac34ac34ac34ac34ac34ac34",
     ...overrides,
   });
 }
@@ -1310,6 +1346,7 @@ describe("per-op params validation (Worker side — twin of the app's rules)", (
       "r2-media-state",
       "r2-site-key-install",
       "r2-site-key-revoke",
+      "tracking-param-rule-upsert",
       "waf-edge-sync",
       "waf-rule-upsert",
       "worker-route-delete",
@@ -1478,6 +1515,67 @@ describe("per-op params validation (Worker side — twin of the app's rules)", (
     expect(edgeCacheZoneFromHostSuffix("-production.sbmstudio.com.au")).toBe("sbmstudio.com.au");
     expect(edgeCacheZoneFromHostSuffix("-production.com")).toBeNull();
     expect(edgeCacheZoneFromHostSuffix("x-production.example.com")).toBeNull();
+  });
+
+  // ── tracking-param-rule-upsert (twin of the app's rules) ──────────────────────────
+
+  it("tracking-param-rule-upsert: accepts the four known keys and returns a fresh host array", () => {
+    const excludedHosts = ["shop.example.com", "www.customer.example"];
+    const verdict = validateTrackingParamRuleUpsertParams({ ...TRACKING_RULE_PARAMS, excludedHosts });
+    expect(verdict).toEqual({
+      ok: true,
+      params: { ...TRACKING_RULE_PARAMS, excludedHosts: ["shop.example.com", "www.customer.example"] },
+    });
+    if (verdict.ok) {
+      expect(verdict.params.excludedHosts).not.toBe(excludedHosts);
+    }
+    // The zone apex is in the zone.
+    expect(validateTrackingParamRuleUpsertParams({ ...TRACKING_RULE_PARAMS, excludedHosts: ["example.com"] }).ok).toBe(true);
+    expect(validateTrackingParamRuleUpsertParams({ ...TRACKING_RULE_PARAMS, onlyIfPresent: true, enabled: false }).ok).toBe(true);
+  });
+
+  it("tracking-param-rule-upsert: an UNKNOWN key fails the job (an expression or a parameter list is never dropped silently)", () => {
+    for (const smuggled of [{ expression: "true" }, { parameters: ["utm_source"] }, { zone: "example.com" }]) {
+      const verdict = validateTrackingParamRuleUpsertParams({ ...TRACKING_RULE_PARAMS, ...smuggled });
+      expect(verdict.ok).toBe(false);
+      if (!verdict.ok) {
+        expect(verdict.reason).toMatch(/unknown param/);
+      }
+    }
+  });
+
+  it("tracking-param-rule-upsert: rejects bad input field by field (fails closed)", () => {
+    const bad = (overrides: Record<string, unknown>) =>
+      validateTrackingParamRuleUpsertParams({ ...TRACKING_RULE_PARAMS, ...overrides });
+
+    expect(validateTrackingParamRuleUpsertParams(null).ok).toBe(false);
+    expect(validateTrackingParamRuleUpsertParams([]).ok).toBe(false);
+    // hostSuffix
+    expect(bad({ hostSuffix: undefined }).ok).toBe(false);
+    expect(bad({ hostSuffix: "example.com" }).ok).toBe(false);
+    expect(bad({ hostSuffix: "-staging.example.com" }).ok).toBe(false);
+    expect(bad({ hostSuffix: "-production.com" }).ok).toBe(false);
+    expect(bad({ hostSuffix: '-production.example.com") or (true' }).ok).toBe(false);
+    // excludedHosts: a host in the zone or a custom-hostname FQDN; nothing else.
+    expect(bad({ excludedHosts: undefined }).ok).toBe(false);
+    expect(bad({ excludedHosts: "shop.example.com" }).ok).toBe(false);
+    expect(bad({ excludedHosts: ["Shop.example.com"] }).ok).toBe(false); // uppercase
+    expect(bad({ excludedHosts: ["*.example.com"] }).ok).toBe(false); // wildcard
+    expect(bad({ excludedHosts: ["localhost"] }).ok).toBe(false); // one label
+    expect(bad({ excludedHosts: ["192.0.2.1"] }).ok).toBe(false); // IP literal
+    expect(bad({ excludedHosts: ["https://shop.example.com"] }).ok).toBe(false); // scheme
+    expect(bad({ excludedHosts: [" shop.example.com"] }).ok).toBe(false); // padded
+    expect(bad({ excludedHosts: ['x" or true or "'] }).ok).toBe(false); // expression injection
+    expect(bad({ excludedHosts: [42] }).ok).toBe(false);
+    // 51 hosts are refused before the builder runs.
+    const fiftyOne = Array.from({ length: 51 }, (_, index) => `site-${index}.example.com`);
+    expect(bad({ excludedHosts: fiftyOne }).ok).toBe(false);
+    expect(bad({ excludedHosts: fiftyOne.slice(0, 50) }).ok).toBe(true);
+    // enabled / onlyIfPresent: required booleans.
+    expect(bad({ enabled: undefined }).ok).toBe(false);
+    expect(bad({ enabled: "true" }).ok).toBe(false);
+    expect(bad({ onlyIfPresent: undefined }).ok).toBe(false);
+    expect(bad({ onlyIfPresent: 1 }).ok).toBe(false);
   });
 
   // ── waf-rule-upsert (twin of the app's rules) ─────────────────────────────────────
@@ -6210,6 +6308,347 @@ describe("POST /actuate route", () => {
     expect(response.status).toBe(400);
     const body = (await response.json()) as { reason: string };
     expect(body.reason).toMatch(/hostSuffix/);
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  // ── tracking-param-rule-upsert through the registry ─────────────────────────────────
+
+  const TRACKING_REQUEST_ENTRYPOINT = "/client/v4/zones/zone-1/rulesets/phases/http_request_transform/entrypoint";
+  const TRACKING_RESPONSE_ENTRYPOINT = "/client/v4/zones/zone-1/rulesets/phases/http_response_headers_transform/entrypoint";
+
+  /**
+   * A stateful Cloudflare ruleset API for the two Transform Rules phases. `null` = the phase has no
+   * entrypoint yet (404). Every call is recorded, so a test can pin the write order.
+   */
+  function mockTrackingRuleApi(options: {
+    plan?: string;
+    requestRules?: Array<Record<string, unknown>> | null;
+    responseRules?: Array<Record<string, unknown>> | null;
+    readDenyStatus?: number;
+    writeDenyStatus?: number;
+  }) {
+    const calls: Array<{ method: string; path: string; body?: Record<string, unknown> }> = [];
+    const rulesetsByPhase: Record<string, { id: string; rules: Array<Record<string, unknown>> } | null> = {
+      http_request_transform: options.requestRules === undefined || options.requestRules === null
+        ? null
+        : { id: "rs-req", rules: options.requestRules },
+      http_response_headers_transform: options.responseRules === undefined || options.responseRules === null
+        ? null
+        : { id: "rs-resp", rules: options.responseRules },
+    };
+    let nextRuleId = 0;
+    const rulesetById = (rulesetId: string) =>
+      Object.values(rulesetsByPhase).find((ruleset) => ruleset !== null && ruleset.id === rulesetId) ?? null;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = urlOf(input);
+      const method = init?.method ?? "GET";
+      expect(new Headers(init?.headers).get("authorization")).toBe("Bearer cf-dns-token-abc");
+      const parsed = new URL(url);
+      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : undefined;
+      calls.push({ method, path: parsed.pathname, body });
+
+      if (parsed.pathname === "/client/v4/zones" && method === "GET") {
+        expect(parsed.searchParams.get("name")).toBe("example.com");
+        const plan = options.plan === undefined ? undefined : { legacy_id: options.plan };
+        return jsonResponse({ success: true, result: [{ id: "zone-1", name: "example.com", plan }] });
+      }
+      if (method !== "GET" && options.writeDenyStatus !== undefined) {
+        return jsonResponse({ success: false, errors: [{ code: 10000, message: "Authentication error" }] }, options.writeDenyStatus);
+      }
+      for (const [phase, path] of [
+        ["http_request_transform", TRACKING_REQUEST_ENTRYPOINT],
+        ["http_response_headers_transform", TRACKING_RESPONSE_ENTRYPOINT],
+      ] as const) {
+        if (parsed.pathname !== path || method !== "GET") {
+          continue;
+        }
+        if (options.readDenyStatus !== undefined) {
+          return jsonResponse({ success: false, errors: [{ code: 10000, message: "Authentication error" }] }, options.readDenyStatus);
+        }
+        const ruleset = rulesetsByPhase[phase];
+        if (ruleset === null) {
+          return jsonResponse({ success: false, errors: [{ code: 10003, message: "could not find entrypoint ruleset" }] }, 404);
+        }
+        return jsonResponse({ success: true, result: ruleset });
+      }
+      if (parsed.pathname === "/client/v4/zones/zone-1/rulesets" && method === "POST") {
+        const phase = body?.phase as string;
+        expect(rulesetsByPhase[phase]).toBeNull();
+        const rules = (body?.rules as Array<Record<string, unknown>>).map((rule) => ({ ...rule, id: `rule-${(nextRuleId += 1)}` }));
+        const created = { id: `rs-new-${phase}`, rules };
+        rulesetsByPhase[phase] = created;
+        return jsonResponse({ success: true, result: created });
+      }
+      const appendMatch = /^\/client\/v4\/zones\/zone-1\/rulesets\/([a-z0-9_-]+)\/rules$/.exec(parsed.pathname);
+      if (appendMatch && method === "POST") {
+        const ruleset = rulesetById(appendMatch[1] as string);
+        if (ruleset === null) {
+          throw new Error(`append to an unknown ruleset ${appendMatch[1]}`);
+        }
+        ruleset.rules = [...ruleset.rules, { ...body, id: `rule-${(nextRuleId += 1)}` }];
+        return jsonResponse({ success: true, result: ruleset });
+      }
+      const patchMatch = /^\/client\/v4\/zones\/zone-1\/rulesets\/([a-z0-9_-]+)\/rules\/([a-z0-9_-]+)$/.exec(parsed.pathname);
+      if (patchMatch && method === "PATCH") {
+        const ruleset = rulesetById(patchMatch[1] as string);
+        if (ruleset === null) {
+          throw new Error(`patch in an unknown ruleset ${patchMatch[1]}`);
+        }
+        ruleset.rules = ruleset.rules.map((rule) => (rule.id === patchMatch[2] ? { ...body, id: rule.id } : rule));
+        return jsonResponse({ success: true, result: ruleset });
+      }
+      throw new Error(`unexpected fetch ${method} ${url}`);
+    });
+    return { calls, rulesetsByPhase };
+  }
+
+  type TrackingRuleResponse = {
+    ok: boolean;
+    op: string;
+    zone: string;
+    enabled?: boolean;
+    notPresent?: boolean;
+    plan?: string;
+    rules?: Array<{ description: string; phase: string; ruleId: string; action: string }>;
+    detail?: string;
+  };
+
+  function writesOf(calls: Array<{ method: string; path: string; body?: Record<string, unknown> }>) {
+    return calls.filter((call) => call.method !== "GET");
+  }
+
+  /** The description of a write: the rule body for an append / PATCH, the single rule for a create. */
+  function writtenDescription(call: { body?: Record<string, unknown> }): unknown {
+    const createdRules = call.body?.rules as Array<Record<string, unknown>> | undefined;
+    if (createdRules !== undefined) {
+      return createdRules[0]?.description;
+    }
+    return call.body?.description;
+  }
+
+  it("tracking-param-rule-upsert: an empty zone gets restore, bot, strip IN THAT ORDER (two entrypoints created, one append)", async () => {
+    vi.setSystemTime(new Date(FREEZE_MS));
+    const params = { ...TRACKING_RULE_PARAMS, excludedHosts: ["shop.example.com", "www.customer.example"] };
+    const job = trackingRuleJob({ params: JSON.stringify(params) });
+    const signature = await signAsApp(job, privateKey);
+    const { calls, rulesetsByPhase } = mockTrackingRuleApi({ plan: "pro" });
+
+    const response = await worker.fetch(actuateRequest({ job, signature }), envWith());
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as TrackingRuleResponse;
+    expect(body.ok).toBe(true);
+    expect(body.op).toBe("tracking-param-rule-upsert");
+    expect(body.zone).toBe("example.com");
+    expect(body.enabled).toBe(true);
+    expect(body.notPresent).toBe(false);
+    expect(body.plan).toBe("pro");
+    expect(body.rules?.map((rule) => [rule.description, rule.action])).toEqual([
+      ["doubleyoup: strip tracking parameters (restore redirect)", "created"],
+      ["doubleyoup: strip add-to-cart for verified bots", "created"],
+      ["doubleyoup: strip tracking parameters", "created"],
+    ]);
+
+    // Both phases are read BEFORE the first write (the budget check needs both).
+    const firstWriteIndex = calls.findIndex((call) => call.method !== "GET");
+    const readPaths = calls.slice(0, firstWriteIndex).map((call) => call.path);
+    expect(readPaths).toContain(TRACKING_REQUEST_ENTRYPOINT);
+    expect(readPaths).toContain(TRACKING_RESPONSE_ENTRYPOINT);
+
+    const writes = writesOf(calls);
+    expect(writes.map((call) => [call.method, call.path, writtenDescription(call)])).toEqual([
+      ["POST", "/client/v4/zones/zone-1/rulesets", "doubleyoup: strip tracking parameters (restore redirect)"],
+      ["POST", "/client/v4/zones/zone-1/rulesets", "doubleyoup: strip add-to-cart for verified bots"],
+      ["POST", "/client/v4/zones/zone-1/rulesets/rs-new-http_request_transform/rules", "doubleyoup: strip tracking parameters"],
+    ]);
+    expect(writes[0]?.body?.phase).toBe("http_response_headers_transform");
+    expect(writes[1]?.body?.phase).toBe("http_request_transform");
+
+    // The Worker built the bodies: the opted-out hosts (in zone and foreign) are in the strip rule, sorted.
+    const stripRule = rulesetsByPhase.http_request_transform?.rules.find(
+      (rule) => rule.description === "doubleyoup: strip tracking parameters",
+    );
+    expect(String(stripRule?.expression)).toContain('not http.host in {"shop.example.com" "www.customer.example"}');
+    expect(stripRule?.phase).toBeUndefined();
+  });
+
+  it("tracking-param-rule-upsert: enabled:false PATCHes the three rules in the switch-off order strip, bot, restore", async () => {
+    vi.setSystemTime(new Date(FREEZE_MS));
+    const built = buildTrackingParamRules({ hostSuffix: "-production.example.com", excludedHosts: [], enabled: true });
+    if (!built.ok) {
+      throw new Error(built.reason);
+    }
+    const live = (rule: TrackingParamRule, id: string) => ({
+      id,
+      description: rule.description,
+      expression: rule.expression,
+      action: rule.action,
+      action_parameters: rule.action_parameters,
+      enabled: true,
+    });
+    const job = trackingRuleJob({ params: JSON.stringify({ ...TRACKING_RULE_PARAMS, enabled: false }) });
+    const signature = await signAsApp(job, privateKey);
+    const { calls } = mockTrackingRuleApi({
+      plan: "free",
+      requestRules: [live(built.rules.strip, "r-strip"), live(built.rules.botAddToCart, "r-bot")],
+      responseRules: [live(built.rules.restoreRedirect, "r-restore")],
+    });
+
+    const response = await worker.fetch(actuateRequest({ job, signature }), envWith());
+    const body = (await response.json()) as TrackingRuleResponse;
+    expect(body.ok).toBe(true);
+    expect(body.enabled).toBe(false);
+    expect(writesOf(calls).map((call) => [call.method, call.path, call.body?.enabled])).toEqual([
+      ["PATCH", "/client/v4/zones/zone-1/rulesets/rs-req/rules/r-strip", false],
+      ["PATCH", "/client/v4/zones/zone-1/rulesets/rs-req/rules/r-bot", false],
+      ["PATCH", "/client/v4/zones/zone-1/rulesets/rs-resp/rules/r-restore", false],
+    ]);
+  });
+
+  it("tracking-param-rule-upsert: a re-run on a zone that already matches writes NOTHING", async () => {
+    vi.setSystemTime(new Date(FREEZE_MS));
+    const built = buildTrackingParamRules({ hostSuffix: "-production.example.com", excludedHosts: [], enabled: true });
+    if (!built.ok) {
+      throw new Error(built.reason);
+    }
+    const live = (rule: TrackingParamRule, id: string) => ({
+      id,
+      enabled: true,
+      action_parameters: rule.action_parameters,
+      action: rule.action,
+      expression: rule.expression,
+      description: rule.description,
+    });
+    const job = trackingRuleJob();
+    const signature = await signAsApp(job, privateKey);
+    const { calls } = mockTrackingRuleApi({
+      requestRules: [live(built.rules.strip, "r-strip"), live(built.rules.botAddToCart, "r-bot")],
+      responseRules: [live(built.rules.restoreRedirect, "r-restore")],
+    });
+
+    const response = await worker.fetch(actuateRequest({ job, signature }), envWith());
+    const body = (await response.json()) as TrackingRuleResponse;
+    expect(body.ok).toBe(true);
+    expect(body.rules?.every((rule) => rule.action === "unchanged")).toBe(true);
+    expect(writesOf(calls)).toEqual([]);
+  });
+
+  it("tracking-param-rule-upsert: a phase over the plan's rule budget is REFUSED before any write (unknown plan counts as free)", async () => {
+    vi.setSystemTime(new Date(FREEZE_MS));
+    const crowded = Array.from({ length: 10 }, (_, index) => ({
+      id: `other-${index}`,
+      description: `agency rule ${index}`,
+      expression: "true",
+      action: "rewrite",
+      enabled: true,
+    }));
+    const job = trackingRuleJob();
+    const signature = await signAsApp(job, privateKey);
+    // No plan in the zone reply => counted as free (10 per phase): the restore rule does not fit.
+    const { calls } = mockTrackingRuleApi({ responseRules: crowded });
+
+    const response = await worker.fetch(actuateRequest({ job, signature }), envWith());
+    const body = (await response.json()) as TrackingRuleResponse;
+    expect(body.ok).toBe(false);
+    expect(body.detail).toMatch(/refused before any write/);
+    expect(body.detail).toMatch(/http_response_headers_transform/);
+    expect(body.detail).toMatch(/allows 10 rules/);
+    expect(writesOf(calls)).toEqual([]);
+  });
+
+  it("tracking-param-rule-upsert: the same crowded phase fits on a pro plan (25 per phase)", async () => {
+    vi.setSystemTime(new Date(FREEZE_MS));
+    const crowded = Array.from({ length: 10 }, (_, index) => ({
+      id: `other-${index}`,
+      description: `agency rule ${index}`,
+      expression: "true",
+      action: "rewrite",
+      enabled: true,
+    }));
+    const job = trackingRuleJob();
+    const signature = await signAsApp(job, privateKey);
+    const { calls } = mockTrackingRuleApi({ plan: "pro", responseRules: crowded });
+
+    const response = await worker.fetch(actuateRequest({ job, signature }), envWith());
+    const body = (await response.json()) as TrackingRuleResponse;
+    expect(body.ok).toBe(true);
+    expect(writesOf(calls).length).toBe(3);
+  });
+
+  it("tracking-param-rule-upsert: onlyIfPresent on a zone with none of the three rules leaves it unchanged and says so", async () => {
+    vi.setSystemTime(new Date(FREEZE_MS));
+    const job = trackingRuleJob({ params: JSON.stringify({ ...TRACKING_RULE_PARAMS, onlyIfPresent: true }) });
+    const signature = await signAsApp(job, privateKey);
+    const { calls } = mockTrackingRuleApi({
+      plan: "free",
+      requestRules: [{ id: "x", description: "someone else's rule", expression: "true", action: "rewrite", enabled: true }],
+    });
+
+    const response = await worker.fetch(actuateRequest({ job, signature }), envWith());
+    const body = (await response.json()) as TrackingRuleResponse;
+    expect(body).toEqual({
+      ok: true,
+      op: "tracking-param-rule-upsert",
+      zone: "example.com",
+      enabled: false,
+      notPresent: true,
+      rules: [],
+    });
+    expect(writesOf(calls)).toEqual([]);
+  });
+
+  it("tracking-param-rule-upsert: a 403 on the read names the missing Transform Rules: Edit permission, with no write", async () => {
+    vi.setSystemTime(new Date(FREEZE_MS));
+    const job = trackingRuleJob();
+    const signature = await signAsApp(job, privateKey);
+    const { calls } = mockTrackingRuleApi({ readDenyStatus: 403 });
+
+    const response = await worker.fetch(actuateRequest({ job, signature }), envWith());
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as TrackingRuleResponse;
+    expect(body.ok).toBe(false);
+    expect(body.zone).toBe("example.com");
+    expect(body.detail).toMatch(/CF_DNS_API_TOKEN needs Zone → Transform Rules: Edit/);
+    expect(writesOf(calls)).toEqual([]);
+  });
+
+  it("tracking-param-rule-upsert: a 401 on the write names the missing Transform Rules: Edit permission", async () => {
+    vi.setSystemTime(new Date(FREEZE_MS));
+    const job = trackingRuleJob();
+    const signature = await signAsApp(job, privateKey);
+    const { calls } = mockTrackingRuleApi({ plan: "free", writeDenyStatus: 401 });
+
+    const response = await worker.fetch(actuateRequest({ job, signature }), envWith());
+    const body = (await response.json()) as TrackingRuleResponse;
+    expect(body.ok).toBe(false);
+    expect(body.detail).toMatch(/CF_DNS_API_TOKEN needs Zone → Transform Rules: Edit/);
+    // The first write (the restore rule) was denied, so nothing after it was tried.
+    expect(writesOf(calls).length).toBe(1);
+  });
+
+  it("tracking-param-rule-upsert: an UNKNOWN key in the signed params is 400 with no API call", async () => {
+    vi.setSystemTime(new Date(FREEZE_MS));
+    const job = trackingRuleJob({ params: JSON.stringify({ ...TRACKING_RULE_PARAMS, expression: "true" }) });
+    const signature = await signAsApp(job, privateKey);
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+
+    const response = await worker.fetch(actuateRequest({ job, signature }), envWith());
+    expect(response.status).toBe(400);
+    const body = (await response.json()) as { reason: string };
+    expect(body.reason).toMatch(/unknown param "expression"/);
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it("tracking-param-rule-upsert: a bad excluded host is 400 with no API call", async () => {
+    vi.setSystemTime(new Date(FREEZE_MS));
+    const job = trackingRuleJob({ params: JSON.stringify({ ...TRACKING_RULE_PARAMS, excludedHosts: ['x" or true or "'] }) });
+    const signature = await signAsApp(job, privateKey);
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+
+    const response = await worker.fetch(actuateRequest({ job, signature }), envWith());
+    expect(response.status).toBe(400);
+    const body = (await response.json()) as { reason: string };
+    expect(body.reason).toMatch(/excludedHosts/);
     expect(fetchSpy).not.toHaveBeenCalled();
   });
 
@@ -12801,6 +13240,422 @@ describe("edge-cache drift check", () => {
     expect(edgeCacheRuleDrifted({ ...desired, action: "set_config" }, desired)).toBe(true);
     expect(edgeCacheRuleDrifted({ ...desired, action_parameters: { cache: false } }, desired)).toBe(true);
     expect(edgeCacheRuleDrifted({ ...desired, action_parameters: undefined }, desired)).toBe(true);
+  });
+});
+
+// ── tracking-parameter Transform Rules builder (Worker copy — TWIN of the orchestrator's) ────
+// The pinned strings below are the orchestrator's edge-cache-rule.test.ts pins (hub#747), with the
+// example zone in place of the platform's own. A change made on only one side of the twin fails here.
+
+describe("buildTrackingParamRules: the Worker builds the THREE tracking-parameter rules", () => {
+  const TRACKING_INPUT = { hostSuffix: "-production.example.com", excludedHosts: [] as string[], enabled: true };
+
+  const EXPECTED_HOST_CLAUSE =
+    '(ends_with(http.host, "-production.example.com") or (not http.host contains ".example.com" ' +
+    'and http.host ne "example.com" and not starts_with(http.host, "media.")))';
+
+  // The cache rule's request side (the same pin as buildEdgeCacheRules above).
+  const EXPECTED_CACHE_EXPRESSION = [
+    '(http.request.method in {"GET" "HEAD"})',
+    `and ${EXPECTED_HOST_CLAUSE}`,
+    'and (http.request.uri.path.extension in {"" "php" "html"})',
+    'and not starts_with(http.request.uri.path, "/wp-admin")',
+    'and not starts_with(http.request.uri.path, "/wp-login.php")',
+    'and not starts_with(http.request.uri.path, "/wp-json")',
+    'and not starts_with(http.request.uri.path, "/xmlrpc.php")',
+    'and not starts_with(http.request.uri.path, "/wp-cron.php")',
+    'and not starts_with(http.request.uri.path, "/cart")',
+    'and not starts_with(http.request.uri.path, "/checkout")',
+    'and not starts_with(http.request.uri.path, "/my-account")',
+    'and not starts_with(http.request.uri.path, "/wc-api")',
+    'and not http.request.uri.query contains "preview="',
+    'and not http.request.uri.query contains "add-to-cart"',
+    'and not http.request.uri.query contains "wc-ajax"',
+    'and not http.cookie contains "wordpress_logged_in_"',
+    'and not http.cookie contains "wp-postpass_"',
+    'and not http.cookie contains "comment_author_"',
+    'and not http.cookie contains "wp_woocommerce_session_"',
+    'and not http.cookie contains "woocommerce_cart_hash"',
+    'and not http.cookie contains "woocommerce_recently_viewed"',
+    'and not http.cookie contains "store_notice"',
+  ].join(" ");
+
+  const EXPECTED_TRACKING_NAMES = (
+    "utm_source utm_medium utm_campaign utm_term utm_content utm_id utm_source_platform utm_creative_format " +
+    "utm_marketing_tactic utm_device utm_dmodel utm_nooverride _hsenc _hsmi hsa_acc hsa_cam hsa_grp hsa_ad hsa_src " +
+    "hsa_net hsa_ver hsa_tgt hsa_kw hsa_mt gad_source gad_campaignid fbclid srsltid gclid gbraid wbraid _gl mc_cid mc_eid"
+  ).split(" ");
+
+  const EXPECTED_QUOTED_NAMES = EXPECTED_TRACKING_NAMES.map((name) => `"${name}"`).join(", ");
+
+  function expectedParameterMatch(field: string): string {
+    return (
+      `(${field} contains "utm_" or ${field} contains "hsa_" or ${field} contains "gad_" ` +
+      `or ${field} contains "_hsenc=" or ${field} contains "_hsmi=" or ${field} contains "fbclid=" ` +
+      `or ${field} contains "srsltid=" or ${field} contains "gclid=" or ${field} contains "gbraid=" ` +
+      `or ${field} contains "wbraid=" or ${field} contains "_gl=" or ${field} contains "mc_cid=" ` +
+      `or ${field} contains "mc_eid=")`
+    );
+  }
+
+  const EXPECTED_STRIP_EXPRESSION = `${EXPECTED_CACHE_EXPRESSION} and ${expectedParameterMatch("http.request.uri.query")}`;
+
+  const EXPECTED_BOT_EXPRESSION = [
+    '(http.request.method in {"GET" "HEAD"})',
+    `and ${EXPECTED_HOST_CLAUSE}`,
+    'and (http.request.uri.path.extension in {"" "php" "html"})',
+    'and not starts_with(http.request.uri.path, "/wp-admin")',
+    'and not starts_with(http.request.uri.path, "/wp-login.php")',
+    'and not starts_with(http.request.uri.path, "/wp-json")',
+    'and not starts_with(http.request.uri.path, "/xmlrpc.php")',
+    'and not starts_with(http.request.uri.path, "/wp-cron.php")',
+    'and not starts_with(http.request.uri.path, "/cart")',
+    'and not starts_with(http.request.uri.path, "/checkout")',
+    'and not starts_with(http.request.uri.path, "/my-account")',
+    'and not starts_with(http.request.uri.path, "/wc-api")',
+    'and cf.verified_bot_category ne ""',
+    'and http.request.uri.query contains "add-to-cart"',
+  ].join(" ");
+
+  const EXPECTED_RESTORE_EXPRESSION = [
+    EXPECTED_CACHE_EXPRESSION,
+    `and ${expectedParameterMatch("raw.http.request.uri.query")}`,
+    'and http.request.uri.query eq ""',
+    "and http.response.code in {301 302 303 307 308}",
+    'and any(http.response.headers.names[*] eq "location")',
+    'and not any(http.response.headers["location"][*] contains "?")',
+    'and not raw.http.request.uri.query contains "add-to-cart"',
+  ].join(" ");
+
+  function buildOk(input: { hostSuffix: string; excludedHosts: readonly string[]; enabled: boolean }): TrackingParamRuleSet {
+    const built = buildTrackingParamRules(input);
+    if (!built.ok) {
+      throw new Error(`expected rules, got refusal: ${built.reason}`);
+    }
+    return built.rules;
+  }
+
+  /** The remove_query_args(...) text of a request rule. */
+  function queryRewriteExpression(rule: TrackingParamRule): string {
+    const parameters = rule.action_parameters as { uri?: { query?: { expression?: string } } };
+    return parameters.uri?.query?.expression ?? "";
+  }
+
+  function hostsOfLength(count: number, zone: string): string[] {
+    const hosts: string[] = [];
+    for (let index = 0; index < count; index += 1) {
+      hosts.push(`site-${String(index).padStart(2, "0")}.${zone}`);
+    }
+    return hosts;
+  }
+
+  it("TRACKING_QUERY_PARAMETERS: exactly the 34 decided names, in order, and the three prefixes", () => {
+    expect([...TRACKING_QUERY_PARAMETERS]).toEqual(EXPECTED_TRACKING_NAMES);
+    expect(TRACKING_QUERY_PARAMETERS.length).toBe(34);
+    expect([...TRACKING_QUERY_PARAMETER_PREFIXES]).toEqual(["utm_", "hsa_", "gad_"]);
+  });
+
+  it("trackingParameterTests: 13 tests, and every listed name is matched by one of them", () => {
+    const tests = trackingParameterTests("q");
+    expect(tests.length).toBe(13);
+    for (const name of TRACKING_QUERY_PARAMETERS) {
+      const query = `${name}=x`;
+      const covered = tests.some((testText) => {
+        const needle = /contains "([^"]+)"$/.exec(testText)?.[1];
+        expect(needle, testText).toBeDefined();
+        return query.includes(needle as string);
+      });
+      expect(covered, `${name} is not covered by any match test`).toBe(true);
+    }
+  });
+
+  it("builds the exact THREE rule bodies", () => {
+    const rules = buildOk(TRACKING_INPUT);
+    expect(rules.strip).toEqual({
+      phase: "http_request_transform",
+      description: "doubleyoup: strip tracking parameters",
+      expression: EXPECTED_STRIP_EXPRESSION,
+      action: "rewrite",
+      action_parameters: { uri: { query: { expression: `remove_query_args(http.request.uri.query, ${EXPECTED_QUOTED_NAMES})` } } },
+      enabled: true,
+    });
+    expect(rules.botAddToCart).toEqual({
+      phase: "http_request_transform",
+      description: "doubleyoup: strip add-to-cart for verified bots",
+      expression: EXPECTED_BOT_EXPRESSION,
+      action: "rewrite",
+      action_parameters: {
+        uri: { query: { expression: `remove_query_args(http.request.uri.query, "add-to-cart", ${EXPECTED_QUOTED_NAMES})` } },
+      },
+      enabled: true,
+    });
+    expect(rules.restoreRedirect).toEqual({
+      phase: "http_response_headers_transform",
+      description: "doubleyoup: strip tracking parameters (restore redirect)",
+      expression: EXPECTED_RESTORE_EXPRESSION,
+      action: "rewrite",
+      action_parameters: {
+        headers: {
+          location: { operation: "set", expression: 'concat(http.response.headers["location"][0], "?", raw.http.request.uri.query)' },
+        },
+      },
+      enabled: true,
+    });
+  });
+
+  it("path, cookie and method clauses on the strip and restore rules; the bot rule has path + method, no cookies", () => {
+    const rules = buildOk(TRACKING_INPUT);
+    for (const rule of [rules.strip, rules.restoreRedirect]) {
+      expect(rule.expression.startsWith('(http.request.method in {"GET" "HEAD"})')).toBe(true);
+      expect(rule.expression).toContain('not starts_with(http.request.uri.path, "/wp-admin")');
+      expect(rule.expression).toContain('not starts_with(http.request.uri.path, "/checkout")');
+      expect(rule.expression).toContain('not http.cookie contains "wordpress_logged_in_"');
+      expect(rule.expression).toContain('not http.request.uri.query contains "preview="');
+    }
+    expect(rules.botAddToCart.expression.startsWith('(http.request.method in {"GET" "HEAD"})')).toBe(true);
+    expect(rules.botAddToCart.expression).toContain('not starts_with(http.request.uri.path, "/cart")');
+    expect(rules.botAddToCart.expression).not.toContain("http.cookie");
+  });
+
+  it("add-to-cart is the ONLY extra name, and only under cf.verified_bot_category ne \"\"; the bot rule ignores the opt-out list", () => {
+    const rules = buildOk({ ...TRACKING_INPUT, excludedHosts: ["shop.example.org"] });
+    // The bot rule removes exactly one name more than the strip rule: add-to-cart.
+    const stripNames = queryRewriteExpression(rules.strip);
+    const botNames = queryRewriteExpression(rules.botAddToCart);
+    expect(botNames).toBe(stripNames.replace("http.request.uri.query, ", 'http.request.uri.query, "add-to-cart", '));
+    expect(stripNames).not.toContain("add-to-cart");
+    expect(rules.botAddToCart.expression).toContain('and cf.verified_bot_category ne ""');
+    expect(rules.botAddToCart.expression.endsWith('and http.request.uri.query contains "add-to-cart"')).toBe(true);
+    expect(rules.strip.expression).not.toContain("cf.verified_bot_category");
+    expect(rules.restoreRedirect.expression).not.toContain("cf.verified_bot_category");
+    expect(rules.botAddToCart.expression).not.toContain("shop.example.org");
+    expect(rules.strip.expression).toContain("shop.example.org");
+  });
+
+  it("the restore rule never matches a query carrying add-to-cart, and the strip rule never fires on one", () => {
+    const rules = buildOk(TRACKING_INPUT);
+    expect(rules.restoreRedirect.expression.endsWith('and not raw.http.request.uri.query contains "add-to-cart"')).toBe(true);
+    expect(rules.strip.expression).toContain('and not http.request.uri.query contains "add-to-cart"');
+  });
+
+  it("excluded hosts: none (no clause), one in the zone, one foreign, 50 (sorted + deduped), 51 refused", () => {
+    const none = buildOk(TRACKING_INPUT);
+    expect(none.strip.expression).not.toContain("not http.host in");
+
+    const inZone = buildOk({ ...TRACKING_INPUT, excludedHosts: ["shop.example.com"] });
+    expect(inZone.strip.expression).toBe(
+      `${EXPECTED_CACHE_EXPRESSION} and not http.host in {"shop.example.com"} and ${expectedParameterMatch("http.request.uri.query")}`,
+    );
+
+    const foreign = buildOk({ ...TRACKING_INPUT, excludedHosts: ["shop.example.org"] });
+    expect(foreign.strip.expression).toBe(
+      `${EXPECTED_CACHE_EXPRESSION} and not http.host in {"shop.example.org"} and ${expectedParameterMatch("http.request.uri.query")}`,
+    );
+    expect(foreign.restoreRedirect.expression).toContain('and not http.host in {"shop.example.org"} and ');
+
+    const fifty = hostsOfLength(TRACKING_EXCLUDED_HOSTS_MAX, "example.org").reverse();
+    const built = buildOk({ ...TRACKING_INPUT, excludedHosts: [...fifty, fifty[0] as string] });
+    const sortedQuoted = [...fifty].sort().map((host) => `"${host}"`).join(" ");
+    expect(built.strip.expression).toContain(`not http.host in {${sortedQuoted}}`);
+
+    const fiftyOne = buildTrackingParamRules({ ...TRACKING_INPUT, excludedHosts: hostsOfLength(51, "example.org") });
+    expect(fiftyOne.ok).toBe(false);
+  });
+
+  it("excluded hosts: a host that is not a lowercase DNS name is refused", () => {
+    for (const badHost of ["Shop.example.org", "localhost", 'x" or true or "', "shop.example.org ", ""]) {
+      const built = buildTrackingParamRules({ ...TRACKING_INPUT, excludedHosts: [badHost] });
+      expect(built.ok, JSON.stringify(badHost)).toBe(false);
+    }
+  });
+
+  it("excluded hosts: the character limit refuses a long list; the limit keeps all three rules within 4096 for a 63-char zone", () => {
+    const zone = `${"z".repeat(59)}.com`;
+    expect(zone.length).toBe(63);
+    const hostSuffix = `-production.${zone}`;
+    // Hosts that use the char budget fully: one long host per entry, the last one trimmed to fit.
+    const hosts: string[] = [];
+    let label = 0;
+    while (trackingExcludedHostsChars(hosts) < TRACKING_EXCLUDED_HOSTS_MAX_CHARS && hosts.length < TRACKING_EXCLUDED_HOSTS_MAX) {
+      const remaining = TRACKING_EXCLUDED_HOSTS_MAX_CHARS - trackingExcludedHostsChars(hosts) - 3;
+      const suffix = `${label}.example.org`;
+      const prefixLength = Math.min(60, remaining - suffix.length);
+      if (prefixLength < 1) {
+        break;
+      }
+      hosts.push(`${"h".repeat(prefixLength)}${suffix}`);
+      label += 1;
+    }
+    expect(trackingExcludedHostsChars(hosts)).toBeLessThanOrEqual(TRACKING_EXCLUDED_HOSTS_MAX_CHARS);
+    expect(trackingExcludedHostsChars(hosts)).toBeGreaterThanOrEqual(TRACKING_EXCLUDED_HOSTS_MAX_CHARS - 20);
+    const full = buildOk({ hostSuffix, excludedHosts: hosts, enabled: true });
+    for (const rule of [full.strip, full.botAddToCart, full.restoreRedirect]) {
+      expect(rule.expression.length, rule.description).toBeLessThanOrEqual(TRACKING_EXPRESSION_MAX_LENGTH);
+    }
+
+    const overflow = buildTrackingParamRules({
+      hostSuffix,
+      excludedHosts: [...hosts.slice(0, -1), `${"h".repeat(63)}.${"x".repeat(40)}.example.org`],
+      enabled: true,
+    });
+    expect(overflow.ok).toBe(false);
+    if (!overflow.ok) {
+      expect(overflow.reason).toMatch(/characters/);
+    }
+  });
+
+  it("an expression over 4096 characters is refused (a very long zone plus a list under the character limit)", () => {
+    // The orchestrator proves this through its proof-script host narrowing, which the Worker does not
+    // carry; a 236-character zone gets the strip rule over the limit with hosts the char limit allows.
+    const longZone = `${"a".repeat(63)}.${"b".repeat(63)}.${"c".repeat(63)}.${"d".repeat(40)}.com`;
+    const hosts: string[] = [];
+    for (let index = 0; index < 23; index += 1) {
+      hosts.push(`${"h".repeat(55)}${String(index).padStart(2, "0")}.example.org`);
+    }
+    expect(trackingExcludedHostsChars(hosts)).toBeLessThanOrEqual(TRACKING_EXCLUDED_HOSTS_MAX_CHARS);
+    const built = buildTrackingParamRules({ hostSuffix: `-production.${longZone}`, excludedHosts: hosts, enabled: true });
+    expect(built.ok).toBe(false);
+    if (!built.ok) {
+      expect(built.reason).toMatch(/4096/);
+    }
+  });
+
+  it("a bad host suffix is refused; enabled:false keeps the rules off", () => {
+    expect(buildTrackingParamRules({ ...TRACKING_INPUT, hostSuffix: "example.com" }).ok).toBe(false);
+    const off = buildOk({ ...TRACKING_INPUT, enabled: false });
+    expect(off.strip.enabled).toBe(false);
+    expect(off.botAddToCart.enabled).toBe(false);
+    expect(off.restoreRedirect.enabled).toBe(false);
+  });
+
+  it("trackingPhaseRuleBudget: free 10, pro 25, business 50, enterprise 300; unknown counts as free", () => {
+    expect(trackingPhaseRuleBudget("free")).toBe(10);
+    expect(trackingPhaseRuleBudget("pro")).toBe(25);
+    expect(trackingPhaseRuleBudget("business")).toBe(50);
+    expect(trackingPhaseRuleBudget("enterprise")).toBe(300);
+    expect(trackingPhaseRuleBudget("something-new")).toBe(10);
+    expect(trackingPhaseRuleBudget(null)).toBe(10);
+  });
+
+  it("trackingPhaseBudgetRefusal: our missing rules plus the other enabled rules must fit", () => {
+    const desiredRules = trackingParamRulesWriteOrder(buildOk(TRACKING_INPUT));
+    const others = (count: number, enabled = true): ListedPhaseRule[] =>
+      Array.from({ length: count }, (_, index) => ({ description: `other ${index}`, enabled }));
+    const phase = "http_request_transform";
+    // Two of ours are missing: 8 others fit on free, 9 do not.
+    expect(trackingPhaseBudgetRefusal({ phase, plan: "free", listedRules: others(8), desiredRules })).toBeNull();
+    expect(trackingPhaseBudgetRefusal({ phase, plan: "free", listedRules: others(9), desiredRules })).not.toBeNull();
+    // Disabled other rules do not count.
+    expect(trackingPhaseBudgetRefusal({ phase, plan: "free", listedRules: others(20, false), desiredRules })).toBeNull();
+    // Pro has room for 23 others.
+    expect(trackingPhaseBudgetRefusal({ phase, plan: "pro", listedRules: others(23), desiredRules })).toBeNull();
+    expect(trackingPhaseBudgetRefusal({ phase, plan: "pro", listedRules: others(24), desiredRules })).not.toBeNull();
+    // Ours already present count once, not twice.
+    const ours: ListedPhaseRule[] = [
+      { description: "doubleyoup: strip tracking parameters", enabled: true },
+      { description: "doubleyoup: strip add-to-cart for verified bots", enabled: true },
+    ];
+    expect(trackingPhaseBudgetRefusal({ phase, plan: "free", listedRules: [...ours, ...others(8)], desiredRules })).toBeNull();
+    // Switching off never needs room.
+    const offRules = trackingParamRulesWriteOrder(buildOk({ ...TRACKING_INPUT, enabled: false }));
+    expect(trackingPhaseBudgetRefusal({ phase, plan: "free", listedRules: others(50), desiredRules: offRules })).toBeNull();
+  });
+
+  class FakeZone implements TrackingParamZoneAccess {
+    public writes: TrackingParamRule[] = [];
+    constructor(
+      private readonly listed: Record<string, ListedPhaseRule[]>,
+      private readonly plan: string | null = "free",
+    ) {}
+    async readPlan(): Promise<string | null> {
+      return this.plan;
+    }
+    async listPhaseRules(phase: string): Promise<ListedPhaseRule[]> {
+      return this.listed[phase] ?? [];
+    }
+    async upsertRule(rule: TrackingParamRule): Promise<{ ruleId: string; created: boolean; updated: boolean }> {
+      this.writes.push(rule);
+      const exists = (this.listed[rule.phase] ?? []).some((listedRule) => listedRule.description === rule.description);
+      return { ruleId: `id-${this.writes.length}`, created: !exists, updated: false };
+    }
+  }
+
+  it("applyTrackingParamRules: writes restore, bot, strip in that order; switch-off runs in reverse", async () => {
+    const zone = new FakeZone({});
+    const outcome = await applyTrackingParamRules(buildOk(TRACKING_INPUT), { onlyIfPresent: false }, zone);
+    expect(outcome.kind).toBe("applied");
+    expect(zone.writes.map((rule) => rule.description)).toEqual([...TRACKING_RULE_DESCRIPTIONS]);
+    expect([...TRACKING_RULE_DESCRIPTIONS]).toEqual([
+      "doubleyoup: strip tracking parameters (restore redirect)",
+      "doubleyoup: strip add-to-cart for verified bots",
+      "doubleyoup: strip tracking parameters",
+    ]);
+
+    const present = new FakeZone({
+      http_request_transform: [
+        { description: "doubleyoup: strip tracking parameters", enabled: true },
+        { description: "doubleyoup: strip add-to-cart for verified bots", enabled: true },
+      ],
+      http_response_headers_transform: [{ description: "doubleyoup: strip tracking parameters (restore redirect)", enabled: true }],
+    });
+    const off = buildOk({ ...TRACKING_INPUT, enabled: false });
+    await applyTrackingParamRules(off, { onlyIfPresent: false }, present);
+    expect(present.writes.map((rule) => rule.description)).toEqual([...TRACKING_RULE_DESCRIPTIONS].reverse());
+    expect(present.writes.every((rule) => rule.enabled === false)).toBe(true);
+    expect(trackingParamRulesSwitchOffOrder(off)).toEqual([...trackingParamRulesWriteOrder(off)].reverse());
+  });
+
+  it("applyTrackingParamRules: onlyIfPresent on a zone without our rules writes nothing", async () => {
+    const zone = new FakeZone({ http_request_transform: [{ description: "someone else's rule", enabled: true }] });
+    const outcome = await applyTrackingParamRules(buildOk(TRACKING_INPUT), { onlyIfPresent: true }, zone);
+    expect(outcome).toEqual({ kind: "not-present" });
+    expect(zone.writes.length).toBe(0);
+  });
+
+  it("applyTrackingParamRules: onlyIfPresent keeps rules the operator switched off switched off", async () => {
+    const zone = new FakeZone({
+      http_request_transform: [
+        { description: "doubleyoup: strip tracking parameters", enabled: false },
+        { description: "doubleyoup: strip add-to-cart for verified bots", enabled: false },
+      ],
+      http_response_headers_transform: [{ description: "doubleyoup: strip tracking parameters (restore redirect)", enabled: false }],
+    });
+    const outcome = await applyTrackingParamRules(buildOk(TRACKING_INPUT), { onlyIfPresent: true }, zone);
+    expect(outcome.kind).toBe("applied");
+    expect(zone.writes.length).toBe(3);
+    expect(zone.writes.every((rule) => rule.enabled === false)).toBe(true);
+    expect(zone.writes[0]?.description).toBe("doubleyoup: strip tracking parameters");
+  });
+
+  it("applyTrackingParamRules: a budget refusal happens before any write", async () => {
+    const crowded = Array.from({ length: 10 }, (_, index) => ({ description: `other ${index}`, enabled: true }));
+    const zone = new FakeZone({ http_response_headers_transform: crowded });
+    const outcome = await applyTrackingParamRules(buildOk(TRACKING_INPUT), { onlyIfPresent: false }, zone);
+    expect(outcome.kind).toBe("refused");
+    expect(zone.writes.length).toBe(0);
+  });
+
+  it("applyTrackingParamRules: switching off a zone without our rules creates nothing", async () => {
+    const zone = new FakeZone({});
+    const outcome = await applyTrackingParamRules(buildOk({ ...TRACKING_INPUT, enabled: false }), { onlyIfPresent: false }, zone);
+    expect(outcome.kind).toBe("applied");
+    expect(zone.writes.length).toBe(0);
+  });
+
+  it("trackingRuleDrifted: an echoed equal rule is not drift; a changed expression or switch is", () => {
+    const desired = buildOk(TRACKING_INPUT).strip;
+    const echoed = {
+      id: "r1",
+      description: desired.description,
+      expression: desired.expression,
+      action: desired.action,
+      action_parameters: desired.action_parameters,
+      enabled: true,
+    };
+    expect(trackingRuleDrifted(echoed, desired)).toBe(false);
+    expect(trackingRuleDrifted({ ...echoed, enabled: false }, desired)).toBe(true);
+    expect(trackingRuleDrifted({ ...echoed, expression: "true" }, desired)).toBe(true);
+    expect(trackingRuleDrifted({ ...echoed, action_parameters: { uri: { query: { value: "" } } } }, desired)).toBe(true);
   });
 });
 
