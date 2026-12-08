@@ -187,7 +187,7 @@ npm run deploy
 | `POST /complete` | needs proof. If all green, call our app's onboarding-complete route; returns `{ok, validation, callback}`. Refuses with 409 while `ALLOWED_ADMIN_IPS` is empty |
 | `POST /actuate` | runs one signed Direction-B job (ed25519 signature and a single-use nonce). Only the platform calls it |
 | `POST /media/sign-put`, `/media/replace`, `/media/delete`, `/media/rename`, `/media/list` | hub#222: the site-facing media API. Only a site's mu-plugin calls it, with its own credential (see [Media soft delete](#media-soft-delete)) |
-| `POST /media/backup-actuate` | agency-orchestrator#122: the cell's backup runner redeems a signed `media-backup-read-credential` or `media-backup-drive-token` job (see [Backup runner route](#backup-runner-route)) |
+| `POST /media/backup-actuate` | agency-orchestrator#122: the cell's backup runner redeems a signed `media-backup-read-credential`, `media-backup-drive-token` or `media-backup-full-archive-read` job (see [Backup runner route](#backup-runner-route)) |
 
 > `POST /complete` re-validates and calls our app's `onboarding-complete` route
 > (now live). It stays resilient — if that callback is ever unreachable it still
@@ -248,14 +248,14 @@ runner on it asks the app for a signed job and sends it to
 - **Who can call it:** a caller on the cell list or the platform list (the
   `/media/*` row of the IP lock). The runner calls from the cell's own egress
   IP, so that IP must be in the cell list (`ip-lock-cell-ips-set`).
-- **What it runs:** only `media-backup-read-credential` and
-  `media-backup-drive-token`. The job must carry a valid app signature, a fresh
+- **What it runs:** only `media-backup-read-credential`,
+  `media-backup-drive-token` and `media-backup-full-archive-read`. The job must carry a valid app signature, a fresh
   timestamp and an unused nonce, exactly as on `/actuate`. An unsigned or
   wrongly signed job gets `401`; any other op gets `403`, and nothing runs.
 - **Why `/actuate` stays platform-only:** `/actuate` runs every op, including
   the ones that create VMs, change DNS and change the IP lock. Opening it to
   cell IPs would let a compromised cell VM send any captured signed job from
-  its own IP. The narrow route limits a cell caller to the two read ops.
+  its own IP. The narrow route limits a cell caller to these read ops.
 
 ## HTML edge-cache counts (`zone-cache-stats`)
 
@@ -522,6 +522,7 @@ and nothing is deleted.
 | `media-bulk-credential` | `{bucket, prefix, ttlSeconds}` | An R2 temporary credential (object-read-write) for one bucket and one prefix under `<prefix>/`, 60 to 43200 seconds, for a bulk offload engine. An answer that carries a credential |
 | `media-backup-read-credential` | `{bucket, prefixes, ttlSeconds}` | agency-orchestrator#67: an R2 temporary credential (**object-read-only**) for one media bucket and a subset of exactly `[<prefix>/, trash/]`, 60 to 3600 seconds, for the platform's media backup. Any other prefix, a permission field or a longer TTL is refused. An answer that carries a credential (see below) |
 | `media-backup-drive-token` | `{}` | agency-orchestrator#90: a Google Drive access token (scope `.../auth/drive`, fixed) from the agency's own `GCP_SERVICE_ACCOUNT_KEY`, for the backup uploads to the agency's Shared Drive. An answer that carries a token (see below) |
+| `media-backup-full-archive-read` | `{slug, ttlSeconds}` | agency-orchestrator#133: a presigned GET, 60 to 3600 seconds, of the newest Tier-2 full archive (`<slug>/<date>[T<time>Z]-full.tar.gz`) of one site in the Worker's own `S3_BUCKET`, for the backup runner's copy to the Shared Drive. An answer that carries a read URL (see below) |
 
 **Backup read credential (v1).** `media-backup-read-credential` is the read
 side of the platform's media backups (infra#132). It never widens
@@ -588,6 +589,43 @@ Agency setup for the Drive backups:
 3. Copy the Shared Drive ID from its URL (`drive.google.com/drive/folders/<id>`)
    and enter it in the app. The runner uploads with `supportsAllDrives=true`
    and that ID (or a folder in it) as the parent.
+
+**Backup full-archive read (v1).** `media-backup-full-archive-read`
+(agency-orchestrator#133, hub#892) lets the backup runner copy a site's newest
+Tier-2 full archive (files and DB, written by the storage tier's daily job)
+next to its media on the agency's Shared Drive. The Worker reads its own
+Tier-2 store with its own `S3_*` secrets; no credential leaves the Worker.
+
+- Params: `slug` follows the platform site-slug rule (lowercase letters,
+  digits and hyphens, no `/` and no `.`). `ttlSeconds` is an integer from 60
+  to 3600. No other field is accepted: the bucket is always the Worker's
+  `S3_BUCKET` (never `S3_BACKUP_BUCKET`, never a caller value).
+- The Worker lists `<slug>/` with ListObjectsV2 (following continuation
+  tokens, at most 20 pages of 1000 keys) and keeps only
+  `<slug>/YYYY-MM-DD-full.tar.gz` and `<slug>/YYYY-MM-DDTHHMMSSZ-full.tar.gz`.
+  A DB dump (`-db.sql.gz`), another slug and any other key do not count. It
+  picks the newest by `LastModified`, checks with a HEAD that its key can read
+  that object, and presigns a GET of exactly that key. It uses path style
+  (`<S3_ENDPOINT>/<bucket>/<key>`) when `S3_ENDPOINT` is set (R2, MinIO,
+  Wasabi) and virtual-hosted AWS (`<bucket>.s3.<S3_REGION>.amazonaws.com`)
+  when it is not.
+- Success: `{ok: true, op, found: true, key, size, etag, lastModified, url,
+  expiresAt, ttlSeconds}`. No full archive: `{ok: true, op, found: false}`.
+- Refusal: `{ok: false, op, reason, detail}` and one Worker log line.
+  `reason` is `tier2-not-configured` when `S3_ACCESS_KEY_ID`,
+  `S3_SECRET_ACCESS_KEY` or `S3_BUCKET` is unset, and `tier2-unreadable` when
+  the store refuses the list or the read (for example a `403` for a key that
+  may only write), cannot be reached, or holds more keys under `<slug>/` than
+  the page bound. `detail` carries the HTTP status and the S3 error code only,
+  never a secret or the provider's message.
+- Scope: the `S3_*` key must be allowed to list the bucket and read objects
+  (`s3:ListBucket` and `s3:GetObject` on AWS). A key that may only write gets
+  `tier2-unreadable`.
+- The URL reads the archive until it expires. Treat it like a credential: the
+  caller must not write it into an error, telemetry, a durable job or a replay
+  record.
+- `npm run proof:media-backup-full-archive-read -- <scratch slug>` proves it
+  against the agency's own store, with the `S3_*` values in the environment.
 
 `npm run proof:media` proves the R2 behaviour this relies on against a scratch
 bucket: see [PROOF-MEDIA.md](PROOF-MEDIA.md). `npm run proof:media-backup-read`

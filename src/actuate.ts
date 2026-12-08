@@ -170,6 +170,7 @@ import type { GcpInstanceStartupScriptPinResult } from "./actuate-startup-script
 import type {
   MediaBucketProtectResult,
   MediaBackupDriveTokenResult,
+  MediaBackupFullArchiveReadResult,
   MediaBackupReadCredentialResult,
   MediaBulkCredentialResult,
   MediaRestoreResult,
@@ -932,7 +933,9 @@ export type ActuateResult =
   | MediaBulkCredentialResult
   | MediaBackupReadCredentialResult
   // agency-orchestrator#90: a Drive token from the agency's own service-account key, for media backups.
-  | MediaBackupDriveTokenResult;
+  | MediaBackupDriveTokenResult
+  // agency-orchestrator#133: a presigned GET of one site's newest Tier-2 full archive.
+  | MediaBackupFullArchiveReadResult;
 
 export interface CloudflareEnvelope {
   success?: boolean;

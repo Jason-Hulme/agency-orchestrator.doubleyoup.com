@@ -11,7 +11,7 @@
 // test suite pins the sha256 of the whole file (here: test/media-soft-delete.test.ts). Change both twins and both
 // pins together. That is why the file imports nothing: the same bytes must compile in both repos.
 //
-// Eight Direction-B ops:
+// Nine Direction-B ops:
 //   media-bucket-protect           the `trash/` lifecycle rule (expire after 31 days) and the `trash/` bucket lock
 //                                  (30 days) on ONE media bucket. Idempotent: it keeps every other rule.
 //   media-site-credential-install  write the Worker-mode wp-config constants (DOUBLEYOUP_MEDIA_WORKER_URL,
@@ -27,6 +27,9 @@
 //   media-backup-drive-token       a short-lived Google Drive access token from the agency's OWN service-account key,
 //                                  for the backup runner's uploads to the agency's Shared Drive (agency-orchestrator#90).
 //                                  No params: the scope is fixed on the Worker, and the Drive ID lives in the app.
+//   media-backup-full-archive-read a presigned GET, at most 1 hour, for ONE site's newest Tier-2 full archive
+//                                  (`<slug>/<date>[T<time>Z]-full.tar.gz`) in the Worker's own S3_BUCKET, for the
+//                                  backup runner (hub#892). The bucket is never a param; the slug picks the prefix.
 //
 // Every bucket is `doubleyoup-media-<prefix>` (isR2MediaBucketName), and every live key is `<prefix>/...`, the shape
 // the mu-plugin writes (doubleyoup_r2_prefix() . '/' . <uploads-relative path>).
@@ -529,4 +532,43 @@ export function validateMediaBackupDriveTokenParams(raw: unknown): MediaParamsVe
     return { ok: false, reason: unknownKey };
   }
   return { ok: true, params: {} };
+}
+
+// ── media-backup-full-archive-read (agency-orchestrator#133, hub#892) ──────────────────────────────────
+
+// The platform site-slug grammar (dispatch-params.ts SITE_SLUG_RE), repeated so this file stands alone. Anchored and
+// without "/" or ".", so a slug can never leave its own `<slug>/` prefix in the Tier-2 bucket.
+const MEDIA_BACKUP_SITE_SLUG_RE = /^[a-z0-9](?:[a-z0-9-]{0,44}[a-z0-9])?$/;
+
+export interface MediaBackupFullArchiveReadParams {
+  /** The site whose `<slug>/` prefix in the Worker's S3_BUCKET is searched. The bucket is never a param. */
+  slug: string;
+  /** How long the presigned GET stays valid: 60 to 3600 seconds (1 hour), like the backup-read credential. */
+  ttlSeconds: number;
+}
+
+export function validateMediaBackupFullArchiveReadParams(raw: unknown): MediaParamsVerdict<MediaBackupFullArchiveReadParams> {
+  if (!isPlainObject(raw)) {
+    return { ok: false, reason: "params must be a JSON object" };
+  }
+  const unknownKey = unknownKeyReason(raw, ["slug", "ttlSeconds"], "media-backup-full-archive-read");
+  if (unknownKey !== null) {
+    return { ok: false, reason: unknownKey };
+  }
+  if (typeof raw.slug !== "string" || !MEDIA_BACKUP_SITE_SLUG_RE.test(raw.slug)) {
+    return { ok: false, reason: "slug must be 1-46 lowercase letters, digits and hyphens, alphanumeric at both ends" };
+  }
+  const ttl = raw.ttlSeconds;
+  const ttlInRange =
+    typeof ttl === "number" &&
+    Number.isInteger(ttl) &&
+    ttl >= MEDIA_BACKUP_READ_CREDENTIAL_MIN_TTL_SECONDS &&
+    ttl <= MEDIA_BACKUP_READ_CREDENTIAL_MAX_TTL_SECONDS;
+  if (!ttlInRange) {
+    return {
+      ok: false,
+      reason: `ttlSeconds must be a whole number from ${MEDIA_BACKUP_READ_CREDENTIAL_MIN_TTL_SECONDS} to ${MEDIA_BACKUP_READ_CREDENTIAL_MAX_TTL_SECONDS}`,
+    };
+  }
+  return { ok: true, params: { slug: raw.slug, ttlSeconds: ttl as number } };
 }
