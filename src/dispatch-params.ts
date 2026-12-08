@@ -504,6 +504,75 @@ export function validateCacheRuleUpsertParams(raw: unknown): ParamsVerdict<Cache
   return { ok: true, params: { hostSuffix, edgeTtlSeconds, enabled: enabledValue } };
 }
 
+// ── tracking-param-rule-upsert ───────────────────────────────────────────────────────
+// Upsert the THREE tracking-parameter Transform Rules of an agency zone (hub#747, edge-cache-rule.ts
+// "TRACKING QUERY PARAMETERS"): strip the tracking parameters before the cache lookup, strip
+// add-to-cart for verified bots, and put the query back on a redirect. Actuated with the agency's own
+// CF_DNS_API_TOKEN, which needs Zone → Transform Rules: Edit (a deploy-time scope add).
+//
+// NARROW AUTHORITY (Direction-B, fail-closed): the job carries a host suffix, the opted-out hosts, an
+// on/off switch and onlyIfPresent — NEVER a parameter list or rule text. The 34 parameter names and
+// the expressions are constants in edge-cache-rule.ts, so a signed job can never strip another
+// parameter. An excluded host only ever NARROWS the rules (its site keeps its full query).
+
+/** The most hosts one zone may leave out of the strip (the same cap as edge-cache-rule.ts). */
+export const TRACKING_PARAM_EXCLUDED_HOSTS_MAX = 50;
+
+const TRACKING_PARAM_RULE_UPSERT_KEYS: readonly string[] = ["hostSuffix", "excludedHosts", "enabled", "onlyIfPresent"];
+
+export interface TrackingParamRuleUpsertParams {
+  /** "-production." + the agency zone, e.g. "-production.example.com". */
+  hostSuffix: string;
+  /** Hosts of sites that opted out: inside the zone or a custom hostname, at most 50. */
+  excludedHosts: string[];
+  /** false switches the three rules off in place (kept, not deleted). */
+  enabled: boolean;
+  /** true: a zone with none of the three rules is left alone (only an operator run adds them). */
+  onlyIfPresent: boolean;
+}
+
+export function validateTrackingParamRuleUpsertParams(raw: unknown): ParamsVerdict<TrackingParamRuleUpsertParams> {
+  if (!isPlainObject(raw)) {
+    return { ok: false, reason: "params must be a JSON object" };
+  }
+  for (const key of Object.keys(raw)) {
+    if (!TRACKING_PARAM_RULE_UPSERT_KEYS.includes(key)) {
+      return {
+        ok: false,
+        reason: `unknown param "${key}" — tracking-param-rule-upsert takes only ${TRACKING_PARAM_RULE_UPSERT_KEYS.join(", ")}`,
+      };
+    }
+  }
+  const { hostSuffix, excludedHosts, enabled, onlyIfPresent } = raw;
+
+  if (typeof hostSuffix !== "string") {
+    return { ok: false, reason: 'hostSuffix must be "-production." followed by a lowercase DNS zone name (e.g. -production.example.com)' };
+  }
+  const zone = edgeCacheZoneFromHostSuffix(hostSuffix);
+  if (zone === null) {
+    return { ok: false, reason: 'hostSuffix must be "-production." followed by a lowercase DNS zone name (e.g. -production.example.com)' };
+  }
+  if (!Array.isArray(excludedHosts) || excludedHosts.length > TRACKING_PARAM_EXCLUDED_HOSTS_MAX) {
+    return { ok: false, reason: `excludedHosts must be an array of 0-${TRACKING_PARAM_EXCLUDED_HOSTS_MAX} hostnames` };
+  }
+  // A FRESH array of only the validated entries, so an extra element property cannot ride along.
+  const cleanExcludedHosts: string[] = [];
+  for (const entry of excludedHosts) {
+    // The same rule as a cache-purge host: inside the zone, or a customer domain (custom hostname).
+    if (!isValidCachePurgeHostname(entry, zone)) {
+      return { ok: false, reason: "each excludedHosts entry must be a lowercase hostname within the zone or a custom-hostname FQDN" };
+    }
+    cleanExcludedHosts.push(entry as string);
+  }
+  if (typeof enabled !== "boolean") {
+    return { ok: false, reason: "enabled must be true or false" };
+  }
+  if (typeof onlyIfPresent !== "boolean") {
+    return { ok: false, reason: "onlyIfPresent must be true or false" };
+  }
+  return { ok: true, params: { hostSuffix, excludedHosts: cleanExcludedHosts, enabled, onlyIfPresent } };
+}
+
 // ── waf-rule-upsert ──────────────────────────────────────────────────────────────────
 // Upsert the edge-defense baseline in an agency zone: five WAF custom rules (block RU/CN/KP, block
 // the WordPress admin/login surface from outside the allow-list, managed-challenge the rest of the

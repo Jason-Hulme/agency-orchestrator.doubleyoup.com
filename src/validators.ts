@@ -534,6 +534,37 @@ async function probeCacheRulesScope(token: string, zoneId: string | undefined): 
 }
 
 /**
+ * READ-ONLY probe of the Zone → Transform Rules scope (the `tracking-param-rule-upsert` op, hub#747):
+ * GET the entrypoint of BOTH phases the three tracking rules live in, http_request_transform (the
+ * strip rules) and http_response_headers_transform (the redirect restore). Returns a short human
+ * status string (never throws) folded into the cfDns detail. A 200 or 404 (no rules yet) on both
+ * proves the token may READ Transform Rules; Edit is exercised on the first tracking-param-rule-upsert.
+ */
+async function probeTransformRulesScope(token: string, zoneId: string | undefined): Promise<string> {
+  if (!zoneId) {
+    return "Transform Rules: could not probe (the zone list returned no zone id).";
+  }
+  const phases = ["http_request_transform", "http_response_headers_transform"];
+  try {
+    for (const phase of phases) {
+      const response = await fetch(
+        `https://api.cloudflare.com/client/v4/zones/${encodeURIComponent(zoneId)}/rulesets/phases/${phase}/entrypoint`,
+        { headers: { authorization: `Bearer ${token}`, accept: "application/json" } },
+      );
+      if (response.status === 401 || response.status === 403) {
+        return `Transform Rules: NOT available (${phase}) — add Zone → Transform Rules: Edit for the tracking-parameter strip.`;
+      }
+      if (response.status !== 200 && response.status !== 404) {
+        return `Transform Rules: check inconclusive (${phase}, HTTP ${response.status}).`;
+      }
+    }
+    return "Transform Rules: read access OK (Zone → Transform Rules: Edit is exercised on the first tracking-parameter rule upsert).";
+  } catch (err) {
+    return `Transform Rules: probe could not be sent (${errorMessage(err)}).`;
+  }
+}
+
+/**
  * READ-ONLY probe of the WAF scope (the `waf-rule-upsert` op, edge defense): GET the
  * firewall-custom phase entrypoint of the zone the zone list returned. Returns a short human status
  * string (never throws) folded into the cfDns detail. A 200 (rules exist) or 404 (no custom rules
@@ -906,6 +937,9 @@ export async function validateCfDns(env: Env): Promise<ValidationResult> {
         // Edge defense: the same token also drives waf-rule-upsert. Same non-fatal pattern — a
         // missing WAF scope must be visible HERE, not on the first apply against a live zone.
         const wafRulesStatus = await probeWafRulesScope(env.CF_DNS_API_TOKEN, body.result[0]?.id);
+        // hub#747 tracking-parameter strip: the same token also drives tracking-param-rule-upsert, whose
+        // rules live in two Transform Rules phases. Same non-fatal pattern.
+        const transformRulesStatus = await probeTransformRulesScope(env.CF_DNS_API_TOKEN, body.result[0]?.id);
         // hub#46 customer domains: the same token also drives the custom-hostname ops, on the zone in
         // CF_CUSTOM_HOSTNAME_ZONE. Same non-fatal pattern: an agency with no customer domains yet still
         // validates green, but a missing scope or fallback origin shows here, not on a customer's domain.
@@ -917,7 +951,7 @@ export async function validateCfDns(env: Env): Promise<ValidationResult> {
         const analytics = await probeAnalyticsScope(env);
         return {
           ok: true,
-          detail: `Cloudflare DNS token valid${zoneName ? ` — can read zone ${zoneName}` : ""}. DNS edit permission is exercised on the first DNS dispatch. ${tunnelStatus} ${cacheRulesStatus} ${wafRulesStatus} ${customHostnames.detail} ${workers.detail} ${brandedMedia.detail} ${analytics.detail}`,
+          detail: `Cloudflare DNS token valid${zoneName ? ` — can read zone ${zoneName}` : ""}. DNS edit permission is exercised on the first DNS dispatch. ${tunnelStatus} ${cacheRulesStatus} ${wafRulesStatus} ${transformRulesStatus} ${customHostnames.detail} ${workers.detail} ${brandedMedia.detail} ${analytics.detail}`,
           customHostnames,
           workersScope: workers.report,
           brandedMedia: brandedMedia.report,

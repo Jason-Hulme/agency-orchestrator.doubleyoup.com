@@ -48,6 +48,8 @@ export const DISPATCH_OPS = [
   "cf-graphql-read",
   "cache-purge",
   "cache-rule-upsert",
+  // hub#747 — the three tracking-parameter Transform Rules of an agency zone (edge-cache-rule.ts).
+  "tracking-param-rule-upsert",
   "waf-rule-upsert",
   // hub#44 phase 2 — ONE op owns every platform rule in an agency zone's firewall-custom phase: the six
   // baseline rules and the packed ban chunk rules. The job carries hosts, IPs and User-Agents, never rule text.

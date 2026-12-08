@@ -475,6 +475,14 @@ describe("validateCfDns", () => {
           u === "https://api.cloudflare.com/client/v4/zones/z1/rulesets/phases/http_request_firewall_custom/entrypoint",
         respond: () => jsonResponse({ success: false, errors: [{ code: 10003 }] }, 404),
       },
+      // agency-orchestrator#140: READ-ONLY probes of the two Transform Rules phase entrypoints the
+      // tracking-parameter rules live in. 404 = no rules yet, which still proves read access.
+      {
+        match: (u) =>
+          u === "https://api.cloudflare.com/client/v4/zones/z1/rulesets/phases/http_request_transform/entrypoint" ||
+          u === "https://api.cloudflare.com/client/v4/zones/z1/rulesets/phases/http_response_headers_transform/entrypoint",
+        respond: () => jsonResponse({ success: false, errors: [{ code: 10003 }] }, 404),
+      },
       // planning/49 Phase 3: READ-ONLY probes of the session edge gate's Workers scopes.
       {
         match: (u) => u === "https://api.cloudflare.com/client/v4/accounts/acc1/workers/scripts",
@@ -517,6 +525,8 @@ describe("validateCfDns", () => {
     expect(result.detail).toMatch(/Cache Rules: read access OK/i);
     // ...and the WAF probe.
     expect(result.detail).toMatch(/WAF rules: read access OK/i);
+    // ...and the Transform Rules probe (both tracking-parameter phases).
+    expect(result.detail).toMatch(/Transform Rules: read access OK/i);
     // ...and the Workers probes, which say a read cannot prove Edit.
     expect(result.detail).toMatch(/Workers scripts on the account: read OK; Workers routes on jasonhulme\.com: read OK/);
     expect(result.detail).toMatch(/A read cannot prove Workers Scripts: Edit or Workers Routes: Edit/);
@@ -536,10 +546,11 @@ describe("validateCfDns", () => {
     });
 
     // Strictly read-only: the zone read, the two tunnel-scope probes, the Cache Rules probe, the WAF
-    // probe, the Workers probes (the account read again, scripts, routes) and the branded-media probes
-    // (the account read again, KV namespaces), all GETs with the bearer, plus the Analytics probe
-    // (zone discovery GET, one GraphQL query POST, which reads and never writes).
-    expect(fetchMock.mock.calls.length).toBe(12);
+    // probe, the two Transform Rules probes, the Workers probes (the account read again, scripts,
+    // routes) and the branded-media probes (the account read again, KV namespaces), all GETs with the
+    // bearer, plus the Analytics probe (zone discovery GET, one GraphQL query POST, which reads and
+    // never writes).
+    expect(fetchMock.mock.calls.length).toBe(14);
     for (const call of fetchMock.mock.calls) {
       const [url, init] = call as unknown as [string, RequestInit | undefined];
       let expectedMethod = "GET";

@@ -165,6 +165,7 @@ import {
   type DnsRecordGetParams,
   type CachePurgeParams,
   type CacheRuleUpsertParams,
+  type TrackingParamRuleUpsertParams,
   type WafRuleUpsertParams,
   type WafEdgeSyncParams,
   type CfTunnelCreateParams,
@@ -208,6 +209,7 @@ import {
   validateDnsRecordGetParams,
   validateCachePurgeParams,
   validateCacheRuleUpsertParams,
+  validateTrackingParamRuleUpsertParams,
   validateWafRuleUpsertParams,
   validateWafEdgeSyncParams,
   validateCfTunnelCreateParams,
@@ -254,6 +256,7 @@ import {
   actuateDnsRecordGet,
   actuateCachePurge,
   actuateCacheRuleUpsert,
+  actuateTrackingParamRuleUpsert,
   actuateWafRuleUpsert,
   actuateWafEdgeSync,
   actuateCfTunnelCreate,
@@ -475,6 +478,10 @@ export const DISPATCH_OP_REGISTRY: Record<DispatchOp, RegisteredOp> = {
   "cache-rule-upsert": defineOp<CacheRuleUpsertParams>({
     validateParams: validateCacheRuleUpsertParams,
     actuate: (params, env) => actuateCacheRuleUpsert(params, env),
+  }),
+  "tracking-param-rule-upsert": defineOp<TrackingParamRuleUpsertParams>({
+    validateParams: validateTrackingParamRuleUpsertParams,
+    actuate: (params, env) => actuateTrackingParamRuleUpsert(params, env),
   }),
   "waf-rule-upsert": defineOp<WafRuleUpsertParams>({
     validateParams: validateWafRuleUpsertParams,
