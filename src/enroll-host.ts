@@ -74,7 +74,7 @@ export function handleEnrollHostPage(request: Request, env: Env): Response {
       "<li>On the server, as the admin login (root or a sudo user on Ubuntu, an admin user on macOS), run it as you are logged in. It uses <code>sudo</code> itself when it is needed:</li>",
       "</ol>",
       `<pre>${escapeHtml(command)}</pre>`,
-      "<p>The installer (a bash script) asks for the enrol facts (the <code>dyenrol2.…</code> text the doubleyoup app shows for the server) and the enrol code. Paste them at the prompts, not on the command line.</p>",
+      "<p>The installer (a bash script) asks for the enrol facts (the <code>dyenrol2.…</code> text the AiReply Hosting app shows for the server) and the enrol code. Paste them at the prompts, not on the command line.</p>",
       `<p>Installer sha256: <code>${escapeHtml(sha256)}</code> (from this Worker's HOST_INSTALLER_SHA256S).</p>`,
     ].join("\n");
   }

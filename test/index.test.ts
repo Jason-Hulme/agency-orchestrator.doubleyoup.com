@@ -36,6 +36,14 @@ describe("GET / setup page", () => {
     expect(html).not.toContain("undefined");
   });
 
+  it("shows the current product name, not the old one, in the text an agency sees", async () => {
+    const response = await worker.fetch(request("GET", "/"), baseEnv);
+    const html = await response.text();
+    expect(html).toContain("Your AiReply Hosting agency-orchestrator");
+    expect(html).toContain("AiReply Hosting onboarding wizard");
+    expect(html).not.toMatch(/doubleyoup/i);
+  });
+
   it("builds the onboarding link from APP_BASE_URL", async () => {
     const response = await worker.fetch(request("GET", "/"), baseEnv);
     const html = await response.text();
