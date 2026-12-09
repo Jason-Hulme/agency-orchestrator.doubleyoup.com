@@ -114,10 +114,10 @@ const INLINE_SCRIPT = `
       }
 
       if (data && data.ok === true) {
-        overallLine.textContent = "All credentials validated \\u2014 you're ready to finish onboarding in doubleyoup.";
+        overallLine.textContent = "All credentials validated \\u2014 you're ready to finish onboarding in AiReply Hosting.";
         overallLine.className = "overall overall-ok";
       } else {
-        overallLine.textContent = "Some credentials still need attention \\u2014 set them up in the doubleyoup onboarding wizard, then check again here.";
+        overallLine.textContent = "Some credentials still need attention \\u2014 set them up in the AiReply Hosting onboarding wizard, then check again here.";
         overallLine.className = "overall overall-bad";
       }
     } catch (err) {
@@ -161,7 +161,7 @@ export function renderSetupPage(env: Env, visitorIp: string | null = null): stri
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>doubleyoup agency-orchestrator</title>
+  <title>AiReply Hosting agency-orchestrator</title>
   <style>
     :root {
       --ink: #1a1a2e;
@@ -264,10 +264,10 @@ export function renderSetupPage(env: Env, visitorIp: string | null = null): stri
 <body>
   <div class="wrap">
     <header>
-      <h1>Your doubleyoup agency-orchestrator</h1>
+      <h1>Your AiReply Hosting agency-orchestrator</h1>
       <p class="lead">
         This is the always-on glue Worker running in your own Cloudflare account.
-        Set up and connect your credentials in the doubleyoup onboarding wizard;
+        Set up and connect your credentials in the AiReply Hosting onboarding wizard;
         this page lets you self-check that they work.
       </p>
     </header>
@@ -275,14 +275,14 @@ export function renderSetupPage(env: Env, visitorIp: string | null = null): stri
     <h2>Set up your credentials</h2>
     <p class="lead">
       All the step-by-step instructions &mdash; how to generate each credential
-      and add it as a secret &mdash; live in the doubleyoup onboarding wizard, so
+      and add it as a secret &mdash; live in the AiReply Hosting onboarding wizard, so
       they're always current.
     </p>
     <a class="cta" href="${onboardingUrl}" target="_blank" rel="noopener noreferrer">Set up credentials &amp; finish onboarding &rarr;</a>
 
     <h2>Lock this Worker to your admin IPs</h2>
     <p class="lead">
-      This Worker answers only the doubleyoup platform, your cell servers and the
+      This Worker answers only the AiReply Hosting platform, your cell servers and the
       IPs on your admin list. Setup cannot complete until the
       <code>ALLOWED_ADMIN_IPS</code> Worker secret is set. Your IP right now is
       filled in below; add more IPs or CIDR ranges with commas between them. To
@@ -306,7 +306,7 @@ export function renderSetupPage(env: Env, visitorIp: string | null = null): stri
     </div>
 
     <footer>
-      doubleyoup agency-orchestrator &middot; Phase 1 (onboarding &amp; credential
+      AiReply Hosting agency-orchestrator &middot; Phase 1 (onboarding &amp; credential
       self-validation). This Worker stores no credentials of its own.
     </footer>
   </div>
