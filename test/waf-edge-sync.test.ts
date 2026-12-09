@@ -3502,8 +3502,9 @@ describe("waf-rule-upsert: unchanged by the waf-edge-sync run limits", () => {
     // Recorded from the code before the run limits existed (commit 910cc49); re-recorded when TH
     // joined the allow-list (hub#594) — the country list rides in the rule bodies of this transcript;
     // re-recorded when the login gate dropped its forgeable cookie exemption (doubleyoup#759);
-    // re-recorded when the admin exemption became the exact-path set (doubleyoup#881).
-    expect(await sha256Hex(transcript)).toBe("4d8dd1dfd7ef0a91f78d23a6abbca400f713dfe9e0e5afbcfe07244ea7f64ae6");
+    // re-recorded when the admin exemption became the exact-path set (doubleyoup#881);
+    // re-recorded when ID and VN joined the allow-list (hub#944).
+    expect(await sha256Hex(transcript)).toBe("250c517e445457a7c053110bbee238cd305c38c0843545592fd24947f83b6e87");
   });
 });
 
