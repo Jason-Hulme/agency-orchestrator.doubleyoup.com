@@ -463,7 +463,7 @@ describe("agent-cli-event-key-install", () => {
   it("re-installs the key of the new DY_CLIENT_SECRET after a rotation, and the old key is refused", async () => {
     const logs = captureLogs();
     const captured = captureFetch((request) => {
-      if (request.url.startsWith(GATEWAY_URL)) {
+      if (new URL(request.url).origin === new URL(GATEWAY_URL).origin) {
         return jsonReply({ ok: true, cellId: JSON.parse(request.rawBody).cellId });
       }
       return jsonReply({ ok: true });
