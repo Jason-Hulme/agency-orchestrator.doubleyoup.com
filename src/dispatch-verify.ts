@@ -93,6 +93,10 @@ export const DISPATCH_OPS = [
   "gcp-instance-set-metadata",
   "gcp-instance-restart",
   "provision-ssh-keys",
+  // agency-orchestrator#129 (planning/64 §6.2, §9) — delete one delivered agent-cli session dir on the gateway,
+  // and install the per-cell event key (derived here from DY_CLIENT_SECRET; the job carries only the cell id).
+  "agent-cli-remove",
+  "agent-cli-event-key-install",
   // planning/49 Phase 1 — READ one cell node's in-VPC private IP. Nothing else returns it, and a
   // Direct-VPC-egress Cloud Run service needs IP literals (it does not join the project's DNS).
   "gcp-instance-get",

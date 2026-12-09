@@ -63,6 +63,7 @@
 import { WorkerEntrypoint } from "cloudflare:workers";
 import type { Env } from "./env.js";
 import { callApp } from "./app-client.js";
+import { AGENT_CLI_ROUTE_PREFIX, handleAgentCliEvent, isAgentCliAction } from "./agent-cli-events.js";
 import { validateAll, type AllValidations, type ValidationResult } from "./validators.js";
 import { renderSetupPage } from "./setup-page.js";
 import { errorMessage } from "./util.js";
@@ -365,7 +366,9 @@ async function runSignedDispatch(
     return json({ ok: false, error: "invalid params", reason: validatedParams.reason }, 400);
   }
 
-  const result = await registeredOp.actuate(validatedParams.params, env);
+  // agency-orchestrator#129: agent-cli-event-key-install tells the gateway where to send events — this origin.
+  const actuateContext = { workerOrigin: new URL(request.url).origin };
+  const result = await registeredOp.actuate(validatedParams.params, env, actuateContext);
   // Always 200 with a structured result: a CF failure is reported in ok:false + detail,
   // not as a transport error, so the orchestrator classifies it (not the HTTP layer).
   return json(result, 200);
@@ -441,6 +444,14 @@ export default {
       }
       if (isMediaSiteAction(action)) {
         return handleMediaSiteRequest(request, env, action);
+      }
+    }
+
+    // agency-orchestrator#129: the gateway watcher's signed events. handleAgentCliEvent verifies the per-cell event key MAC, the time window and the per-cell nonce before any app call.
+    if (method === "POST" && path.startsWith(AGENT_CLI_ROUTE_PREFIX)) {
+      const action = path.slice(AGENT_CLI_ROUTE_PREFIX.length);
+      if (isAgentCliAction(action)) {
+        return handleAgentCliEvent(request, env, action);
       }
     }
 
