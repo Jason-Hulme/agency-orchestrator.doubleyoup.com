@@ -122,6 +122,8 @@ import {
   buildEdgeChunkRule,
   buildEdgeClauses,
   buildEdgeListRule,
+  buildEdgeAsnChallengeRule,
+  EDGE_ASN_CHALLENGE_RULE_DESCRIPTION,
   EDGE_LIST_KINDS,
   edgeListBoundZone,
   edgeListDescription,
@@ -3749,6 +3751,34 @@ function ownInfraSkipRuleFor(
   return { state: "found", ruleId: skipRuleId };
 }
 
+/**
+ * The ASN challenge rule the run must leave (doubleyoup#903), or null when the zone must hold none.
+ * Job with ASNs => the rule for them. Empty array => none (the caller deletes an existing rule).
+ * Field absent (an older job) => the zone's rule, if any, exactly as it is, so it is neither written
+ * nor dropped from the rule count.
+ */
+function desiredAsnChallengeRule(asns: readonly number[] | undefined, existing: CloudflareRulesetRule | undefined): WafRule | null {
+  if (asns !== undefined && asns.length > 0) {
+    return buildEdgeAsnChallengeRule(asns);
+  }
+  if (asns !== undefined) {
+    return null;
+  }
+  if (existing === undefined) {
+    return null;
+  }
+  const keptAsItIs: WafRule = {
+    description: EDGE_ASN_CHALLENGE_RULE_DESCRIPTION,
+    expression: existing.expression ?? "",
+    action: existing.action as WafRule["action"],
+    enabled: existing.enabled ?? true,
+  };
+  if (existing.action_parameters !== undefined) {
+    keptAsItIs.action_parameters = existing.action_parameters as WafRule["action_parameters"];
+  }
+  return keptAsItIs;
+}
+
 /** The plans Cloudflare's custom-rule allowance treats as Free: Free itself, and any plan we do not know. */
 function planHasFreeAllowance(planLegacyId: string | null): boolean {
   return wafCustomRuleCapForPlan(planLegacyId) <= WAF_UNKNOWN_PLAN_RULE_CAP;
@@ -4068,6 +4098,18 @@ async function syncCustomRules(
     if (jobNamesList || ruleExists) {
       listRules.push(buildEdgeListRule(kind));
     }
+  }
+  // doubleyoup#903: the ASN challenge rule, placed with the list rules (after them). Its definition
+  // comes from the job, so a job without the field keeps the zone's rule exactly as it is.
+  const asnChallengeRule = desiredAsnChallengeRule(params.asnChallenge, existingBaseline.get(EDGE_ASN_CHALLENGE_RULE_DESCRIPTION));
+  if (asnChallengeRule !== null) {
+    listRules.push(asnChallengeRule);
+  }
+  // An empty asnChallenge removes the rule: deleted with the empty chunks (phase D).
+  let asnChallengeRuleToDelete: CloudflareRulesetRule | null = null;
+  const jobEmptiesAsnChallenge = params.asnChallenge !== undefined && params.asnChallenge.length === 0;
+  if (jobEmptiesAsnChallenge) {
+    asnChallengeRuleToDelete = existingBaseline.get(EDGE_ASN_CHALLENGE_RULE_DESCRIPTION) ?? null;
   }
   // D10: directly after the agency's own-infra skip rule when the job's id names one, else before the
   // block chunks. The skip rule is foreign: it anchors our list rules and is never written itself.
@@ -4508,6 +4550,23 @@ async function syncCustomRules(
         deleted.push(description);
         ruleset = withRuleRemoved(ruleset, ruleId);
       }
+    }
+
+    // Phase D, continued — the ASN challenge rule, when the job's asnChallenge is empty (doubleyoup#903).
+    if (asnChallengeRuleToDelete !== null) {
+      const ruleId = asnChallengeRuleToDelete.id as string;
+      const outcome = await gatedDelete(`${rulesetPath}/rules/${encodeURIComponent(ruleId)}`);
+      if ("stopped" in outcome) {
+        return stopBefore(outcome.stopped, `delete the rule "${EDGE_ASN_CHALLENGE_RULE_DESCRIPTION}"`);
+      }
+      if ("error" in outcome) {
+        return writeFailure(`could not delete the rule "${EDGE_ASN_CHALLENGE_RULE_DESCRIPTION}": ${outcome.error}`);
+      }
+      // An absent rule was deleted by another writer: done, but not by this run, so not in `landed`.
+      if ("deleted" in outcome) {
+        deleted.push(EDGE_ASN_CHALLENGE_RULE_DESCRIPTION);
+      }
+      ruleset = withRuleRemoved(ruleset, ruleId);
     }
 
     // Phase D, continued — the later copies of a duplicated owned rule (baseline or chunk). The kept

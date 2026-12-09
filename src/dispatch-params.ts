@@ -960,6 +960,12 @@ export interface WafEdgeSyncParams {
    * `skip` rule there, the list rules go directly after it. Absent => the default position.
    */
   ownInfraSkipRuleId?: string;
+  /**
+   * doubleyoup#903 (mode 3): the human-approved ASNs to challenge, as one managed_challenge rule
+   * `(ip.src.asnum in {...}) and not cf.client.bot`. 0..100 ASNs, strictly ascending. Absent (an older
+   * job) leaves the rule as it is; an empty array removes it.
+   */
+  asnChallenge?: number[];
 }
 
 /** agency-orchestrator#132: the two app-owned IP lists. Each value is the list's full item set. */
@@ -979,11 +985,22 @@ const WAF_EDGE_SYNC_KEYS: readonly string[] = [
   "platformCheckIps",
   "lists",
   "ownInfraSkipRuleId",
+  "asnChallenge",
 ];
 // Only two app lists exist: a third key is refused (agency-orchestrator#132).
 const WAF_EDGE_SYNC_LIST_KEYS: readonly string[] = ["block", "challenge"];
 // Cloudflare's per-account item cap on Pro is 10,000 across ALL lists, so a job can never need more.
 export const WAF_EDGE_SYNC_LIST_ITEMS_MAX = 10000;
+// One rule expression holds the ASN challenge set; 100 keeps it far under the expression length cap.
+export const WAF_EDGE_SYNC_ASN_CHALLENGE_MAX = 100;
+// An ASN is a 32-bit unsigned number; 0 is reserved and never announces a route.
+const WAF_EDGE_SYNC_ASN_MAX = 4294967295;
+/**
+ * Shared relay networks: Cloudflare (13335, which also carries WARP), Fastly (54113) and Akamai
+ * (36183, which carries iCloud Private Relay). Real visitors share them with attackers, so a challenge
+ * on one of them would challenge a large share of legitimate traffic. The validator refuses them.
+ */
+export const WAF_EDGE_SYNC_RELAY_ASNS: readonly number[] = [13335, 36183, 54113];
 // A Cloudflare rule id: hex today; letters, digits, '-' and '_' accepted so a format change does not refuse jobs.
 const WAF_EDGE_SYNC_RULE_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const WAF_EDGE_SYNC_RATE_LIMIT_KEYS: readonly string[] = ["enabled", "origin", "expensive"];
@@ -1448,6 +1465,48 @@ function cleanEdgeLists(value: unknown): { ok: true; lists: WafEdgeSyncLists | u
 }
 
 /**
+ * The optional `asnChallenge` key (doubleyoup#903). Absent => undefined. Present => an array of at
+ * most WAF_EDGE_SYNC_ASN_CHALLENGE_MAX ASNs (integers 1..4294967295), strictly ascending (no
+ * duplicate), with no shared relay ASN. An empty array is allowed: it removes the rule. Returns a
+ * FRESH array.
+ */
+function cleanAsnChallenge(value: unknown): { ok: true; asns: number[] | undefined } | { ok: false; reason: string } {
+  if (value === undefined) {
+    return { ok: true, asns: undefined };
+  }
+  if (!Array.isArray(value)) {
+    return { ok: false, reason: "asnChallenge, when present, must be an array of ASNs" };
+  }
+  if (value.length > WAF_EDGE_SYNC_ASN_CHALLENGE_MAX) {
+    return { ok: false, reason: `asnChallenge may hold at most ${WAF_EDGE_SYNC_ASN_CHALLENGE_MAX} ASNs` };
+  }
+  const asns: number[] = [];
+  for (let index = 0; index < value.length; index += 1) {
+    const entry: unknown = value[index];
+    const isAsn = typeof entry === "number" && Number.isInteger(entry) && entry >= 1 && entry <= WAF_EDGE_SYNC_ASN_MAX;
+    if (!isAsn) {
+      return { ok: false, reason: `asnChallenge[${index}] must be an ASN: an integer from 1 to ${WAF_EDGE_SYNC_ASN_MAX}` };
+    }
+    const asn = entry as number;
+    if (WAF_EDGE_SYNC_RELAY_ASNS.includes(asn)) {
+      return {
+        ok: false,
+        reason: `asnChallenge[${index}]: AS${asn} is a shared relay network (Cloudflare, Akamai or Fastly) that real visitors use; it cannot be challenged`,
+      };
+    }
+    const previous = asns[asns.length - 1];
+    if (previous !== undefined && previous >= asn) {
+      return {
+        ok: false,
+        reason: `asnChallenge must be strictly ascending, with no duplicate (at asnChallenge[${index}])`,
+      };
+    }
+    asns.push(asn);
+  }
+  return { ok: true, asns };
+}
+
+/**
  * The reason `value` is not a User-Agent a ban may match, or null: printable ASCII, 8-256 characters,
  * with no `"` and no `\`. The value lands inside a quoted Rules-language string, and those two are
  * the only characters that could end or escape it.
@@ -1883,7 +1942,7 @@ export function validateWafEdgeSyncParams(raw: unknown): ParamsVerdict<WafEdgeSy
   if (unknownTopKey !== null) {
     return { ok: false, reason: unknownTopKey };
   }
-  const { zone, baseline, block, challenge, reservedSlots, retireLegacy, rateLimit, platformCheckIps, lists, ownInfraSkipRuleId } = raw;
+  const { zone, baseline, block, challenge, reservedSlots, retireLegacy, rateLimit, platformCheckIps, lists, ownInfraSkipRuleId, asnChallenge } = raw;
 
   if (typeof zone !== "string" || zone.length > DNS_NAME_MAX_LENGTH || !DNS_ZONE_RE.test(zone)) {
     return { ok: false, reason: "zone must be a lowercase DNS zone name (e.g. example.com)" };
@@ -2007,6 +2066,10 @@ export function validateWafEdgeSyncParams(raw: unknown): ParamsVerdict<WafEdgeSy
   if (!listsVerdict.ok) {
     return listsVerdict;
   }
+  const asnChallengeVerdict = cleanAsnChallenge(asnChallenge);
+  if (!asnChallengeVerdict.ok) {
+    return asnChallengeVerdict;
+  }
   if (ownInfraSkipRuleId !== undefined) {
     if (typeof ownInfraSkipRuleId !== "string" || !WAF_EDGE_SYNC_RULE_ID_RE.test(ownInfraSkipRuleId)) {
       return { ok: false, reason: "ownInfraSkipRuleId, when present, must be a Cloudflare rule id (1-64 letters, digits, - or _)" };
@@ -2071,6 +2134,9 @@ export function validateWafEdgeSyncParams(raw: unknown): ParamsVerdict<WafEdgeSy
   }
   if (typeof ownInfraSkipRuleId === "string") {
     cleanParams.ownInfraSkipRuleId = ownInfraSkipRuleId;
+  }
+  if (asnChallengeVerdict.asns !== undefined) {
+    cleanParams.asnChallenge = asnChallengeVerdict.asns;
   }
   return { ok: true, params: cleanParams };
 }

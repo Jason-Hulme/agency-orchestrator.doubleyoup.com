@@ -85,6 +85,8 @@ import {
   EDGE_CHALLENGE_LIST_RULE_DESCRIPTION,
   buildEdgeListRule,
   edgeListDescription,
+  EDGE_ASN_CHALLENGE_RULE_DESCRIPTION,
+  buildEdgeAsnChallengeRule,
   type EdgeClauseEntry,
 } from "../src/edge-waf-sync.js";
 import { PROBE_PATH_PATTERNS } from "../src/edge-probe-paths-patterns.js";
@@ -849,6 +851,7 @@ describe("waf-edge-sync: golden rule text", () => {
       WAF_PROBE_PATHS_DESCRIPTION,
       "doubleyoup-edge-list-block",
       "doubleyoup-edge-list-challenge",
+      "doubleyoup-edge-asn-challenge",
     ]);
     expect(classifyWafRuleDescription("doubleyoup-edge-block:12")).toEqual({ owner: "chunk", kind: "block", chunkNumber: 12 });
     expect(classifyWafRuleDescription("doubleyoup-edge-challenge:1")).toEqual({ owner: "chunk", kind: "challenge", chunkNumber: 1 });
@@ -3502,8 +3505,9 @@ describe("waf-rule-upsert: unchanged by the waf-edge-sync run limits", () => {
     // Recorded from the code before the run limits existed (commit 910cc49); re-recorded when TH
     // joined the allow-list (hub#594) — the country list rides in the rule bodies of this transcript;
     // re-recorded when the login gate dropped its forgeable cookie exemption (doubleyoup#759);
-    // re-recorded when the admin exemption became the exact-path set (doubleyoup#881).
-    expect(await sha256Hex(transcript)).toBe("4d8dd1dfd7ef0a91f78d23a6abbca400f713dfe9e0e5afbcfe07244ea7f64ae6");
+    // re-recorded when the admin exemption became the exact-path set (doubleyoup#881);
+    // re-recorded when ID and VN joined the allow-list (hub#944).
+    expect(await sha256Hex(transcript)).toBe("250c517e445457a7c053110bbee238cd305c38c0843545592fd24947f83b6e87");
   });
 });
 
@@ -5465,6 +5469,161 @@ describe("waf-edge-sync: app-owned IP lists (agency-orchestrator#132)", () => {
     const second = await actuateWafEdgeSync(validParams({ block: blockSiteEntry }), envWithToken());
     expect(second.ok).toBe(true);
     expect(fake.writes).toEqual([]);
+  });
+});
+
+// ── the ASN challenge rule (doubleyoup#903, mode 3) ──────────────────────────────────────
+
+describe("waf-edge-sync: ASN challenge rule (doubleyoup#903)", () => {
+  const SKIP_RULE: FakeRule = {
+    id: "own-infra-skip",
+    description: "agency own infra",
+    expression: "ip.src in {192.0.2.200}",
+    action: "skip",
+    enabled: true,
+    action_parameters: { ruleset: "current" },
+  };
+  const blockSiteEntry = [{ key: "ban1", hosts: ["a.example.com"], ips: ["192.0.2.7"], uas: [] }];
+
+  function asnRuleOf(fake: FakeCloudflare): FakeRule | undefined {
+    return fake.customRules?.find((rule) => rule.description === EDGE_ASN_CHALLENGE_RULE_DESCRIPTION);
+  }
+
+  /** The zone after a first sync with the ASN rule, so a test can start from a settled state. */
+  async function settledZone(asns: number[]): Promise<FakeCloudflare> {
+    const fake = new FakeCloudflare(baselineRulesInOrder()).install();
+    const first = await actuateWafEdgeSync(validParams({ asnChallenge: asns }), envWithToken());
+    expect(first.ok).toBe(true);
+    fake.writes = [];
+    fake.listWrites = [];
+    fake.requests = [];
+    return fake;
+  }
+
+  it("params: accepts an ascending list and an empty array; absent stays absent", () => {
+    const accepted = validateWafEdgeSyncParams(rawParams({ asnChallenge: [64496, 64511, 4200000000] }));
+    expect(accepted.ok).toBe(true);
+    if (accepted.ok) {
+      expect(accepted.params.asnChallenge).toEqual([64496, 64511, 4200000000]);
+    }
+    const empty = validateWafEdgeSyncParams(rawParams({ asnChallenge: [] }));
+    expect(empty.ok && empty.params.asnChallenge).toEqual([]);
+    const absent = validateWafEdgeSyncParams(rawParams());
+    expect(absent.ok && "asnChallenge" in absent.params).toBe(false);
+  });
+
+  it("params: refuses unsorted, duplicate, over-100 and non-ASN values", () => {
+    expect(validateWafEdgeSyncParams(rawParams({ asnChallenge: [64511, 64496] }))).toMatchObject({ ok: false });
+    expect(validateWafEdgeSyncParams(rawParams({ asnChallenge: [64496, 64496] }))).toMatchObject({ ok: false });
+    const hundredOne = Array.from({ length: 101 }, (_, index) => 64496 + index);
+    expect(validateWafEdgeSyncParams(rawParams({ asnChallenge: hundredOne }))).toMatchObject({ ok: false });
+    const hundred = Array.from({ length: 100 }, (_, index) => 64496 + index);
+    expect(validateWafEdgeSyncParams(rawParams({ asnChallenge: hundred })).ok).toBe(true);
+    for (const bad of [0, -1, 1.5, "64496", 4294967296]) {
+      expect(validateWafEdgeSyncParams(rawParams({ asnChallenge: [bad] }))).toMatchObject({ ok: false });
+    }
+    expect(validateWafEdgeSyncParams(rawParams({ asnChallenge: "64496" }))).toMatchObject({ ok: false });
+  });
+
+  it("params: refuses each shared relay ASN with a clear reason", () => {
+    for (const relayAsn of [13335, 36183, 54113]) {
+      const verdict = validateWafEdgeSyncParams(rawParams({ asnChallenge: [64496, relayAsn] }));
+      expect(verdict).toMatchObject({ ok: false });
+      if (!verdict.ok) {
+        expect(verdict.reason).toContain(`AS${relayAsn}`);
+        expect(verdict.reason).toContain("shared relay");
+      }
+    }
+  });
+
+  it("a valid list renders ONE managed_challenge rule with the bot guard, before the chunks", async () => {
+    const fake = new FakeCloudflare(baselineRulesInOrder()).install();
+    const result = await actuateWafEdgeSync(validParams({ block: blockSiteEntry, asnChallenge: [64496, 64511] }), envWithToken());
+    expect(result).toMatchObject({ ok: true, botGuard: true });
+    const asnRules = (fake.customRules ?? []).filter((rule) => rule.description === EDGE_ASN_CHALLENGE_RULE_DESCRIPTION);
+    expect(asnRules).toHaveLength(1);
+    expect(asnRules[0]).toMatchObject({
+      expression: "(ip.src.asnum in {64496 64511}) and not cf.client.bot",
+      action: "managed_challenge",
+      enabled: true,
+    });
+    expect(asnRules[0]?.expression).toBe(withBotGuard("ip.src.asnum in {64496 64511}"));
+    expect(fake.customDescriptions().slice(0, 2)).toEqual([EDGE_ASN_CHALLENGE_RULE_DESCRIPTION, "doubleyoup-edge-block:1"]);
+    expect(classifyWafRuleDescription(EDGE_ASN_CHALLENGE_RULE_DESCRIPTION)).toEqual({ owner: "baseline" });
+  });
+
+  it("order: skip rule -> list rules -> ASN rule -> chunks, and the skip rule is never written", async () => {
+    const fake = new FakeCloudflare([SKIP_RULE, ...baselineRulesInOrder()]).install();
+    const result = await actuateWafEdgeSync(
+      validParams({
+        block: blockSiteEntry,
+        lists: { block: ["192.0.2.1"], challenge: ["2001:db8::1"] },
+        asnChallenge: [64496],
+        ownInfraSkipRuleId: SKIP_RULE.id,
+      }),
+      envWithToken(),
+    );
+    expect(result).toMatchObject({ ok: true, ownInfraSkipRule: "found" });
+    expect(fake.customDescriptions().slice(0, 5)).toEqual([
+      "agency own infra",
+      EDGE_BLOCK_LIST_RULE_DESCRIPTION,
+      EDGE_CHALLENGE_LIST_RULE_DESCRIPTION,
+      EDGE_ASN_CHALLENGE_RULE_DESCRIPTION,
+      "doubleyoup-edge-block:1",
+    ]);
+    expect(fake.writes.some((write) => write.description === "agency own infra")).toBe(false);
+  });
+
+  it("a no-change sync makes no writes; a changed list is one patch of the same rule", async () => {
+    const fake = await settledZone([64496]);
+    const again = await actuateWafEdgeSync(validParams({ asnChallenge: [64496] }), envWithToken());
+    expect(again).toMatchObject({ ok: true, created: [], patched: [], deleted: [] });
+    expect(fake.writes).toEqual([]);
+
+    const changed = await actuateWafEdgeSync(validParams({ asnChallenge: [64496, 64500] }), envWithToken());
+    expect(changed).toMatchObject({ ok: true, created: [], patched: [EDGE_ASN_CHALLENGE_RULE_DESCRIPTION], deleted: [] });
+    expect(writeLog(fake)).toEqual([`PATCH ${EDGE_ASN_CHALLENGE_RULE_DESCRIPTION}`]);
+    expect(asnRuleOf(fake)?.expression).toBe(buildEdgeAsnChallengeRule([64496, 64500]).expression);
+  });
+
+  it("an empty array removes the rule, and a second empty sync writes nothing", async () => {
+    const fake = await settledZone([64496]);
+    const emptied = await actuateWafEdgeSync(validParams({ asnChallenge: [] }), envWithToken());
+    expect(emptied).toMatchObject({ ok: true, created: [], patched: [], deleted: [EDGE_ASN_CHALLENGE_RULE_DESCRIPTION] });
+    expect(writeLog(fake)).toEqual([`DELETE ${EDGE_ASN_CHALLENGE_RULE_DESCRIPTION}`]);
+    expect(asnRuleOf(fake)).toBeUndefined();
+
+    fake.writes = [];
+    const again = await actuateWafEdgeSync(validParams({ asnChallenge: [] }), envWithToken());
+    expect(again).toMatchObject({ ok: true, created: [], patched: [], deleted: [] });
+    expect(fake.writes).toEqual([]);
+  });
+
+  it("a job without the field leaves the rule alone and writes nothing", async () => {
+    const fake = await settledZone([64496, 64511]);
+    const ruleBefore = JSON.stringify(asnRuleOf(fake));
+    const rulesBefore = fake.customDescriptions();
+    const result = await actuateWafEdgeSync(validParams(), envWithToken());
+    expect(result).toMatchObject({ ok: true, created: [], patched: [], deleted: [] });
+    expect(fake.writes).toEqual([]);
+    expect(JSON.stringify(asnRuleOf(fake))).toBe(ruleBefore);
+    expect(fake.customDescriptions()).toEqual(rulesBefore);
+  });
+
+  it("the ASN rule counts toward the custom-rule cap: refused before any write", async () => {
+    // Pro allows 20; reservedSlots 3 leaves 17. 11 foreign + 6 baseline = 17, and the ASN rule makes 18.
+    const foreign: FakeRule[] = Array.from({ length: 11 }, (_, index) => ({
+      id: `f-${index}`,
+      description: `agency-rule-${index}`,
+      expression: `http.host eq "f${index}.example.com"`,
+      action: "block",
+      enabled: true,
+    }));
+    const fake = new FakeCloudflare([...foreign, ...baselineRulesInOrder()]).install();
+    const result = await actuateWafEdgeSync(validParams({ asnChallenge: [64496] }), envWithToken());
+    expect(result).toMatchObject({ ok: false, code: "capExceeded" });
+    expect(fake.writes).toEqual([]);
+    expect(asnRuleOf(fake)).toBeUndefined();
   });
 });
 

@@ -422,6 +422,8 @@ describe("/enroll-host", () => {
     expect(html).not.toContain("b".repeat(64));
     expect(html).not.toContain("DY_ENROLL_URL");
     expect(html).not.toContain('sh "$f"');
+    expect(html).toContain("AiReply Hosting app");
+    expect(html).not.toMatch(/doubleyoup/i);
   });
 
   it("the command runs the pinned installer with bash, through sudo unless root or macOS", () => {

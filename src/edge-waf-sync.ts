@@ -84,7 +84,26 @@ export const WAF_SYNC_BASELINE_DESCRIPTIONS: readonly string[] = [
   // and, like every baseline rule, are never deleted by the op.
   "doubleyoup-edge-list-block",
   "doubleyoup-edge-list-challenge",
+  // doubleyoup#903: the ASN challenge rule. Ours, so never foreign; unlike the others, the op deletes
+  // it when the job carries an empty asnChallenge.
+  "doubleyoup-edge-asn-challenge",
 ];
+
+// ── the ASN challenge rule (doubleyoup#903, mode 3) ───────────────────────────────────
+// The human-approved ASNs are challenged by ONE managed_challenge rule, bot-guarded like every ban.
+// It sits where the list rules sit (D10): after the own-infra skip rule, before the chunks.
+
+export const EDGE_ASN_CHALLENGE_RULE_DESCRIPTION = "doubleyoup-edge-asn-challenge";
+
+/** The ASN challenge rule for a validated, non-empty, ascending ASN set. */
+export function buildEdgeAsnChallengeRule(asns: readonly number[]): WafRule {
+  return {
+    description: EDGE_ASN_CHALLENGE_RULE_DESCRIPTION,
+    expression: withBotGuard(`ip.src.asnum in {${asns.join(" ")}}`),
+    action: "managed_challenge",
+    enabled: true,
+  };
+}
 
 // ── app-owned IP lists (agency-orchestrator#132) ──────────────────────────────────────
 // The app owns two account-level IP lists: one blocked, one challenged. Each has exactly one rule in
