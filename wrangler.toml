@@ -15,6 +15,8 @@
 #     PLATFORM_IPS   (hub#837) the platform's egress IPs, comma separated: /actuate, /health and the onboarding routes accept them
 #     IP_LOCK_MODE   (hub#837) `log` (default) logs a caller outside its route's list; `enforce` answers it with a bare 404
 #
+#   Rate limits (hub#840, [[ratelimits]] below): CALLER_LIMIT_SETUP, CALLER_LIMIT_ACTUATE, CALLER_LIMIT_SITE
+#
 #   KV (auto-provisioned by `wrangler deploy`):
 #     IP_LOCK        (hub#837) the cell egress IPs that /media/* accepts, written by the signed op ip-lock-cell-ips-set
 #
@@ -107,6 +109,26 @@ IP_LOCK_MODE = "log"
 # provisions the namespace in whichever agency account runs it, as for NONCE_STORE below.
 [[kv_namespaces]]
 binding = "IP_LOCK"
+
+# ── Per-IP rate limit before auth (hub#840, src/caller-rate-limit.ts) ────────
+# One Workers Rate Limiting binding per limit class, keyed on CF-Connecting-IP. The `limit` here is the
+# real limit; CALLER_RATE_LIMITS in src/caller-rate-limit.ts must show the same numbers (they feed the
+# log line). A namespace_id only has to be unique inside one Cloudflare account, so the same values work
+# for every agency.
+[[ratelimits]]
+name = "CALLER_LIMIT_SETUP"
+namespace_id = "8401"
+simple = { limit = 10, period = 60 }
+
+[[ratelimits]]
+name = "CALLER_LIMIT_ACTUATE"
+namespace_id = "8402"
+simple = { limit = 600, period = 60 }
+
+[[ratelimits]]
+name = "CALLER_LIMIT_SITE"
+namespace_id = "8403"
+simple = { limit = 1200, period = 60 }
 
 # ── Direction-B replay protection (Durable Object) ───────────────────────────
 # NONCE_STORE is the single-use nonce store that makes a signed /actuate job

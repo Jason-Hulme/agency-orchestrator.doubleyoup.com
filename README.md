@@ -182,7 +182,7 @@ npm run deploy
 | --- | --- |
 | `GET /` | thin landing page (HTML): intro, onboarding-wizard link, and a live **Check my setup** self-check button |
 | `GET /health` | liveness — `{ok:true, service:"agency-orchestrator"}` |
-| `POST /validate` | needs proof (see `DY_SETUP_SECRET`). Runs every validator; returns `{ok, gcp, s3, stripe, ai, r2Provision, cfDns, adminIps}`, each `{ok, detail}` |
+| `POST /validate` | needs proof (see `DY_SETUP_SECRET`). Runs every validator; returns `{ok, gcp, s3, stripe, ai, r2Provision, cfDns, adminIps, callerGuard}`, each `{ok, detail}` |
 | `GET /whoami` | needs proof. Exercise Direction-A end-to-end; returns `{ok, accountId}` |
 | `POST /complete` | needs proof. If all green, call our app's onboarding-complete route; returns `{ok, validation, callback}`. Refuses with 409 while `ALLOWED_ADMIN_IPS` is empty |
 | `POST /actuate` | runs one signed Direction-B job (ed25519 signature and a single-use nonce). Only the platform calls it |
@@ -222,7 +222,8 @@ list misses. Fix the secret in your Cloudflare dashboard to get back in.
 `IP_LOCK_MODE` (in `[vars]`) decides what a miss does:
 
 - `log` (the default, also when unset or unknown): the request goes on, and the
-  Worker writes one line: `ip-lock: miss ip=<ip> route=<method> <path> lists=<lists> mode=log`.
+  Worker writes one line: `ip-lock: miss route=<method> <path> lists=<lists> mode=log misses=<count>`.
+  The line never holds the caller IP (nor does a dropped-entry line): it holds the route, the lists, the mode and a count.
 - `enforce`: the same line, and the caller gets a bare `404`.
 
 A caller on the list writes no log line.
@@ -236,6 +237,43 @@ The platform uses three signed ops for the lock:
   version and update time. It never returns an admin IP.
 - `gcp-router-nat-ips-get` `{project, region, routerName}`: the egress IPs of the
   cell's Cloud NAT (`routers.getRouterStatus`), read with your service account.
+
+### Per-IP rate limit (hub#840)
+
+After the IP lock and before any handler, the Worker counts each request against
+the caller's `CF-Connecting-IP`. The count uses the Workers Rate Limiting binding
+(`[[ratelimits]]` in `wrangler.toml`, one binding per class), so it costs one
+rate-limit check per request and no Durable Object call. The count is per
+Cloudflare location, so the limit is approximate.
+
+| Route | Limit per IP |
+| --- | --- |
+| `POST /validate`, `GET /whoami`, `POST /complete`, `POST /enroll-host` | 10 per 60 s |
+| `POST /actuate` | 600 per 60 s |
+| `POST /media/*` (also `/media/backup-actuate`) and `POST /agent-cli/*` | 1200 per 60 s (one shared counter) |
+
+`GET /` and `GET /health` are not limited. Over the limit, the caller gets a
+`429` with `Retry-After: 60`, and nothing else runs: the Worker reads no body,
+verifies no signature, calls no nonce store and makes no outbound call. A request
+with no usable `CF-Connecting-IP` counts against one shared "missing" key, so it
+does not skip the limit. In `enforce` mode an IP-lock miss is still a bare `404`
+and never counts here. The write of a `429` is one log line,
+`rate-limit: refused route=<method> <path> class=<class> limit=<n>/60s refusals=<count>`,
+with no caller IP. The onboarding limit after the proof check (30 a minute per
+Worker) stays as it is.
+
+A Worker whose `wrangler.toml` has not taken the `[[ratelimits]]` blocks yet
+serves as before, with no per-IP limit, and writes one log line per isolate.
+
+`POST /validate` shows a `callerGuard` row: the mode, the number of valid platform
+entries and the cell list state (never synced, or its entry count and version).
+It is informational: it never turns the roll-up red in `log` mode. In `enforce`
+mode an empty platform list turns it red.
+
+**Known limit.** A refused or rate-limited request still reaches the Worker, so it
+still counts as a Worker request on your Cloudflare bill. The IP lock and this
+limit protect the work behind the request, not the request count. A zone or WAF
+rule in front of the Worker would stop them earlier; it is out of scope here.
 
 ## Backup runner route
 

@@ -61,6 +61,16 @@ export interface Env {
   // `wrangler deploy` provisions it in each agency account.
   IP_LOCK?: KVNamespace;
 
+  // ── hub#840: the per-IP rate limit before auth (src/caller-rate-limit.ts) ──
+  // Workers Rate Limiting bindings, one per limit class, declared as [[ratelimits]] in wrangler.toml.
+  // Optional in the type so a fork that has not taken the new wrangler.toml yet keeps working (no limit).
+  // setup: POST /validate, GET /whoami, POST /complete, POST /enroll-host (10 / 60 s per IP).
+  CALLER_LIMIT_SETUP?: RateLimit;
+  // actuate: POST /actuate (600 / 60 s per IP).
+  CALLER_LIMIT_ACTUATE?: RateLimit;
+  // site: POST /media/* and POST /agent-cli/* (1200 / 60 s per IP).
+  CALLER_LIMIT_SITE?: RateLimit;
+
   // ── Agency service credentials (secrets) ──────────────────────────────────
   // Google Cloud service-account key — the entire downloaded JSON as one string.
   // Probed read-only by /validate (validators.ts::validateGCP), and used by the
