@@ -125,6 +125,9 @@ class FakeCloud {
   objects = new Map<string, StoredObject>();
   lifecycleRules: Record<string, unknown>[] = [];
   lockRules: Record<string, unknown>[] = [];
+  /** The `result` of GET .../domains/custom and .../domains/managed. Default: no public binding. */
+  customDomainsResult: unknown = { domains: [] };
+  managedDomainResult: unknown = { bucketId: "b", domain: "pub-0123.r2.dev", enabled: false };
   calls: Recorded[] = [];
   agentReply: { status: number; body: unknown } = { status: 200, body: { ok: true } };
   tokenRecord: { status: number; name?: string } = { status: 200, name: `dy-media-${BUCKET}-a1` };
@@ -224,6 +227,12 @@ class FakeCloud {
       return this.cfJson({ success: true, result: { id: R2_TOKEN_ID, status: "active" } });
     }
     const bucketApi = `${CF}/accounts/${ACCOUNT_ID}/r2/buckets/${BUCKET}/`;
+    if (method === "GET" && url === `${bucketApi}domains/custom`) {
+      return this.cfJson({ success: true, result: this.customDomainsResult });
+    }
+    if (method === "GET" && url === `${bucketApi}domains/managed`) {
+      return this.cfJson({ success: true, result: this.managedDomainResult });
+    }
     if (url === `${bucketApi}lifecycle` || url === `${bucketApi}lock`) {
       const isLifecycle = url.endsWith("lifecycle");
       if (method === "GET") {
@@ -1157,6 +1166,49 @@ describe("hub#222 media-bucket-protect", () => {
     fake.lifecycleRules = [{ enabled: true } as Record<string, unknown>];
     const result = await actuateMediaBucketProtect({ bucket: BUCKET }, env());
     expect(result.ok).toBe(false);
+    expect(fake.calls.filter((call) => call.method === "PUT")).toEqual([]);
+  });
+
+  it("hub#950: refuses a bucket with a custom domain, and writes no rule", async () => {
+    const fake = new FakeCloud().install();
+    fake.customDomainsResult = { domains: [{ domain: "acme-media.example.com", enabled: true, zoneId: "z" }] };
+    const result = await actuateMediaBucketProtect({ bucket: BUCKET }, env());
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.detail).toContain("custom domain acme-media.example.com");
+    }
+    expect(fake.calls.filter((call) => call.method === "PUT")).toEqual([]);
+    expect(fake.lifecycleRules).toEqual([]);
+    expect(fake.lockRules).toEqual([]);
+  });
+
+  it("hub#950: refuses a bucket with a disabled custom domain too (it can be switched back on)", async () => {
+    const fake = new FakeCloud().install();
+    fake.customDomainsResult = { domains: [{ domain: "acme-media.example.com", enabled: false }] };
+    expect((await actuateMediaBucketProtect({ bucket: BUCKET }, env())).ok).toBe(false);
+    expect(fake.calls.filter((call) => call.method === "PUT")).toEqual([]);
+  });
+
+  it("hub#950: refuses a bucket with an enabled r2.dev URL, and writes no rule", async () => {
+    const fake = new FakeCloud().install();
+    fake.managedDomainResult = { bucketId: "b", domain: "pub-0123.r2.dev", enabled: true };
+    const result = await actuateMediaBucketProtect({ bucket: BUCKET }, env());
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.detail).toContain("r2.dev URL pub-0123.r2.dev");
+    }
+    expect(fake.calls.filter((call) => call.method === "PUT")).toEqual([]);
+  });
+
+  it("hub#950: fails closed on a binding answer it does not understand", async () => {
+    const fake = new FakeCloud().install();
+    fake.managedDomainResult = { domain: "pub-0123.r2.dev" };
+    expect((await actuateMediaBucketProtect({ bucket: BUCKET }, env())).ok).toBe(false);
+    fake.managedDomainResult = { enabled: false };
+    fake.customDomainsResult = { domains: "acme-media.example.com" };
+    expect((await actuateMediaBucketProtect({ bucket: BUCKET }, env())).ok).toBe(false);
+    fake.customDomainsResult = { domains: [{ enabled: true }] };
+    expect((await actuateMediaBucketProtect({ bucket: BUCKET }, env())).ok).toBe(false);
     expect(fake.calls.filter((call) => call.method === "PUT")).toEqual([]);
   });
 

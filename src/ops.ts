@@ -66,7 +66,8 @@
 // The six hub#222 media soft-delete ops (actuate-media.ts, params in dispatch-params-media.ts):
 //   `media-bucket-protect` is idempotent: it reads the bucket's lifecycle and lock rules, keeps every rule with
 //     another id, and writes only when its own two rules (`doubleyoup-trash-expire`: delete trash/ after 31 days;
-//     `doubleyoup-trash-lock`: lock trash/ for 30 days) are missing or drifted. A re-run writes nothing.
+//     `doubleyoup-trash-lock`: lock trash/ for 30 days) are missing or drifted. A re-run writes nothing. It refuses,
+//     before any write, a bucket that has a custom domain or an enabled r2.dev URL (hub#950).
 //   `media-site-credential-install` is idempotent: the site credential is HMAC-SHA256(MEDIA_SITE_SECRET, bucket),
 //     derived, not minted, so a re-run posts the same wp-config constants to the file node again.
 //   `media-site-key-revoke` converges like r2-site-key-revoke (it calls it): a 404 is "already-absent".

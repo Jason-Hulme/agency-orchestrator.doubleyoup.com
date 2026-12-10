@@ -3,6 +3,8 @@
 //   media-bucket-protect           PUT the `trash/` lifecycle rule (delete after 31 days) and the `trash/` bucket lock
 //                                  (30 days) on ONE media bucket. Read-modify-write: every rule this op does not own
 //                                  is kept as it is, and a re-run writes nothing when both rules are already right.
+//                                  First it reads the bucket's custom domains and r2.dev URL, and refuses (writes
+//                                  nothing) when either is a public binding: that would serve trash/ (hub#950).
 //   media-site-credential-install  DERIVE the site's credential (HMAC-SHA256(MEDIA_SITE_SECRET, bucket)) and POST it
 //                                  with this Worker's URL to the site's file-node cell-agent /update-r2-config (Worker
 //                                  mode, infra 43b21b6), which writes DOUBLEYOUP_MEDIA_WORKER_URL +
@@ -242,11 +244,102 @@ async function writeRules(
   return { ok: true };
 }
 
+/**
+ * Read the bucket's R2 custom domains. Every listed domain counts as a public binding, also a disabled one: it can be
+ * switched back on with no change to this bucket's rules, and decision 3 (2026-11-03) bans direct bindings outright.
+ */
+async function readCustomDomains(identity: MediaStoreIdentity, bucket: string): Promise<string[] | { error: string }> {
+  const reply = await cfJson("GET", bucketPath(identity, bucket, "domains/custom"), identity.apiToken);
+  if ("error" in reply) {
+    return reply;
+  }
+  if (reply.status !== 200 || !reply.envelope?.success) {
+    return { error: deniedOrFailed(`reading the custom domains of ${bucket}`, reply) };
+  }
+  const result = (reply.envelope.result ?? {}) as { domains?: unknown };
+  if (result.domains === undefined || result.domains === null) {
+    return [];
+  }
+  if (!Array.isArray(result.domains)) {
+    return { error: `the custom domains of ${bucket} are not a list: cannot prove the bucket has no public binding.` };
+  }
+  const domainNames: string[] = [];
+  for (const entry of result.domains) {
+    const domainName = (entry as { domain?: unknown } | null)?.domain;
+    if (typeof domainName !== "string" || domainName === "") {
+      return { error: `a custom domain of ${bucket} has no name: cannot prove the bucket has no public binding.` };
+    }
+    domainNames.push(domainName);
+  }
+  return domainNames;
+}
+
+/** Read the bucket's managed `r2.dev` URL. Returns the URL when it is enabled, null when it is off. */
+async function readEnabledManagedDomain(identity: MediaStoreIdentity, bucket: string): Promise<string | null | { error: string }> {
+  const reply = await cfJson("GET", bucketPath(identity, bucket, "domains/managed"), identity.apiToken);
+  if ("error" in reply) {
+    return reply;
+  }
+  if (reply.status !== 200 || !reply.envelope?.success) {
+    return { error: deniedOrFailed(`reading the r2.dev URL state of ${bucket}`, reply) };
+  }
+  const result = (reply.envelope.result ?? {}) as { enabled?: unknown; domain?: unknown };
+  if (typeof result.enabled !== "boolean") {
+    return { error: `the r2.dev URL state of ${bucket} has no enabled flag: cannot prove the bucket has no public binding.` };
+  }
+  if (!result.enabled) {
+    return null;
+  }
+  if (typeof result.domain === "string" && result.domain !== "") {
+    return result.domain;
+  }
+  return "r2.dev";
+}
+
+/**
+ * hub#238 / hub#950: a direct R2 binding (a custom domain or an enabled r2.dev URL) serves every key with no check,
+ * so `trash/<date>/<key>` would stay public after a soft delete. The media Worker's `trash/` refusal holds only on
+ * hosts it serves. Refuse to protect (and so to cut over) a bucket that still has one. Returns null when the bucket
+ * has no public binding, else the reason.
+ */
+async function publicBindingRefusal(identity: MediaStoreIdentity, bucket: string): Promise<string | null> {
+  const customDomains = await readCustomDomains(identity, bucket);
+  if ("error" in customDomains) {
+    return customDomains.error;
+  }
+  const managedDomain = await readEnabledManagedDomain(identity, bucket);
+  if (managedDomain !== null && typeof managedDomain === "object") {
+    return managedDomain.error;
+  }
+
+  const bindings: string[] = [];
+  for (const domainName of customDomains) {
+    bindings.push(`custom domain ${domainName}`);
+  }
+  if (managedDomain !== null) {
+    bindings.push(`r2.dev URL ${managedDomain}`);
+  }
+  if (bindings.length === 0) {
+    return null;
+  }
+  return (
+    `${bucket} has a direct public binding (${bindings.join(", ")}). It would serve soft-deleted trash/ objects ` +
+    `to anyone, past the media Worker. Serve the site's media host through the Worker, then remove the binding ` +
+    `(wrangler r2 bucket domain remove / wrangler r2 bucket dev-url disable) and run this step again.`
+  );
+}
+
 export async function actuateMediaBucketProtect(params: MediaBucketProtectParams, env: Env): Promise<MediaBucketProtectResult> {
   const failure = (detail: string): MediaBucketProtectResult => ({ ok: false, op: "media-bucket-protect", bucket: params.bucket, detail });
   const identity = await mediaStoreIdentity(env);
   if ("error" in identity) {
     return failure(identity.error);
+  }
+
+  // The binding check runs before any write, so a refused bucket is left exactly as it was.
+  const bindingRefusal = await publicBindingRefusal(identity, params.bucket);
+  if (bindingRefusal !== null) {
+    return failure(bindingRefusal);
   }
 
   // Lifecycle first: should the lock write fail after it, the bucket only gained an expiry for trash/, which is
