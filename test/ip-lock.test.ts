@@ -231,7 +231,8 @@ describe("ip-lock matcher", () => {
     expect(list.map(formatIpNetwork)).toEqual(["192.0.2.7"]);
     expect(warnSpy).toHaveBeenCalledTimes(5);
     expect(String(warnSpy.mock.calls[0][0])).toContain("admin list");
-    expect(String(warnSpy.mock.calls[0][0])).toContain("not-an-ip");
+    expect(String(warnSpy.mock.calls[0][0])).toContain("position 2");
+    expect(String(warnSpy.mock.calls[0][0])).not.toContain("not-an-ip");
     expect(contains("garbage", "192.0.2.7")).toBe(false);
   });
 
@@ -316,18 +317,21 @@ describe("ip-lock routes", () => {
     expect(await isBareLockRefusal(fromAdmin)).toBe(true);
   });
 
-  it("a missing CF-Connecting-IP header is a miss, logged as ip=missing", async () => {
+  it("a missing CF-Connecting-IP header is a miss, logged without any IP", async () => {
     const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => undefined);
     const refused = await worker.fetch(requestFrom(null, "GET", "/health"), envWith());
     expect(refused.status).toBe(404);
-    expect(missLines(warnSpy)).toEqual(["ip-lock: miss ip=missing route=GET /health lists=platform mode=enforce"]);
+    expect(missLines(warnSpy)).toHaveLength(1);
+    expect(missLines(warnSpy)[0]).toMatch(/^ip-lock: miss route=GET \/health lists=platform mode=enforce misses=\d+$/);
   });
 
-  it("log mode never refuses, and writes one miss line with the IP, the route and the list", async () => {
+  it("log mode never refuses, and writes one miss line with the route, the list and a count, and no IP", async () => {
     const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => undefined);
     const response = await worker.fetch(requestFrom(STRANGER_IP, "GET", "/health"), envWith({ IP_LOCK_MODE: "log" }));
     expect(response.status).toBe(200);
-    expect(missLines(warnSpy)).toEqual([`ip-lock: miss ip=${STRANGER_IP} route=GET /health lists=platform mode=log`]);
+    expect(missLines(warnSpy)).toHaveLength(1);
+    expect(missLines(warnSpy)[0]).toMatch(/^ip-lock: miss route=GET \/health lists=platform mode=log misses=\d+$/);
+    expect(missLines(warnSpy)[0]).not.toContain(STRANGER_IP);
   });
 
   it("an unset or unknown IP_LOCK_MODE is log mode", async () => {
@@ -422,7 +426,7 @@ describe("setup without ALLOWED_ADMIN_IPS", () => {
       env,
     );
     expect(complete.status).toBe(404);
-    expect(missLines(warnSpy)).toContain(`ip-lock: miss ip=${STRANGER_IP} route=GET / lists=admin mode=enforce`);
+    expect(missLines(warnSpy).some((line) => /^ip-lock: miss route=GET \/ lists=admin mode=enforce misses=\d+$/.test(line))).toBe(true);
   });
 
   it("enforce: a blank ALLOWED_ADMIN_IPS leaves the setup page open", async () => {
