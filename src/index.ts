@@ -75,7 +75,15 @@ import { handleMediaSiteRequest, isMediaSiteAction } from "./media-site-api.js";
 import { mintSessionGateIdToken, type SessionGateMintResult } from "./session-gate/minter.js";
 import { ENROLL_HOST_PATH, handleEnrollHostPage, handleEnrollHostPost } from "./enroll-host.js";
 import { gateOnboardingRequest } from "./onboarding-auth.js";
-import { adminIpList, checkIpLock, MEDIA_ROUTE_PREFIX } from "./ip-lock.js";
+import {
+  adminIpList,
+  checkIpLock,
+  ipLockMode,
+  MEDIA_ROUTE_PREFIX,
+  platformIpList,
+  readCellIpRecord,
+} from "./ip-lock.js";
+import { checkCallerRateLimit } from "./caller-rate-limit.js";
 
 // Re-exported so wrangler can bind the Durable Object class declared in wrangler.toml. The
 // DO must be an export of the configured `main` worker script.
@@ -141,12 +149,55 @@ function adminIpsResult(env: Env): ValidationResult {
   return { ok: true, detail: `Admin IP allow list set (${adminList.length} valid entries).` };
 }
 
+// hub#840: the state of the caller guard (the IP lock). It is informational. In `log` mode it is never red:
+// the lock refuses nothing then. In `enforce` mode an empty platform list is red, because /actuate and
+// /health accept only the platform list, so that state refuses every /actuate call. The row holds counts,
+// the mode and the cell list version only, never an IP.
+async function callerGuardResult(env: Env): Promise<Record<string, unknown> & { ok: boolean }> {
+  const mode = ipLockMode(env);
+  const platformIpCount = platformIpList(env).length;
+
+  let cellList: { synced: boolean; entryCount: number | null; version: number | null; detail?: string };
+  try {
+    const record = await readCellIpRecord(env);
+    if (record === null) {
+      cellList = { synced: false, entryCount: null, version: null };
+    } else {
+      cellList = { synced: true, entryCount: record.ips.length, version: record.version };
+    }
+  } catch (error) {
+    console.warn(`validate: could not read the cell list from KV: ${errorMessage(error)}`);
+    cellList = { synced: false, entryCount: null, version: null, detail: "the cell list could not be read" };
+  }
+
+  let cellListText = "cell list never synced";
+  if (cellList.detail !== undefined) {
+    cellListText = cellList.detail;
+  } else if (cellList.synced) {
+    cellListText = `cell list ${cellList.entryCount} entries, version ${cellList.version}`;
+  }
+
+  const platformListEmptyInEnforce = mode === "enforce" && platformIpCount === 0;
+  let detail = `mode ${mode}, ${platformIpCount} valid platform entries, ${cellListText}.`;
+  if (platformListEmptyInEnforce) {
+    detail = `PLATFORM_IPS has no valid entry in enforce mode, so /actuate is refused. ${detail}`;
+  }
+  return {
+    ok: !platformListEmptyInEnforce,
+    detail,
+    mode,
+    platformIpCount,
+    cellList,
+  };
+}
+
 // POST /validate — run all validators and return each {ok, detail} plus an
 // aggregate. This is the endpoint the agency polls while fixing red items.
 async function handleValidate(env: Env): Promise<Response> {
   const results = await validateAll(env);
   const adminIps = adminIpsResult(env);
-  return json({ ok: allGreen(results) && adminIps.ok, ...results, adminIps });
+  const callerGuard = await callerGuardResult(env);
+  return json({ ok: allGreen(results) && adminIps.ok && callerGuard.ok, ...results, adminIps, callerGuard });
 }
 
 // GET /whoami — proves the Direction-A token exchange end-to-end by calling our
@@ -403,6 +454,13 @@ export default {
     const ipLockRefusal = await checkIpLock(request, env, path);
     if (ipLockRefusal !== null) {
       return ipLockRefusal;
+    }
+
+    // hub#840: the per-IP rate limit runs after the lock and before any handler, so an over-limit
+    // request never reads a body, verifies a signature, calls the nonce store or goes outbound.
+    const rateLimitRefusal = await checkCallerRateLimit(request, env, path);
+    if (rateLimitRefusal !== null) {
+      return rateLimitRefusal;
     }
 
     if (method === "GET" && path === "/") {

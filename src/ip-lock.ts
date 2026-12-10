@@ -307,13 +307,17 @@ export function parseIpList(source: string | readonly string[] | undefined, list
     entries = source;
   }
   const networks: IpNetwork[] = [];
-  for (const entry of entries) {
+  for (let entryIndex = 0; entryIndex < entries.length; entryIndex += 1) {
+    const entry = entries[entryIndex];
+    const position = entryIndex + 1;
     if (typeof entry !== "string" || entry.trim().length === 0) {
       continue;
     }
     const network = parseIpNetwork(entry);
     if (network === null) {
-      console.warn(`ip-lock: dropped a bad entry in the ${listName} list: "${entry.slice(0, ENTRY_TEXT_MAX_LENGTH)}"`);
+      // hub#840: name the position, not the text. A bad entry is often a typo of a real admin or platform IP,
+      // and guard logs hold counts only, never an IP.
+      console.warn(`ip-lock: dropped a bad entry (position ${position}) in the ${listName} list`);
       continue;
     }
     networks.push(network);
@@ -459,6 +463,10 @@ export function ipLockListsForRoute(path: string): IpLockListName[] | null {
   return null;
 }
 
+// How many misses this isolate has seen. It is the count in the miss log line: it shows how busy the
+// misses are without naming a caller. It restarts with the isolate.
+let missCountInThisIsolate = 0;
+
 /**
  * Check the caller against the lists of its route. Returns the response to send in its place (a bare
  * 404 in `enforce` mode) or null to go on to the route.
@@ -504,14 +512,11 @@ export async function checkIpLock(request: Request, env: Env, path: string): Pro
   }
 
   // A missing or unreadable header is a miss too: Cloudflare always sets it, so its absence is not a
-  // normal caller.
-  let callerLabel = "missing";
-  if (callerText !== null) {
-    callerLabel = callerText.slice(0, ENTRY_TEXT_MAX_LENGTH);
-  }
+  // normal caller. The log line holds no caller IP (hub#840): the route, the lists, the mode and a count.
+  missCountInThisIsolate += 1;
   const mode = ipLockMode(env);
   console.warn(
-    `ip-lock: miss ip=${callerLabel} route=${request.method} ${path} lists=${listNames.join("+")} mode=${mode}`,
+    `ip-lock: miss route=${request.method} ${path} lists=${listNames.join("+")} mode=${mode} misses=${missCountInThisIsolate}`,
   );
   if (mode !== "enforce") {
     return null;
