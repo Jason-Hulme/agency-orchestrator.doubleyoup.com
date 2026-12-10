@@ -693,6 +693,53 @@ bucket: see [PROOF-MEDIA.md](PROOF-MEDIA.md). `npm run proof:media-backup-read`
 proves the read-only and prefix limits of the backup read credential (same
 file).
 
+## R2 bucket rules read (`r2-bucket-rules-read`)
+
+agency-orchestrator#169 (hub#986): a read-only signed `/actuate` op that
+returns the lock and lifecycle rules of one R2 bucket in your account. It uses
+`R2_PROVISION_API_TOKEN` and the same account check as the media ops: the
+token's account must be `R2_EXPECTED_ACCOUNT_ID`. Every Cloudflare call is a
+GET, also the credential check. It never writes a rule.
+
+Params: exactly `{ "bucket": "<name>" }`. Any other key is refused. `bucket`
+is any general R2 bucket name, not only a media bucket: 3–63 characters,
+lowercase letters, digits and hyphens, a letter or digit at both ends
+(`isValidR2BucketName` in `src/dispatch-params.ts`; the validator is
+`validateR2BucketRulesReadParams` in `src/dispatch-params-r2-bucket-rules.ts`).
+
+Cloudflare calls, in order: `GET /accounts?per_page=1` and
+`GET /accounts/{account}/tokens/verify` (cached), then
+`GET /accounts/{account}/r2/buckets/{bucket}`, `.../lock` and `.../lifecycle`.
+
+Success:
+
+```json
+{
+  "ok": true,
+  "op": "r2-bucket-rules-read",
+  "bucket": "agency-backups-01",
+  "exists": true,
+  "lockRules": [
+    { "id": "a", "prefix": "trash/", "enabled": true,  "condition": { "type": "Age", "maxAgeSeconds": 2592000 } },
+    { "id": "b", "prefix": "legal/", "enabled": true,  "condition": { "type": "Date", "date": "2027-01-01T00:00:00.000Z" } },
+    { "id": "c", "prefix": "",       "enabled": false, "condition": { "type": "Indefinite" } }
+  ],
+  "lifecycleRules": [ { "id": "...", "enabled": true, "...": "as Cloudflare returned it" } ]
+}
+```
+
+- `exists:false` with two empty lists: the bucket metadata GET returned 404.
+  The rule endpoints are not read then.
+- `prefix` is `""` when the rule covers the whole bucket.
+- Disabled rules are returned with `enabled:false`. Each lifecycle rule is
+  passed through unchanged; it must have a string `id` and a boolean `enabled`.
+- Failure: `{ "ok": false, "op": "r2-bucket-rules-read", "bucket", "detail" }`.
+  A missing or refused token, an account mismatch, a permission refusal (401
+  or 403), another HTTP error, a transport error, a 404 from a rule endpoint
+  of an existing bucket, or an answer or rule this Worker does not understand
+  (for example an unknown lock condition type) is a failure. It is never
+  reported as an empty rule list.
+
 ## Local dev
 
 ```

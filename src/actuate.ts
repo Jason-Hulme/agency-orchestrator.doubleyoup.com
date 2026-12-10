@@ -198,6 +198,7 @@ import type {
   MediaSiteKeyRevokeResult,
   MediaTrashListResult,
 } from "./actuate-media.js";
+import type { R2BucketRulesReadResult } from "./actuate-r2-bucket-rules.js";
 
 export const CF_API = "https://api.cloudflare.com/client/v4";
 
@@ -971,7 +972,9 @@ export type ActuateResult =
   // agency-orchestrator#90: a Drive token from the agency's own service-account key, for media backups.
   | MediaBackupDriveTokenResult
   // agency-orchestrator#133: a presigned GET of one site's newest Tier-2 full archive.
-  | MediaBackupFullArchiveReadResult;
+  | MediaBackupFullArchiveReadResult
+  // agency-orchestrator#169: read the lock and lifecycle rules of one R2 bucket.
+  | R2BucketRulesReadResult;
 
 export interface CloudflareEnvelope {
   success?: boolean;
