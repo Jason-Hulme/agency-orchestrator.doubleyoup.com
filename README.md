@@ -537,7 +537,7 @@ and nothing is deleted.
 
 | Op | Params | What it does |
 | --- | --- | --- |
-| `media-bucket-protect` | `{bucket}` | Lifecycle rule `doubleyoup-trash-expire` (delete `trash/` after 31 days) and bucket lock `doubleyoup-trash-lock` (`trash/`, 30 days). Keeps every other rule. A re-run writes nothing (`unchanged`) |
+| `media-bucket-protect` | `{bucket}` | Lifecycle rule `doubleyoup-trash-expire` (delete `trash/` after 31 days) and bucket lock `doubleyoup-trash-lock` (`trash/`, 30 days). Keeps every other rule. A re-run writes nothing (`unchanged`). First reads the bucket's custom domains and `r2.dev` URL: a bucket with any custom domain or an enabled `r2.dev` URL is refused and nothing is written, because a direct binding serves `trash/` to anyone, past the media Worker (hub#950). Remove the binding, then run the step again |
 | `media-site-credential-install` | `{slug, bucket, workerUrl, fileAgentUrl?, fileAgentToken?}` | Derives the site credential and posts it with `workerUrl` to the file-node cell-agent `/update-r2-config` (Worker mode), which writes `DOUBLEYOUP_MEDIA_WORKER_URL` and `DOUBLEYOUP_MEDIA_SITE_TOKEN` and removes `DOUBLEYOUP_R2_KEY` and `DOUBLEYOUP_R2_SECRET`. The answer never carries the credential. Idempotent |
 | `media-site-key-revoke` | `{slug, bucket, tokenId}` | Deletes the site's old R2 key, only when its name shows `r2-site-key-install` minted it for this bucket. Missing: `already-absent` |
 | `media-trash-list` | `{bucket, prefix?, cursor?}` | One page (up to 1000) of `trash/<prefix>` objects: `entries` and `cursor` (null on the last page) |
