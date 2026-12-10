@@ -16,7 +16,7 @@
 // (its CSP hash, its cookie) and the pma- query strip run here too.
 
 import { exports } from "cloudflare:workers";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import gate, { deriveHostKey, verifyToken } from "../src/session-gate/gate.js";
 import type { SessionGateEnv } from "../src/session-gate/gate.js";
 import type { SessionGateMintResult } from "../src/session-gate/minter.js";
@@ -156,8 +156,17 @@ describe("session gate under workerd", () => {
 // on an idle box and more than 5 s under full `npm test` load, so the 5 s default failed now and then
 // (hub#720). The answers do not change; only the time limit is raised.
 const MINTER_RPC_TEST_TIMEOUT_MS = 30_000;
+// The FIRST RPC call pays the cold load of the whole main module (vite transforms every op module on demand). That
+// load grows with each op the Worker gains: it took 26.6 s on the harness box before agency-orchestrator#169 added one
+// more op, and then passed 30 s. So one warm-up call takes the cold load, with its own limit, before the tests run,
+// and each test's limit covers only its own RPC calls.
+const MINTER_MODULE_WARM_UP_TIMEOUT_MS = 120_000;
 
 describe("SessionGateMinter over workerd RPC", { timeout: MINTER_RPC_TEST_TIMEOUT_MS }, () => {
+  beforeAll(async () => {
+    await minterBinding.mintIdToken("https://evil.example");
+  }, MINTER_MODULE_WARM_UP_TIMEOUT_MS);
+
   it("refuses an audience that is not one of this project's session URLs", async () => {
     expect(await minterBinding.mintIdToken("https://evil.example")).toEqual({ ok: false, reason: "audience-refused" });
     expect(await minterBinding.mintIdToken(`https://term-x${RUN_URL_SUFFIX}/`)).toEqual({ ok: false, reason: "audience-refused" });
