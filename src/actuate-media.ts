@@ -87,7 +87,8 @@ const AGENT_REPLY_MAX_BYTES = 64 * 1024;
 
 // ── shared ──────────────────────────────────────────────────────────────────────────────────────────
 
-async function cfJson(
+// Exported for the read-only r2-bucket-rules-read op (actuate-r2-bucket-rules.ts), which reads the same endpoints.
+export async function cfJson(
   method: string,
   path: string,
   token: string,
@@ -106,11 +107,11 @@ async function cfJson(
   }
 }
 
-function bucketPath(identity: MediaStoreIdentity, bucket: string, sub: string): string {
+export function bucketPath(identity: MediaStoreIdentity, bucket: string, sub: string): string {
   return `/accounts/${encodeURIComponent(identity.accountId)}/r2/buckets/${encodeURIComponent(bucket)}/${sub}`;
 }
 
-function deniedOrFailed(what: string, reply: { status: number; envelope: CloudflareEnvelope | null }): string {
+export function deniedOrFailed(what: string, reply: { status: number; envelope: CloudflareEnvelope | null }): string {
   if (reply.status === 401 || reply.status === 403) {
     return `Cloudflare denied ${what}: R2_PROVISION_API_TOKEN needs Workers R2 Storage: Edit.`;
   }
