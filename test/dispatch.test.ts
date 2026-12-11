@@ -1344,6 +1344,7 @@ describe("per-op params validation (Worker side — twin of the app's rules)", (
       "media-trash-list",
       "provision-r2",
       "provision-ssh-keys",
+      "r2-bucket-rules-read",
       "r2-media-buckets",
       "r2-media-state",
       "r2-site-key-install",

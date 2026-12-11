@@ -87,6 +87,7 @@
 //   `media-backup-full-archive-read` (agency-orchestrator#133) is a read: it lists the site's Tier-2 prefix and presigns
 //     a GET of the newest full archive. Repeating it only presigns another short-lived GET of the same (or a newer) key.
 //     Its answer carries a presigned URL that reads the archive until it expires: treat it like a credential.
+// agency-orchestrator#169 (actuate-r2-bucket-rules.ts): `r2-bucket-rules-read` is a read (GET only), so it is idempotent.
 // planning/47 decision G (actuate-p47.ts): `cf-tunnel-token-get` is a read, so it is idempotent, and so
 // are the review's two reads, `gcp-instance-metadata-diff` (it writes nothing) and `cf-tunnel-connections-get`.
 // hub#340 (actuate-startup-script-pin.ts): `gcp-instance-startup-script-pin` is idempotent: it reads and compares on
@@ -363,6 +364,8 @@ import {
   type MediaSiteKeyRevokeParams,
   type MediaTrashListParams,
 } from "./dispatch-params-media.js";
+import { readR2BucketRules } from "./actuate-r2-bucket-rules.js";
+import { validateR2BucketRulesReadParams, type R2BucketRulesReadParams } from "./dispatch-params-r2-bucket-rules.js";
 import { actuateCfTunnelConnectionsGet, actuateCfTunnelTokenGet, actuateGcpInstanceMetadataDiff } from "./actuate-p47.js";
 import { actuateEdgeGateDeploy } from "./actuate-edge-gate.js";
 import { actuateGcpInstanceStartupScriptPin } from "./actuate-startup-script-pin.js";
@@ -795,6 +798,10 @@ export const DISPATCH_OP_REGISTRY: Record<DispatchOp, RegisteredOp> = {
   "media-backup-full-archive-read": defineOp<MediaBackupFullArchiveReadParams>({
     validateParams: validateMediaBackupFullArchiveReadParams,
     actuate: (params, env) => actuateMediaBackupFullArchiveRead(params, env),
+  }),
+  "r2-bucket-rules-read": defineOp<R2BucketRulesReadParams>({
+    validateParams: validateR2BucketRulesReadParams,
+    actuate: (params, env) => readR2BucketRules(params, env),
   }),
   // hub#476 / planning/58 §6 (actuate-host.ts, params in dispatch-params-host.ts): self-hosted servers.
   "host-ssh-check": defineOp<HostSshCheckParams>({
