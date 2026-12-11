@@ -18,7 +18,8 @@
 //                                except admin-ajax.php and two core static files
 //                                (password-strength-meter, see WP_ADMIN_EXEMPT_PATHS).
 //   4. doubleyoup-frontend-geo   MANAGED-CHALLENGE everything else from outside the allow-list, except
-//                                verified search-engine crawlers, the zone's infrastructure hosts
+//                                verified Search Engine Crawler, AI Assistant and AI Search bots (by
+//                                Cloudflare's verified category only, never by user agent), the zone's infrastructure hosts
 //                                (`excludedHosts`) and its per-site media hosts (`*-media.<zone>`),
 //                                and, per zone, each `frontendGeoExemptions` entry (hub#598): one
 //                                in-zone host when the request carries a named cookie.
@@ -60,14 +61,15 @@
 //
 // THE LIVE syd RULES. doubleyoup.com carries these five rules today (applied with the orchestrator's
 // own token). The descriptions here are IDENTICAL, so this op finds them and PATCHes them in place.
-// For syd-equivalent hosts the rendered text is byte-identical to the live rules EXCEPT four
-// deliberate changes, so the first run against syd updates exactly four rules' text:
+// For syd-equivalent hosts the rendered text is byte-identical to the live rules EXCEPT these
+// deliberate changes, so the first run against syd updates the affected rules' text:
 //   - login gate: the `wordpress_logged_in_` cookie exemption is gone (doubleyoup#759, see
 //     wafLoginGateExpression). The new text is the live text without its cookie clause;
 //   - wp-admin geo: `starts_with` + the exact-path exemption (admin-ajax.php since the 2026-10-04 fix, plus the
 //     password-strength-meter files, see WP_ADMIN_EXEMPT_PATHS);
-//   - front-end geo: one clause APPENDED, `and not ends_with(http.host, "-media.<zone>")` (the media
-//     hosts, Jason 2026-10-07). The live text is an exact prefix of the new text;
+//   - front-end geo: the category clause now exempts verified AI Assistant and AI Search bots too
+//     (hub#997), so it no longer matches the live text; and one clause APPENDED,
+//     `and not ends_with(http.host, "-media.<zone>")` (the media hosts, Jason 2026-10-07);
 //   - the agent skip: `(http.host eq "cell-syd.doubleyoup.com" and starts_with(http.request.uri.path,
 //     "/exec"))` becomes `(http.host in {"cell-syd.doubleyoup.com"})` (every path, review H1).
 // The run also MOVES syd's login gate from first to third (see ORDER IS THE POLICY).
@@ -390,8 +392,9 @@ export function wafLoginGateExpression(): string {
 }
 
 /**
- * The front-end geo expression. Its first three clauses are the live syd text, byte for byte; the
- * fourth is the per-site MEDIA exemption. Media hosts are `<slug>-media.<zone>` (app's
+ * The front-end geo expression. The country clause and the host clause are the live syd text; the
+ * category clause (hub#997) now exempts three verified categories, so it no longer matches the
+ * historical live rule byte for byte. The media clause is the per-site MEDIA exemption. Media hosts are `<slug>-media.<zone>` (app's
  * agencyMediaHostFor, hub#43): one per site, so listing them would mean a re-run per new site. A
  * subresource request (an image on a page) cannot solve a challenge, so without this clause every
  * image on a site would break for a visitor outside the allow-list. The suffix keeps the leading "-",
@@ -410,7 +413,9 @@ export function wafFrontendGeoExpression(
 ): string {
   let expression =
     `not (${countrySetExpression(allowCountries)}) ` +
-    'and not (cf.verified_bot_category eq "Search Engine Crawler") ' +
+    // Verified bot categories pass the front-end challenge only (hub#997). This is not a skip of the
+    // admin rules or the login gate, and the category comes from Cloudflare, never from a user agent.
+    'and not (cf.verified_bot_category in {"Search Engine Crawler" "AI Assistant" "AI Search"}) ' +
     `and not (http.host in ${quotedSet(excludedHosts)}) ` +
     `and not ends_with(http.host, "-media.${escapeRulesString(zone)}")`;
   for (const exemption of exemptions) {

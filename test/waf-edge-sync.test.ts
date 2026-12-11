@@ -3508,7 +3508,8 @@ describe("waf-rule-upsert: unchanged by the waf-edge-sync run limits", () => {
     // re-recorded when the admin exemption became the exact-path set (doubleyoup#881);
     // re-recorded when ID and VN joined the allow-list (hub#944);
     // re-recorded when PH and IN joined the allow-list (hub#995).
-    expect(await sha256Hex(transcript)).toBe("cc2e98af960516b7efaa37b3d6972b44eae2fbddebfe38d93ef9a7a039d7749b");
+    // re-recorded when AI Assistant and AI Search joined the verified-category exemption (hub#997).
+    expect(await sha256Hex(transcript)).toBe("55ed50b00fb01ed37b7174d1074f7db2cfdd97c24f39b826042de904a04f9067");
   });
 });
 
@@ -4816,6 +4817,7 @@ describe("waf-edge-sync: the signed dispatch path", () => {
 
     const today = baselineBodies();
     const ruleFor = (description: string) => fake.customRules?.find((rule) => rule.description === description);
+    expect(today.frontend.expression).toContain('and not (cf.verified_bot_category in {"Search Engine Crawler" "AI Assistant" "AI Search"})');
     expect(ruleFor(WAF_FRONTEND_GEO_DESCRIPTION)?.expression).toBe(
       today.frontend.expression +
         ' and not (http.host eq "dash.example.com" and http.cookie contains "__Secure-app.session=")' +

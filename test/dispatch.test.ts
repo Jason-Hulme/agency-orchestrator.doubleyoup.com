@@ -315,6 +315,14 @@ const SYD_LIVE_WPADMIN_GEO_EXPRESSION =
   '(http.request.uri.path contains "/wp-admin" or http.request.uri.path eq "/wp-login.php") and not (ip.geoip.country in {"AU" "US" "GB" "NZ" "FR" "IE" "TH" "ID" "VN" "PH" "IN"})';
 const SYD_LIVE_FRONTEND_GEO_EXPRESSION =
   'not (ip.geoip.country in {"AU" "US" "GB" "NZ" "FR" "IE" "TH" "ID" "VN" "PH" "IN"}) and not (cf.verified_bot_category eq "Search Engine Crawler") and not (http.host in {"app.doubleyoup.com" "status.doubleyoup.com" "media.doubleyoup.com" "host.doubleyoup.com" "cell-syd.doubleyoup.com"})';
+// hub#997: the category clause that replaced the live one. Everything else in the front-end rule is
+// unchanged, so the new expression is the live text with this one clause swapped.
+const SYD_LIVE_CATEGORY_CLAUSE = 'and not (cf.verified_bot_category eq "Search Engine Crawler")';
+const AI_EXEMPT_CATEGORY_CLAUSE = 'and not (cf.verified_bot_category in {"Search Engine Crawler" "AI Assistant" "AI Search"})';
+// The live front-end text with the new category clause (and no media clause).
+function sydFrontendGeoWithAiCategories(): string {
+  return SYD_LIVE_FRONTEND_GEO_EXPRESSION.replace(SYD_LIVE_CATEGORY_CLAUSE, AI_EXEMPT_CATEGORY_CLAUSE);
+}
 const SYD_LIVE_EXEC_SKIP_EXPRESSION =
   '(http.host eq "cell-syd.doubleyoup.com" and starts_with(http.request.uri.path, "/exec"))';
 const SYD_LIVE_EXEC_SKIP_DESCRIPTION = "skip managed WAF for cell-agent exec (internal bearer-authed endpoint)";
@@ -1803,7 +1811,7 @@ describe("per-op params validation (Worker side — twin of the app's rules)", (
   // The front-end rule for WAF_RULE_PARAMS (example.com, two excluded hosts).
   const EXPECTED_FRONTEND_GEO_EXPRESSION =
     'not (ip.geoip.country in {"AU" "US" "GB" "NZ" "FR" "IE" "TH" "ID" "VN" "PH" "IN"}) ' +
-    'and not (cf.verified_bot_category eq "Search Engine Crawler") ' +
+    `${AI_EXEMPT_CATEGORY_CLAUSE} ` +
     'and not (http.host in {"cell-x.example.com" "host.example.com"}) ' +
     'and not ends_with(http.host, "-media.example.com")';
 
@@ -1843,10 +1851,10 @@ describe("per-op params validation (Worker side — twin of the app's rules)", (
     // Deliberate change 1 (2026-10-04): `starts_with` + the admin-ajax.php exemption.
     expect(rules.wpAdminGeo.expression).not.toBe(SYD_LIVE_WPADMIN_GEO_EXPRESSION);
     expect(rules.wpAdminGeo.expression).toBe(EXPECTED_WPADMIN_GEO_EXPRESSION);
-    // Deliberate change 2 (2026-10-07): ONE clause appended for the per-site media hosts. The live
-    // text is an exact prefix, so nothing else in the rule moved.
+    // Deliberate change 2 (2026-10-07): ONE clause appended for the per-site media hosts. Apart from
+    // the hub#997 category swap, the rest of the live text is unchanged.
     expect(rules.frontendGeo.expression).toBe(
-      `${SYD_LIVE_FRONTEND_GEO_EXPRESSION} and not ends_with(http.host, "-media.doubleyoup.com")`,
+      `${sydFrontendGeoWithAiCategories()} and not ends_with(http.host, "-media.doubleyoup.com")`,
     );
     // Same descriptions and actions as live, in the order the descriptions are matched on.
     expect(edgeWafRulesInOrder(rules).map((rule) => [rule.description, rule.action, rule.enabled])).toEqual([
@@ -1908,14 +1916,14 @@ describe("per-op params validation (Worker side — twin of the app's rules)", (
     );
     expect(wafExecSkipExpression(["cell-syd.doubleyoup.com"])).toBe(EXPECTED_SYD_AGENT_SKIP_EXPRESSION);
     expect(wafFrontendGeoExpression(["AU"], ["cell-x.sbmstudio.com.au"], "sbmstudio.com.au")).toBe(
-      'not (ip.geoip.country in {"AU"}) and not (cf.verified_bot_category eq "Search Engine Crawler") ' +
+      `not (ip.geoip.country in {"AU"}) ${AI_EXEMPT_CATEGORY_CLAUSE} ` +
         'and not (http.host in {"cell-x.sbmstudio.com.au"}) and not ends_with(http.host, "-media.sbmstudio.com.au")',
     );
   });
 
   // hub#598: the three pinned front-end strings. The orchestrator's twin test pins the SAME text.
   const PINNED_FRONTEND_GEO_NO_EXEMPTIONS =
-    'not (ip.geoip.country in {"AU"}) and not (cf.verified_bot_category eq "Search Engine Crawler") ' +
+    `not (ip.geoip.country in {"AU"}) ${AI_EXEMPT_CATEGORY_CLAUSE} ` +
     'and not (http.host in {"cell-x.example.com"}) and not ends_with(http.host, "-media.example.com")';
   const PINNED_FRONTEND_GEO_ONE_EXEMPTION =
     PINNED_FRONTEND_GEO_NO_EXEMPTIONS +
@@ -2135,9 +2143,12 @@ describe("per-op params validation (Worker side — twin of the app's rules)", (
     return true;
   }
 
-  /** The quoted members of a Rules-language set body, e.g. `"a" "b"` -> ["a", "b"]. */
+  /**
+   * The quoted members of a Rules-language set body, e.g. `"a" "b"` -> ["a", "b"]. A member can
+   * hold spaces ("Search Engine Crawler"), so the body is read by its quoted strings, not split on spaces.
+   */
   function setMembers(body: string): string[] {
-    return body.split(" ").map((item) => item.replace(/"/g, ""));
+    return [...body.matchAll(/"([^"]*)"/g)].map((match) => match[1]!);
   }
 
   function evaluateExpression(expression: string, request: SimulatedRequest): boolean {
@@ -2158,6 +2169,8 @@ describe("per-op params validation (Worker side — twin of the app's rules)", (
     if (match) return request.host === match[1]!;
     match = /^ends_with\(http\.host, "(.+)"\)$/.exec(text);
     if (match) return request.host.endsWith(match[1]!);
+    match = /^cf\.verified_bot_category in \{(.+)\}$/.exec(text);
+    if (match) return setMembers(match[1]!).includes(request.botCategory);
     match = /^cf\.verified_bot_category eq "(.+)"$/.exec(text);
     if (match) return request.botCategory === match[1]!;
     match = /^http\.request\.uri\.path contains "(.+)"$/.exec(text);
@@ -2226,6 +2239,35 @@ describe("per-op params validation (Worker side — twin of the app's rules)", (
     // and a blocked country is blocked whoever it claims to be.
     expect(edgeVerdict({ ...crawler, country: "DE", path: "/wp-admin/" })).toBe("block");
     expect(edgeVerdict({ ...crawler, country: "RU" })).toBe("block");
+  });
+
+  it("waf-rule-upsert: verified AI Assistant and AI Search bots reach public pages outside the allow-list (hub#997)", () => {
+    for (const botCategory of ["AI Assistant", "AI Search", "Search Engine Crawler"]) {
+      const verifiedBot = { ...ANON_PAGE, country: "DE", botCategory };
+      expect(edgeVerdict(verifiedBot), botCategory).toBe("reaches-origin");
+      expect(edgeVerdict({ ...verifiedBot, path: "/shop/product/widget/" }), botCategory).toBe("reaches-origin");
+    }
+    // Not exempt: an empty category, AI Crawler (training) and an unrelated verified category.
+    for (const botCategory of ["", "AI Crawler", "Monitoring & Analytics"]) {
+      expect(edgeVerdict({ ...ANON_PAGE, country: "DE", botCategory }), botCategory).toBe("managed_challenge");
+    }
+    // A spoofed bot name in the user agent is not a category: only Cloudflare's verified category counts.
+    expect(edgeVerdict({ ...ANON_PAGE, country: "DE", botCategory: "" })).toBe("managed_challenge");
+  });
+
+  it("waf-rule-upsert: every verified AI category still gets the admin surface and the country block", () => {
+    for (const botCategory of ["AI Assistant", "AI Search"]) {
+      for (const path of ["/wp-admin", "/wp-admin/", "/wp-login.php"]) {
+        expect(edgeVerdict({ ...ANON_PAGE, country: "DE", botCategory, path }), `${botCategory} ${path}`).toBe("block");
+        // An allowed country keeps the login-gate challenge: the exemption never skips it.
+        expect(edgeVerdict({ ...ANON_PAGE, country: "AU", botCategory, path }), `${botCategory} ${path}`).toBe(
+          path === "/wp-admin" ? "reaches-origin" : "managed_challenge",
+        );
+      }
+      for (const country of ["RU", "CN", "KP"]) {
+        expect(edgeVerdict({ ...ANON_PAGE, country, botCategory }), `${botCategory} ${country}`).toBe("block");
+      }
+    }
   });
 
   it("waf-rule-upsert: the zone's infrastructure hosts and its per-site media hosts are NOT challenged", () => {
@@ -6954,7 +6996,7 @@ describe("POST /actuate route", () => {
       position: { after: "live-wpadmin" },
     });
     expect(writes[2]?.body?.expression).toBe(
-      `${SYD_LIVE_FRONTEND_GEO_EXPRESSION} and not ends_with(http.host, "-media.doubleyoup.com")`,
+      `${sydFrontendGeoWithAiCategories()} and not ends_with(http.host, "-media.doubleyoup.com")`,
     );
     expect(writes[2]?.body?.position).toBeUndefined();
     expect(writes[3]?.body?.expression).toBe(EXPECTED_SYD_AGENT_SKIP_EXPRESSION);
