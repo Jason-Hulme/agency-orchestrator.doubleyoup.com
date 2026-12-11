@@ -12,13 +12,14 @@
 // WHAT THE FIVE RULES DO, in APPLY order:
 //   1. doubleyoup-country-block  BLOCK traffic from a small set of high-abuse countries (RU/CN/KP).
 //   2. doubleyoup-wpadmin-geo    BLOCK the WordPress admin/login surface (/wp-admin + /wp-login.php)
-//                                for everyone outside the allow-list (AU/US/GB/NZ/FR/IE/TH/ID/VN).
+//                                for everyone outside the allow-list (AU/US/GB/NZ/FR/IE/TH/ID/VN/PH/IN).
 //   3. doubleyoup-login-gate     MANAGED-CHALLENGE what is left of the login surface, so brute force
 //                                dies at the edge: /wp-login.php unconditionally, and /wp-admin/
 //                                except admin-ajax.php and two core static files
 //                                (password-strength-meter, see WP_ADMIN_EXEMPT_PATHS).
 //   4. doubleyoup-frontend-geo   MANAGED-CHALLENGE everything else from outside the allow-list, except
-//                                verified search-engine crawlers, the zone's infrastructure hosts
+//                                verified Search Engine Crawler, AI Assistant and AI Search bots (by
+//                                Cloudflare's verified category only, never by user agent), the zone's infrastructure hosts
 //                                (`excludedHosts`) and its per-site media hosts (`*-media.<zone>`),
 //                                and, per zone, each `frontendGeoExemptions` entry (hub#598): one
 //                                in-zone host when the request carries a named cookie.
@@ -60,14 +61,15 @@
 //
 // THE LIVE syd RULES. doubleyoup.com carries these five rules today (applied with the orchestrator's
 // own token). The descriptions here are IDENTICAL, so this op finds them and PATCHes them in place.
-// For syd-equivalent hosts the rendered text is byte-identical to the live rules EXCEPT four
-// deliberate changes, so the first run against syd updates exactly four rules' text:
+// For syd-equivalent hosts the rendered text is byte-identical to the live rules EXCEPT these
+// deliberate changes, so the first run against syd updates the affected rules' text:
 //   - login gate: the `wordpress_logged_in_` cookie exemption is gone (doubleyoup#759, see
 //     wafLoginGateExpression). The new text is the live text without its cookie clause;
 //   - wp-admin geo: `starts_with` + the exact-path exemption (admin-ajax.php since the 2026-10-04 fix, plus the
 //     password-strength-meter files, see WP_ADMIN_EXEMPT_PATHS);
-//   - front-end geo: one clause APPENDED, `and not ends_with(http.host, "-media.<zone>")` (the media
-//     hosts, Jason 2026-10-07). The live text is an exact prefix of the new text;
+//   - front-end geo: the category clause now exempts verified AI Assistant and AI Search bots too
+//     (hub#997), so it no longer matches the live text; and one clause APPENDED,
+//     `and not ends_with(http.host, "-media.<zone>")` (the media hosts, Jason 2026-10-07);
 //   - the agent skip: `(http.host eq "cell-syd.doubleyoup.com" and starts_with(http.request.uri.path,
 //     "/exec"))` becomes `(http.host in {"cell-syd.doubleyoup.com"})` (every path, review H1).
 // The run also MOVES syd's login gate from first to third (see ORDER IS THE POLICY).
@@ -87,6 +89,7 @@
 // quoted Rules-language string (escapeRulesString is defense in depth).
 
 import { jsonValuesEqual } from "./edge-cache-rule.js";
+import { WPADMIN_ALLOW_IP_LIST_NAME } from "./edge-wpadmin-access.js";
 
 /** The stable identity of the uniform country-BLOCK rule. */
 export const WAF_COUNTRY_BLOCK_DESCRIPTION = "doubleyoup-country-block";
@@ -188,7 +191,7 @@ const WAF_BLOCK_COUNTRIES: readonly string[] = ["RU", "CN", "KP"];
  * The allow-list: countries that may reach the WordPress admin/login surface and that are NOT
  * challenged on the front end. ISO-3166 alpha-2. A CONSTANT: no signed job can change it.
  */
-const WAF_ALLOW_COUNTRIES: readonly string[] = ["AU", "US", "GB", "NZ", "FR", "IE", "TH", "ID", "VN"];
+const WAF_ALLOW_COUNTRIES: readonly string[] = ["AU", "US", "GB", "NZ", "FR", "IE", "TH", "ID", "VN", "PH", "IN"];
 
 /** The rule body Cloudflare's ruleset API takes (POST/PATCH of one rule). */
 export interface WafRule {
@@ -238,6 +241,16 @@ export interface WafRuleInput {
    * the front-end rule is byte-identical to the text before hub#598.
    */
   frontendGeoExemptions?: readonly WafFrontendGeoExemption[];
+  /**
+   * agency-orchestrator#176: validated wp-admin country additions (sorted, unique, known ISO codes).
+   * They extend ONLY the wp-admin geo allow-list. Absent or empty => the rule text is unchanged.
+   */
+  wpAdminCountryAdditions?: readonly string[];
+  /**
+   * agency-orchestrator#176: true when the agency's account list `doubleyoup_wpadmin_allow_ips`
+   * exists, so the wp-admin geo rule exempts its IPs. Absent or false => no list clause.
+   */
+  wpAdminIpListReferenced?: boolean;
 }
 
 /**
@@ -346,16 +359,37 @@ export function wafCountryBlockExpression(codes: readonly string[]): string | nu
  * path-less `--url`, an import rsyncs only `wp-content/` into that docroot, and a multisite dump is
  * refused outright.
  */
-export function wafWpAdminGeoExpression(codes: readonly string[]): string | null {
+export function wafWpAdminGeoExpression(codes: readonly string[], ipListReferenced = false): string | null {
   const normalized = normalizeWafCountryCodes(codes);
   if (normalized.length === 0) {
     return null;
   }
-  return (
+  let expression =
     `(starts_with(http.request.uri.path, "/wp-admin") or http.request.uri.path eq "/wp-login.php") ` +
     `and ${wpAdminExemptPathsClause()} ` +
-    `and not (${countrySetExpression(normalized)})`
-  );
+    `and not (${countrySetExpression(normalized)})`;
+  // agency-orchestrator#176: the agency's own IP list, only when the account holds it (Cloudflare
+  // refuses a rule that names a list that does not exist).
+  if (ipListReferenced) {
+    expression += ` and not (ip.src in $${WPADMIN_ALLOW_IP_LIST_NAME})`;
+  }
+  return expression;
+}
+
+/**
+ * The wp-admin allow-list (agency-orchestrator#176): the baseline countries in their own order, then
+ * each addition the baseline does not already hold, in the additions' (sorted) order. With no
+ * additions this is the baseline itself, so the rule text stays byte-identical.
+ */
+export function wpAdminAllowCountries(baselineCountries: readonly string[], additions: readonly string[]): string[] {
+  const countries = [...baselineCountries];
+  for (const addition of additions) {
+    if (countries.includes(addition)) {
+      continue;
+    }
+    countries.push(addition);
+  }
+  return countries;
 }
 
 /**
@@ -390,8 +424,9 @@ export function wafLoginGateExpression(): string {
 }
 
 /**
- * The front-end geo expression. Its first three clauses are the live syd text, byte for byte; the
- * fourth is the per-site MEDIA exemption. Media hosts are `<slug>-media.<zone>` (app's
+ * The front-end geo expression. The country clause and the host clause are the live syd text; the
+ * category clause (hub#997) now exempts three verified categories, so it no longer matches the
+ * historical live rule byte for byte. The media clause is the per-site MEDIA exemption. Media hosts are `<slug>-media.<zone>` (app's
  * agencyMediaHostFor, hub#43): one per site, so listing them would mean a re-run per new site. A
  * subresource request (an image on a page) cannot solve a challenge, so without this clause every
  * image on a site would break for a visitor outside the allow-list. The suffix keeps the leading "-",
@@ -410,7 +445,9 @@ export function wafFrontendGeoExpression(
 ): string {
   let expression =
     `not (${countrySetExpression(allowCountries)}) ` +
-    'and not (cf.verified_bot_category eq "Search Engine Crawler") ' +
+    // Verified bot categories pass the front-end challenge only (hub#997). This is not a skip of the
+    // admin rules or the login gate, and the category comes from Cloudflare, never from a user agent.
+    'and not (cf.verified_bot_category in {"Search Engine Crawler" "AI Assistant" "AI Search"}) ' +
     `and not (http.host in ${quotedSet(excludedHosts)}) ` +
     `and not ends_with(http.host, "-media.${escapeRulesString(zone)}")`;
   for (const exemption of exemptions) {
@@ -438,7 +475,9 @@ export function buildEdgeWafRules(input: WafRuleInput): WafRulesVerdict {
     return { ok: false, reason: "the country-block list resolved to an empty set" };
   }
   const allowCountries = normalizeWafCountryCodes(WAF_ALLOW_COUNTRIES);
-  const wpAdminGeoExpression = wafWpAdminGeoExpression(allowCountries);
+  // The additions and the IP list reach the wp-admin rule ONLY; the front-end rule keeps `allowCountries`.
+  const wpAdminCountries = wpAdminAllowCountries(allowCountries, input.wpAdminCountryAdditions ?? []);
+  const wpAdminGeoExpression = wafWpAdminGeoExpression(wpAdminCountries, input.wpAdminIpListReferenced === true);
   if (wpAdminGeoExpression === null) {
     return { ok: false, reason: "the allow-list resolved to an empty set" };
   }

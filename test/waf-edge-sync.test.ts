@@ -1954,6 +1954,7 @@ describe("waf-edge-sync: actuation", () => {
       botGuard: true,
       ownInfraSkipRule: "unset",
       rateLimit: { ok: true, created: [], patched: [], deleted: [], omittedClauses: [] },
+      wpAdminIpList: { name: "doubleyoup_wpadmin_allow_ips", state: "missing" },
     } satisfies WafEdgeSyncResult);
     expect(writeLog(fake)).toEqual(["POST entrypoint"]);
     expect(fake.customDescriptions()).toEqual(expectedOrder);
@@ -3443,12 +3444,21 @@ describe("waf-edge-sync: A10 re-review (probe3 and probe4)", () => {
 
 // ── waf-rule-upsert is unchanged by the run limits (byte for byte) ────────────────────
 
-/** Every fetch the spied `fetch` saw, as text: method, URL, headers, body and the init's keys. */
+/**
+ * Every fetch the spied `fetch` saw, as text: method, URL, headers, body and the init's keys. The
+ * wp-admin IP-list metadata read (agency-orchestrator#176) is left out and pinned on its own, so the
+ * recorded hash still proves every OTHER request is byte-for-byte what it was.
+ */
 function fetchTranscript(): string {
   const lines: string[] = [];
   for (const [input, init] of vi.mocked(globalThis.fetch).mock.calls) {
     const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
     const requestInit = (init ?? {}) as RequestInit;
+    if (url === `https://api.cloudflare.com/client/v4/accounts/${FAKE_ACCOUNT_ID}/rules/lists`) {
+      expect(requestInit.method).toBe("GET");
+      expect(requestInit.body).toBeUndefined();
+      continue;
+    }
     lines.push(
       [
         `${requestInit.method ?? "GET"} ${url}`,
@@ -3500,14 +3510,19 @@ describe("waf-rule-upsert: unchanged by the waf-edge-sync run limits", () => {
     expect(transcripts[1]?.match(/^PATCH /gm)).toHaveLength(1);
     expect(transcripts[1]?.match(/^POST /gm)).toHaveLength(1);
     expect(transcripts[2]?.match(/^PATCH /gm)).toHaveLength(4);
+    // Each run read the account's IP lists exactly once (left out of the transcript above).
+    const listReads = vi.mocked(globalThis.fetch).mock.calls.filter(([input]) => String(input).endsWith("/rules/lists"));
+    expect(listReads).toHaveLength(1);
     const transcript = transcripts.join("\n=====\n");
     expect(transcript).not.toContain("signal");
     // Recorded from the code before the run limits existed (commit 910cc49); re-recorded when TH
     // joined the allow-list (hub#594) — the country list rides in the rule bodies of this transcript;
     // re-recorded when the login gate dropped its forgeable cookie exemption (doubleyoup#759);
     // re-recorded when the admin exemption became the exact-path set (doubleyoup#881);
-    // re-recorded when ID and VN joined the allow-list (hub#944).
-    expect(await sha256Hex(transcript)).toBe("250c517e445457a7c053110bbee238cd305c38c0843545592fd24947f83b6e87");
+    // re-recorded when ID and VN joined the allow-list (hub#944);
+    // re-recorded when PH and IN joined the allow-list (hub#995).
+    // re-recorded when AI Assistant and AI Search joined the verified-category exemption (hub#997).
+    expect(await sha256Hex(transcript)).toBe("55ed50b00fb01ed37b7174d1074f7db2cfdd97c24f39b826042de904a04f9067");
   });
 });
 
@@ -3515,7 +3530,7 @@ describe("waf-rule-upsert: unchanged by the waf-edge-sync run limits", () => {
 
 describe("waf-edge-sync: run limits (deadline, request timeout, subrequest budget)", () => {
   // Measured by the test below (fake Cloudflare; nonce + lease + every Cloudflare call).
-  const MEASURED_PRO_WORST = { mixed: { needed: 44, runs: 1 }, "all chunks": { needed: 62, runs: 2 } };
+  const MEASURED_PRO_WORST = { mixed: { needed: 45, runs: 1 }, "all chunks": { needed: 63, runs: 2 } };
   const THRESHOLDS = { requests: 600, periodSeconds: 60, mitigationSeconds: 600 };
   const RATE_LIMIT_ON = { enabled: true, origin: THRESHOLDS, expensive: THRESHOLDS };
   const MANAGED_ON = { ...(rawParams().baseline as object), includeManagedRuleset: true };
@@ -3618,9 +3633,10 @@ describe("waf-edge-sync: run limits (deadline, request timeout, subrequest budge
       vi.restoreAllMocks();
     }
     expect(measured).toEqual({
-      "fresh zone: 6 baseline + 2 chunks + Managed Ruleset + rate limit": 10,
-      "agency rules only: 6 baseline + 2 chunks created one by one + Managed Ruleset + rate limit": 18,
-      "steady state (nothing to write), Managed Ruleset + rate limit": 7,
+      // Each includes the one read of the account's IP lists (agency-orchestrator#176).
+      "fresh zone: 6 baseline + 2 chunks + Managed Ruleset + rate limit": 11,
+      "agency rules only: 6 baseline + 2 chunks created one by one + Managed Ruleset + rate limit": 19,
+      "steady state (nothing to write), Managed Ruleset + rate limit": 8,
     });
   });
 
@@ -3700,9 +3716,9 @@ describe("waf-edge-sync: run limits (deadline, request timeout, subrequest budge
   it("stops before the next write when the subrequest budget is reached; landed is exact and the next run continues", async () => {
     const fake = new FakeCloudflare(agencyRulesOnly()).install();
     const params = validParams({ block: bans(2) });
-    // 3 (nonce + lease) + zone + read = 5; 3 held for the rate-limit part: 4 creates fit in 12.
+    // 3 (nonce + lease) + zone + IP-lists read + read = 6; 3 held for the rate-limit part: 4 creates fit in 13.
     const leases = new FakeLeaseNamespace();
-    const first = await actuateWafEdgeSync(params, envWithToken(leases), testLimits(fake, { subrequestBudget: 12 }));
+    const first = await actuateWafEdgeSync(params, envWithToken(leases), testLimits(fake, { subrequestBudget: 13 }));
     expect(first).toMatchObject({ ok: false, code: "writeFailed" });
     if (first.ok || first.code !== "writeFailed") throw new Error("expected writeFailed");
     expect(first.detail.startsWith(`${EDGE_SYNC_BUDGET_REACHED}. Stopped before: create rule`)).toBe(true);
@@ -3711,10 +3727,10 @@ describe("waf-edge-sync: run limits (deadline, request timeout, subrequest budge
     expect(first.landed).toEqual({ created: createsThatLanded, patched: [], deleted: [] });
     // The rate-limit part still ran on its reserve (one read: the job leaves rate limiting off).
     expect(first.rateLimit).toMatchObject({ ok: true });
-    expect(subrequestsOf(fake, leases)).toBeLessThanOrEqual(12);
+    expect(subrequestsOf(fake, leases)).toBeLessThanOrEqual(13);
 
     // The next run continues from the zone's real state and finishes.
-    const second = await actuateWafEdgeSync(params, envWithToken(), testLimits(fake, { subrequestBudget: 12 }));
+    const second = await actuateWafEdgeSync(params, envWithToken(), testLimits(fake, { subrequestBudget: 13 }));
     if (!second.ok) throw new Error(`${second.code}: ${second.detail}`);
     expect(fake.customDescriptions().filter((description) => description.startsWith("doubleyoup-"))).toEqual([
       "doubleyoup-edge-block:1",
@@ -3731,14 +3747,14 @@ describe("waf-edge-sync: run limits (deadline, request timeout, subrequest budge
     fake.msPerRequest = 10_000;
     fake.install();
     const params = validParams({ block: bans(2) });
-    // Custom calls start at 0 s (zone), 10 s (read), 20 and 30 s (creates, the last one ending by
+    // Custom calls start at 0 s (zone), 10 s (IP lists), 20 s (read) and 30 s (a create, ending by
     // 45 s). A create at 40 s could end at 55 s, inside the 50 s held for the rate-limit part: refused.
     const first = await actuateWafEdgeSync(params, envWithToken(), testLimits(fake));
     expect(first).toMatchObject({ ok: false, code: "writeFailed" });
     if (first.ok || first.code !== "writeFailed") throw new Error("expected writeFailed");
     expect(first.detail.startsWith(`${EDGE_SYNC_DEADLINE_REACHED}. Stopped before: create rule`)).toBe(true);
     const createsThatLanded = fake.writes.map((write) => write.description);
-    expect(createsThatLanded).toHaveLength(2);
+    expect(createsThatLanded).toHaveLength(1);
     expect(first.landed).toEqual({ created: createsThatLanded, patched: [], deleted: [] });
     // The rate-limit part runs on its own time, at 40 s: its read, and nothing to write.
     expect(first.rateLimit).toMatchObject({ ok: true });
@@ -3768,10 +3784,9 @@ describe("waf-edge-sync: run limits (deadline, request timeout, subrequest budge
     const result = await actuateWafEdgeSync(validParams({ block: bans(2) }), envWithToken(), testLimits(fake));
     expect(result).toMatchObject({ ok: false, code: "writeFailed" });
     if (result.ok || result.code !== "writeFailed") throw new Error("expected writeFailed");
-    // Custom: zone (0 s), read (15 s), one create (30 s, ends by 45 s); a create at 45 s could end at
-    // 60 s, after 50 s.
+    // Custom: zone (0 s), IP lists (15 s), read (30 s); a create at 45 s could end at 60 s, after 50 s.
     expect(result.detail.startsWith(`${EDGE_SYNC_DEADLINE_REACHED}. Stopped before: create rule`)).toBe(true);
-    expect(result.landed.created).toHaveLength(1);
+    expect(result.landed.created).toHaveLength(0);
     // Rate limit: read (45 s), both rules switched off (60 s, 75 s). The later copy's delete would
     // start at 90 s and could end after 100 s: stopped, for the next run.
     expect(fake.rateLimitRules.filter((rule) => rule.id !== "rl-later-copy").every((rule) => rule.enabled === false)).toBe(true);
@@ -4013,8 +4028,8 @@ describe("waf-edge-sync: run limits (deadline, request timeout, subrequest budge
         { key: "arriving", hosts: ["shop.example.org"], ips: ["192.0.2.3"], uas: [] },
       ],
     });
-    // 5 (nonce, lease, zone, read) + gain + lose = 7; 3 held for the rate-limit part => budget 10.
-    const first = await actuateWafEdgeSync(params, envWithToken(), testLimits(fake, { subrequestBudget: 10 }));
+    // 6 (nonce, lease, zone, IP lists, read) + gain + lose = 8; 3 held for the rate-limit part => budget 11.
+    const first = await actuateWafEdgeSync(params, envWithToken(), testLimits(fake, { subrequestBudget: 11 }));
     expect(first).toMatchObject({ ok: false, code: "writeFailed" });
     if (first.ok || first.code !== "writeFailed") throw new Error("expected writeFailed");
     expect(first.detail).toContain("Stopped before: move rule");
@@ -4734,8 +4749,8 @@ describe("waf-edge-sync: the signed dispatch path", () => {
     // The budget assumes exactly these: one subrequest before the actuator, two for the lease.
     expect(calls.consume).toBe(EDGE_SYNC_SUBREQUESTS_BEFORE_ACTUATION);
     expect(calls.acquire + calls.release).toBe(2);
-    // zone + custom read + entrypoint create + rate-limit read, plus the three above.
-    expect(calls.consume + calls.acquire + calls.release + fake.requests.length).toBe(7);
+    // zone + IP-lists read + custom read + entrypoint create + rate-limit read, plus the three above.
+    expect(calls.consume + calls.acquire + calls.release + fake.requests.length).toBe(8);
   });
 
   it("is allowlisted and routed to its own validator and actuator", async () => {
@@ -4747,6 +4762,64 @@ describe("waf-edge-sync: the signed dispatch path", () => {
     const body = (await response.json()) as WafEdgeSyncResult;
     expect(body).toMatchObject({ ok: true, op: "waf-edge-sync", zone: ZONE, rulesUsed: 6, chunks: { block: 0, challenge: 0 } });
     expect(fake.customDescriptions()).toEqual(edgeWafRulesOrderWithXmlrpc());
+  });
+
+  it("wp-admin additions and the agency IP list survive signed dispatch, including a disabled rule", async () => {
+    const fake = new FakeCloudflare(baselineRulesInOrder()).install();
+    fake.lists = [{ id: "office-list", name: "doubleyoup_wpadmin_allow_ips", kind: "ip", description: "agency-owned", items: [] }];
+    const baseline = rawParams().baseline as Record<string, unknown>;
+    const response = await worker.fetch(
+      await signedRequest(rawParams({ baseline: { ...baseline, enabled: false, wpAdminCountryAdditions: ["DE", "IN", "JP"] } })),
+      routeEnv(),
+    );
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({
+      ok: true,
+      wpAdminIpList: { name: "doubleyoup_wpadmin_allow_ips", state: "referenced" },
+    });
+    const wpadmin = fake.customRules?.find((rule) => rule.description === WAF_WPADMIN_GEO_DESCRIPTION);
+    expect(wpadmin).toMatchObject({ action: "block", enabled: false });
+    expect(wpadmin?.expression).toBe(
+      '(starts_with(http.request.uri.path, "/wp-admin") or http.request.uri.path eq "/wp-login.php") ' +
+        'and not (http.request.uri.path in {"/wp-admin/admin-ajax.php" "/wp-admin/js/password-strength-meter.js" "/wp-admin/js/password-strength-meter.min.js"}) ' +
+        'and not (ip.geoip.country in {"AU" "US" "GB" "NZ" "FR" "IE" "TH" "ID" "VN" "PH" "IN" "DE" "JP"})' +
+        ' and not (ip.src in $doubleyoup_wpadmin_allow_ips)',
+    );
+    expect(fake.requests.some((request) => request.includes("/items"))).toBe(false);
+    expect(fake.listWrites).toEqual([]);
+  });
+
+  it("invalid signed wp-admin additions are 400s before any Cloudflare request", async () => {
+    const baseline = rawParams().baseline as Record<string, unknown>;
+    const fetchSpy = vi.spyOn(globalThis, "fetch");
+    const invalidValues = [["ZZ"], ["de"], ["DE", "DE"], ["JP", "DE"], ["RU"], ["CN"], ["KP"], Array(21).fill("DE")];
+    for (const wpAdminCountryAdditions of invalidValues) {
+      const response = await worker.fetch(
+        await signedRequest(rawParams({ baseline: { ...baseline, wpAdminCountryAdditions } })),
+        routeEnv(),
+      );
+      expect(response.status, JSON.stringify(wpAdminCountryAdditions)).toBe(400);
+    }
+    expect(fetchSpy).not.toHaveBeenCalled();
+  });
+
+  it("malformed discovery pagination cannot prove absence through signed dispatch", async () => {
+    const malformedMetadata = [null, [], "complete", { total_count: "0" }, { total_count: -1 }, { cursors: [] }, { cursors: { after: 1 } }];
+    for (const result_info of malformedMetadata) {
+      vi.restoreAllMocks();
+      const fake = new FakeCloudflare(baselineRulesInOrder()).install();
+      fake.respondInstead = (_method, path) => {
+        if (path.endsWith("/rules/lists")) {
+          return jsonResponse({ success: true, result: [], result_info });
+        }
+        return null;
+      };
+      const response = await worker.fetch(await signedRequest(rawParams()), routeEnv());
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({ ok: false, code: "cloudflare", detail: expect.stringContaining("malformed") });
+      expect(fake.writes).toEqual([]);
+      expect(fake.listWrites).toEqual([]);
+    }
   });
 
   it("A8 over the wire: {enabled:false} alone and a plan-disallowed block are 200s; a value outside the API set is a 400", async () => {
@@ -4815,6 +4888,7 @@ describe("waf-edge-sync: the signed dispatch path", () => {
 
     const today = baselineBodies();
     const ruleFor = (description: string) => fake.customRules?.find((rule) => rule.description === description);
+    expect(today.frontend.expression).toContain('and not (cf.verified_bot_category in {"Search Engine Crawler" "AI Assistant" "AI Search"})');
     expect(ruleFor(WAF_FRONTEND_GEO_DESCRIPTION)?.expression).toBe(
       today.frontend.expression +
         ' and not (http.host eq "dash.example.com" and http.cookie contains "__Secure-app.session=")' +
@@ -5240,7 +5314,10 @@ describe("waf-edge-sync: app-owned IP lists (agency-orchestrator#132)", () => {
     const result = await actuateWafEdgeSync(validParams(), envWithToken());
     expect(result.ok).toBe(true);
     expect(result).not.toHaveProperty("lists");
-    expect(fake.requests.some((request) => request.includes("/rules/lists"))).toBe(false);
+    // Only the wp-admin IP-list metadata read (agency-orchestrator#176): no item read, no list write.
+    expect(fake.requests.filter((request) => request.includes("/rules/lists"))).toEqual([
+      `GET /client/v4/accounts/${FAKE_ACCOUNT_ID}/rules/lists`,
+    ]);
     expect(JSON.stringify(fake.lists)).toBe(listsBefore);
     expect(fake.customDescriptions()).toEqual(rulesBefore);
     expect(fake.writes).toEqual([]);
@@ -5633,3 +5710,147 @@ function withoutGuardForTest(guarded: string): string {
   expect(guarded.startsWith("(") && guarded.endsWith(suffix)).toBe(true);
   return guarded.slice(1, guarded.length - suffix.length);
 }
+
+describe("waf-edge-sync: wp-admin exceptions (agency-orchestrator#176)", () => {
+  const CLAUSE = " and not (ip.src in $doubleyoup_wpadmin_allow_ips)";
+
+  /** The agency's own list, as the agency created it in the dashboard (items it edits itself). */
+  function agencyList(kind = "ip", ips: string[] = ["198.51.100.4"]): FakeList {
+    return {
+      id: "agency-wpadmin-list",
+      name: "doubleyoup_wpadmin_allow_ips",
+      kind,
+      description: "agency office IPs",
+      items: ips.map((ip, index) => ({ id: `agency-item-${index}`, ip })),
+    };
+  }
+
+  function wpAdminExpressionOf(fake: FakeCloudflare): string | undefined {
+    return fake.customRules?.find((rule) => rule.description === WAF_WPADMIN_GEO_DESCRIPTION)?.expression;
+  }
+
+  it("validates baseline.wpAdminCountryAdditions like waf-rule-upsert: absent and [] are none, bad input is refused", () => {
+    const baseline = rawParams().baseline as Record<string, unknown>;
+    const withAdditions = (wpAdminCountryAdditions: unknown) =>
+      validateWafEdgeSyncParams(rawParams({ baseline: { ...baseline, wpAdminCountryAdditions } }));
+    expect(withAdditions([])).toEqual(validateWafEdgeSyncParams(rawParams()));
+    const valid = withAdditions(["DE", "JP"]);
+    if (!valid.ok) throw new Error(valid.reason);
+    expect(valid.params.baseline.wpAdminCountryAdditions).toEqual(["DE", "JP"]);
+    for (const value of [["de"], ["ZZ"], ["JP", "DE"], ["DE", "DE"], ["RU"], ["CN"], ["KP"], "DE", [" DE"]]) {
+      const verdict = withAdditions(value);
+      expect(verdict.ok, JSON.stringify(value)).toBe(false);
+      if (!verdict.ok) expect(verdict.reason).toMatch(/baseline\.wpAdminCountryAdditions/);
+    }
+    const twentyOne = ["AD", "AE", "AF", "AG", "AI", "AL", "AM", "AO", "AQ", "AR", "AS", "AT", "AW", "AX", "AZ", "BA", "BB", "BD", "BE", "BF", "BG"];
+    expect(withAdditions(twentyOne.slice(0, 20)).ok).toBe(true);
+    expect(withAdditions(twentyOne).ok).toBe(false);
+  });
+
+  it("no additions and no list: the wp-admin rule stays byte-identical and the result says missing", async () => {
+    const fake = new FakeCloudflare(baselineRulesInOrder()).install();
+    const result = await actuateWafEdgeSync(validParams(), envWithToken());
+    expect(result).toMatchObject({ ok: true, created: [], patched: [], deleted: [] });
+    expect((result as { wpAdminIpList: unknown }).wpAdminIpList).toEqual({ name: "doubleyoup_wpadmin_allow_ips", state: "missing" });
+    expect(fake.writes).toEqual([]);
+    expect(wpAdminExpressionOf(fake)).toBe(baselineBodies().wpadmin.expression);
+  });
+
+  it("a present list (also an empty one) is referenced by ONE patch of the wp-admin rule; its items are never read", async () => {
+    for (const items of [["198.51.100.4"], []]) {
+      vi.restoreAllMocks();
+      const fake = new FakeCloudflare(baselineRulesInOrder()).install();
+      fake.lists = [agencyList("ip", items)];
+      const result = await actuateWafEdgeSync(validParams(), envWithToken());
+      expect(result).toMatchObject({ ok: true, created: [], deleted: [] });
+      expect((result as { wpAdminIpList: unknown }).wpAdminIpList).toEqual({ name: "doubleyoup_wpadmin_allow_ips", state: "referenced" });
+      expect(JSON.stringify(result)).not.toContain("198.51.100.4");
+      expect(fake.writes.map((write) => `${write.method} ${write.description}`)).toEqual([`PATCH ${WAF_WPADMIN_GEO_DESCRIPTION}`]);
+      expect(wpAdminExpressionOf(fake)).toBe(`${baselineBodies().wpadmin.expression}${CLAUSE}`);
+      // The agency's list is untouched and its items endpoint is never called.
+      expect(fake.listWrites).toEqual([]);
+      expect(fake.lists[0]?.items.map((item) => item.ip)).toEqual(items);
+      expect(fake.requests.filter((request) => request.includes("/items"))).toEqual([]);
+      expect(fake.requests.filter((request) => request.includes("/rules/lists"))).toEqual([
+        `GET /client/v4/accounts/${FAKE_ACCOUNT_ID}/rules/lists`,
+      ]);
+    }
+  });
+
+  it("additions extend ONLY the wp-admin allow-list, after the baseline countries; every other rule is unchanged", async () => {
+    const fake = new FakeCloudflare(baselineRulesInOrder()).install();
+    fake.lists = [agencyList()];
+    const baseline = rawParams().baseline as Record<string, unknown>;
+    const result = await actuateWafEdgeSync(
+      validParams({ baseline: { ...baseline, wpAdminCountryAdditions: ["DE", "IN", "SG"] } }),
+      envWithToken(),
+    );
+    expect(result).toMatchObject({ ok: true, created: [], deleted: [] });
+    expect(fake.writes.map((write) => `${write.method} ${write.description}`)).toEqual([`PATCH ${WAF_WPADMIN_GEO_DESCRIPTION}`]);
+    expect(wpAdminExpressionOf(fake)).toBe(
+      '(starts_with(http.request.uri.path, "/wp-admin") or http.request.uri.path eq "/wp-login.php") ' +
+        'and not (http.request.uri.path in {"/wp-admin/admin-ajax.php" "/wp-admin/js/password-strength-meter.js" "/wp-admin/js/password-strength-meter.min.js"}) ' +
+        'and not (ip.geoip.country in {"AU" "US" "GB" "NZ" "FR" "IE" "TH" "ID" "VN" "PH" "IN" "DE" "SG"}) ' +
+        "and not (ip.src in $doubleyoup_wpadmin_allow_ips)",
+    );
+    const untouched = baselineRulesInOrder().filter((rule) => rule.description !== WAF_WPADMIN_GEO_DESCRIPTION);
+    for (const rule of untouched) {
+      expect(fake.customRules?.find((candidate) => candidate.id === rule.id)).toEqual(rule);
+    }
+  });
+
+  it("the agency's list stays out of the ban-list reconcile: a lists sync creates and fills only the platform lists", async () => {
+    const fake = new FakeCloudflare(baselineRulesInOrder()).install();
+    fake.lists = [agencyList()];
+    const result = await actuateWafEdgeSync(validParams({ lists: { block: ["192.0.2.1"], challenge: [] } }), envWithToken());
+    expect(result.ok).toBe(true);
+    expect(fake.listWrites.every((write) => !write.includes("doubleyoup_wpadmin_allow_ips"))).toBe(true);
+    expect(fake.lists.find((list) => list.name === "doubleyoup_wpadmin_allow_ips")).toEqual(agencyList());
+    expect(fake.requests.filter((request) => request.includes("agency-wpadmin-list"))).toEqual([]);
+  });
+
+  it("refuses before ANY rule or list write when the lists read is denied, failed, malformed, incomplete or ambiguous", async () => {
+    const cases: Array<{ setUp: (fake: FakeCloudflare) => void; code: string; detail: RegExp }> = [
+      { setUp: (fake) => (fake.denyListCalls = true), code: "token-scope-missing", detail: /Account Filter Lists Read/ },
+      {
+        setUp: (fake) => (fake.respondInstead = (method, path) => (path.endsWith("/rules/lists") ? jsonResponse({ success: false }, 500) : null)),
+        code: "cloudflare",
+        detail: /HTTP 500/,
+      },
+      {
+        setUp: (fake) =>
+          (fake.respondInstead = (method, path) => (path.endsWith("/rules/lists") ? jsonResponse({ success: true, result: null }) : null)),
+        code: "cloudflare",
+        detail: /unexpected shape/,
+      },
+      {
+        setUp: (fake) =>
+          (fake.respondInstead = (method, path) =>
+            path.endsWith("/rules/lists") ? jsonResponse({ success: true, result: [], result_info: { cursors: { after: "c2" } } }) : null),
+        code: "cloudflare",
+        detail: /only part/,
+      },
+      {
+        setUp: (fake) =>
+          (fake.respondInstead = (method, path) =>
+            path.endsWith("/rules/lists") ? jsonResponse({ success: true, result: [], result_info: { total_count: 1 } }) : null),
+        code: "cloudflare",
+        detail: /only part/,
+      },
+      { setUp: (fake) => (fake.lists = [agencyList("hostname")]), code: "invalid", detail: /is not an IP list/ },
+      { setUp: (fake) => (fake.lists = [agencyList(), { ...agencyList(), id: "second" }]), code: "invalid", detail: /refusing to guess/ },
+    ];
+    for (const testCase of cases) {
+      vi.restoreAllMocks();
+      const fake = new FakeCloudflare(agencyRulesOnly()).install();
+      testCase.setUp(fake);
+      const result = await actuateWafEdgeSync(validParams({ lists: { block: ["192.0.2.1"] } }), envWithToken());
+      expect(result).toMatchObject({ ok: false, code: testCase.code });
+      expect((result as { detail: string }).detail).toMatch(/refusing to change anything/);
+      expect((result as { detail: string }).detail).toMatch(testCase.detail);
+      expect(fake.writes).toEqual([]);
+      expect(fake.listWrites).toEqual([]);
+      expect(fake.requests.filter((request) => request.includes("/items"))).toEqual([]);
+    }
+  });
+});

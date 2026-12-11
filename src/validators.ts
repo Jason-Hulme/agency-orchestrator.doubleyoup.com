@@ -597,6 +597,36 @@ async function probeWafRulesScope(token: string, zoneId: string | undefined): Pr
 }
 
 /**
+ * READ-ONLY probe of the account list scope (agency-orchestrator#176): both WAF write paths look up the
+ * agency's own `doubleyoup_wpadmin_allow_ips` list with GET /accounts/{account_id}/rules/lists, which
+ * needs "Account Filter Lists Read" or "Account Filter Lists Edit"
+ * (https://developers.cloudflare.com/api/resources/rules/subresources/lists/methods/list/). The account is the one the zone
+ * list returned. A 200 proves READ only: it does not prove Edit, which the app's ban lists need
+ * (waf-edge-sync `lists`) and which is exercised on the first such sync. Returns a short status string,
+ * never throws. Without the read, every waf-rule-upsert and waf-edge-sync is refused before any write.
+ */
+async function probeAccountListsScope(token: string, accountId: string | undefined): Promise<string> {
+  if (!accountId) {
+    return "Account IP lists: could not probe (the zone list returned no account id).";
+  }
+  try {
+    const response = await fetch(
+      `https://api.cloudflare.com/client/v4/accounts/${encodeURIComponent(accountId)}/rules/lists`,
+      { headers: { authorization: `Bearer ${token}`, accept: "application/json" } },
+    );
+    if (response.status === 200) {
+      return 'Account IP lists: read access OK (this does not prove "Account Filter Lists Edit", which is exercised on the first ban-list sync).';
+    }
+    if (response.status === 401 || response.status === 403) {
+      return 'Account IP lists: NOT available — add "Account Filter Lists Read" at least (Account → Account Filter Lists → Read; Edit also grants it). Without it every WAF rule write is refused.';
+    }
+    return `Account IP lists: check inconclusive (HTTP ${response.status}).`;
+  } catch (err) {
+    return `Account IP lists: probe could not be sent (${errorMessage(err)}).`;
+  }
+}
+
+/**
  * One READ-ONLY Workers probe: GET `url` with the token and classify the answer. Never throws. A 200 also
  * returns its parsed JSON body (null when it is not JSON), so the scripts list can be read without a second call.
  */
@@ -923,7 +953,7 @@ export async function validateCfDns(env: Env): Promise<ValidationResult> {
     if (response.status === 200) {
       const body = (await response.json().catch(() => null)) as {
         success?: boolean;
-        result?: Array<{ id?: string; name?: string }>;
+        result?: Array<{ id?: string; name?: string; account?: { id?: string } }>;
       } | null;
       if (body?.success && body.result && body.result.length > 0) {
         const zoneName = body.result[0]?.name;
@@ -937,6 +967,9 @@ export async function validateCfDns(env: Env): Promise<ValidationResult> {
         // Edge defense: the same token also drives waf-rule-upsert. Same non-fatal pattern — a
         // missing WAF scope must be visible HERE, not on the first apply against a live zone.
         const wafRulesStatus = await probeWafRulesScope(env.CF_DNS_API_TOKEN, body.result[0]?.id);
+        // agency-orchestrator#176: both WAF write paths read the account's IP lists (metadata only) to
+        // find the agency's wp-admin allow list. Same non-fatal pattern; read access does not prove Edit.
+        const accountListsStatus = await probeAccountListsScope(env.CF_DNS_API_TOKEN, body.result[0]?.account?.id);
         // hub#747 tracking-parameter strip: the same token also drives tracking-param-rule-upsert, whose
         // rules live in two Transform Rules phases. Same non-fatal pattern.
         const transformRulesStatus = await probeTransformRulesScope(env.CF_DNS_API_TOKEN, body.result[0]?.id);
@@ -951,7 +984,7 @@ export async function validateCfDns(env: Env): Promise<ValidationResult> {
         const analytics = await probeAnalyticsScope(env);
         return {
           ok: true,
-          detail: `Cloudflare DNS token valid${zoneName ? ` — can read zone ${zoneName}` : ""}. DNS edit permission is exercised on the first DNS dispatch. ${tunnelStatus} ${cacheRulesStatus} ${wafRulesStatus} ${transformRulesStatus} ${customHostnames.detail} ${workers.detail} ${brandedMedia.detail} ${analytics.detail}`,
+          detail: `Cloudflare DNS token valid${zoneName ? ` — can read zone ${zoneName}` : ""}. DNS edit permission is exercised on the first DNS dispatch. ${tunnelStatus} ${cacheRulesStatus} ${wafRulesStatus} ${accountListsStatus} ${transformRulesStatus} ${customHostnames.detail} ${workers.detail} ${brandedMedia.detail} ${analytics.detail}`,
           customHostnames,
           workersScope: workers.report,
           brandedMedia: brandedMedia.report,

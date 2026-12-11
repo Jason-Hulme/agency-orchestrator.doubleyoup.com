@@ -117,6 +117,7 @@ import {
   wafCustomRuleCapForPlan,
   wafRuleDrifted,
   type WafRule,
+  type WafRuleInput,
 } from "./edge-waf-rule.js";
 import {
   buildEdgeChunkRule,
@@ -175,7 +176,8 @@ import {
 } from "./dispatch-params-cloudrun-pwt.js";
 import { type ServiceAccountKey, GOOGLE_SCOPE_CLOUD_PLATFORM, mintGoogleAccessToken, mintGoogleIdToken } from "./validators.js";
 import { errorMessage, stripTrailingSlash } from "./util.js";
-import { attemptsNote, fetchCloudflareWithRetry } from "./cloudflare-retry.js";
+import { CLOUDFLARE_MAX_ATTEMPTS, attemptsNote, fetchCloudflareWithRetry } from "./cloudflare-retry.js";
+import { WPADMIN_IP_LIST_DENIED_DETAIL, type WpAdminIpListReport, wpAdminIpListStateFromReply } from "./edge-wpadmin-access.js";
 import type { CfTunnelGetResult, GcpDiskSnapshotCreateResult, GcpInstanceRemoveServiceAccountResult } from "./actuate-hub58.js";
 import type { R2MediaBucketsResult, R2MediaStateResult, R2SiteKeyInstallResult, R2SiteKeyRevokeResult } from "./actuate-r2-media.js";
 import type {
@@ -316,6 +318,11 @@ export type WafRuleUpsertResult =
       rules: WafRuleOutcome[];
       otherWafRules: string[];
       managedRuleset: ManagedRulesetStatus;
+      /**
+       * agency-orchestrator#176: whether the wp-admin rule now exempts the agency's IP list. `missing`
+       * means no IP exception is in force. Never the items or their count.
+       */
+      wpAdminIpList: WpAdminIpListReport;
     }
   | {
       ok: false;
@@ -1003,15 +1010,23 @@ export function cloudflareHeaders(token: string): Record<string, string> {
 export async function resolveAccountId(
   token: string,
   unauthorizedHint?: string,
+  options: { retryTransient?: boolean } = {},
 ): Promise<{ id: string } | { error: string }> {
-  let response: Response;
-  try {
-    response = await fetch(`${CF_API}/accounts?per_page=1`, {
-      headers: { authorization: `Bearer ${token}`, accept: "application/json" },
-    });
-  } catch (err) {
-    return { error: `could not reach Cloudflare to resolve account: ${errorMessage(err)}` };
+  // agency-orchestrator#172: only the media store path opts into the bounded retry (cloudflare-retry.ts). The
+  // other callers (tunnel, hub58, p47, host) keep one call, exactly as before.
+  let maxAttempts = 1;
+  if (options.retryTransient === true) {
+    maxAttempts = CLOUDFLARE_MAX_ATTEMPTS;
   }
+  const outcome = await fetchCloudflareWithRetry(
+    `${CF_API}/accounts?per_page=1`,
+    { headers: { authorization: `Bearer ${token}`, accept: "application/json" } },
+    { maxAttempts },
+  );
+  if (outcome.kind === "network-error") {
+    return { error: `could not reach Cloudflare to resolve account: ${errorMessage(outcome.error)}${attemptsNote(outcome)}` };
+  }
+  const response = outcome.response;
 
   if (response.status === 401 || response.status === 403) {
     return {
@@ -1026,7 +1041,7 @@ export async function resolveAccountId(
     | null;
   const id = body?.success && body.result && body.result.length > 0 ? body.result[0]?.id : undefined;
   if (!id) {
-    return { error: `could not resolve the token's account (HTTP ${response.status})` };
+    return { error: `could not resolve the token's account (HTTP ${response.status}${attemptsNote(outcome)})` };
   }
   return { id };
 }
@@ -3043,24 +3058,42 @@ export async function actuateWafRuleUpsert(params: WafRuleUpsertParams, env: Env
     return wafFailure(zoneName, "CF_DNS_API_TOKEN is not configured on this Worker.");
   }
 
-  const built = buildEdgeWafRules({
+  const ruleInput: WafRuleInput = {
     zone: zoneName,
     enabled: params.enabled,
     excludedHosts: params.excludedHosts,
     agentHosts: params.agentHosts,
     frontendGeoExemptions: params.frontendGeoExemptions,
-  });
-  if (!built.ok) {
-    return wafFailure(zoneName, built.reason);
+    wpAdminCountryAdditions: params.wpAdminCountryAdditions,
+  };
+  // A first, pure build before any call, so an input that is too long already WITHOUT the IP-list
+  // clause is refused without touching Cloudflare.
+  const builtWithoutList = buildEdgeWafRules(ruleInput);
+  if (!builtWithoutList.ok) {
+    return wafFailure(zoneName, builtWithoutList.reason);
   }
-  // Strictest first; see edge-waf-rule.ts ("ORDER IS THE POLICY").
-  const desiredRules = edgeWafRulesInOrder(built.rules);
 
   // Fail closed unless the agency's own token can see EXACTLY this zone.
   const zone = await resolveZoneId(token, zoneName);
   if ("error" in zone) {
     return wafFailure(zoneName, zone.error);
   }
+
+  // agency-orchestrator#176: the agency's wp-admin IP list, a metadata read on the zone's account.
+  // Every outcome but "present" or "proven absent" refuses here, before any rule write.
+  if (zone.accountId === null) {
+    return wafFailure(zoneName, `Cloudflare did not return the account of zone ${zoneName}, so its IP lists cannot be found.`);
+  }
+  const wpAdminIpList = await discoverWpAdminIpList(token, zone.accountId, undefined);
+  if (!wpAdminIpList.ok) {
+    return wafFailure(zoneName, `refusing to change anything: ${wpAdminIpList.detail}`);
+  }
+  const built = buildEdgeWafRules({ ...ruleInput, wpAdminIpListReferenced: wpAdminIpList.report.state === "referenced" });
+  if (!built.ok) {
+    return wafFailure(zoneName, built.reason);
+  }
+  // Strictest first; see edge-waf-rule.ts ("ORDER IS THE POLICY").
+  const desiredRules = edgeWafRulesInOrder(built.rules);
   const zonePath = `${CF_API}/zones/${encodeURIComponent(zone.id)}`;
   const plan = zone.planLegacyId ?? "unknown";
   const ruleCap = wafCustomRuleCapForPlan(zone.planLegacyId);
@@ -3161,6 +3194,7 @@ export async function actuateWafRuleUpsert(params: WafRuleUpsertParams, env: Env
     rules: applied,
     otherWafRules,
     managedRuleset,
+    wpAdminIpList: wpAdminIpList.report,
   };
 }
 
@@ -3290,6 +3324,11 @@ interface WafEdgeSyncApplied {
   ownInfraSkipRule: OwnInfraSkipRuleState;
   /** agency-orchestrator#132: the app-owned IP lists. Present only when the job carried `lists`. */
   lists?: WafEdgeSyncListsReport;
+  /**
+   * agency-orchestrator#176: whether the wp-admin rule exempts the agency's own IP list. `missing`
+   * means no IP exception is in force. Never the items or their count.
+   */
+  wpAdminIpList: WpAdminIpListReport;
 }
 
 /**
@@ -3719,6 +3758,46 @@ function edgeListReadRefusal(zoneName: string, failure: EdgeListCallFailure, ste
   return wafEdgeSyncRefusal(zoneName, "cloudflare", `could not ${step}: ${failure.error}`);
 }
 
+// ── the agency's wp-admin IP list (agency-orchestrator#176) ─────────────────────────────
+// Both WAF write paths ask ONE question before they build the wp-admin rule: does the zone's account
+// hold the list `doubleyoup_wpadmin_allow_ips`? One metadata read (GET /accounts/{id}/rules/lists),
+// never the items endpoint, never a write. The agency owns the list and its items; the platform ban
+// lists above never include it (their names and description marker differ).
+
+/** The outcome of the discovery read. `denied`: 401/403. `misconfigured`: a name match that is unusable. */
+type WpAdminIpListDiscovery =
+  | { ok: true; report: WpAdminIpListReport }
+  | { ok: false; detail: string; denied?: true; misconfigured?: true };
+
+async function discoverWpAdminIpList(token: string, accountId: string, signal: AbortSignal | undefined): Promise<WpAdminIpListDiscovery> {
+  const listsUrl = `${CF_API}/accounts/${encodeURIComponent(accountId)}/rules/lists`;
+  let response: Response;
+  try {
+    response = await fetch(listsUrl, withOptionalSignal({ method: "GET", headers: cloudflareHeaders(token) }, signal));
+  } catch (err) {
+    return { ok: false, detail: `could not reach Cloudflare to read the account's IP lists: ${errorMessage(err)}` };
+  }
+  if (response.status === 401 || response.status === 403) {
+    await response.text().catch(() => "");
+    return { ok: false, detail: WPADMIN_IP_LIST_DENIED_DETAIL, denied: true };
+  }
+  const envelope = (await response.json().catch(() => null)) as CloudflareEnvelope | null;
+  if (!response.ok || envelope?.success !== true) {
+    return {
+      ok: false,
+      detail: `the account's IP lists read failed with HTTP ${response.status}${cloudflareErrorMessage(envelope)}.`,
+    };
+  }
+  const state = wpAdminIpListStateFromReply(envelope);
+  if (!state.ok) {
+    if (state.misconfigured === true) {
+      return { ok: false, detail: state.reason, misconfigured: true };
+    }
+    return { ok: false, detail: state.reason };
+  }
+  return { ok: true, report: state.report };
+}
+
 /** The `operation_id` of a list-items write, or "" when the reply does not carry one. */
 function edgeListOperationId(result: unknown): string {
   if (typeof result !== "object" || result === null) {
@@ -3948,14 +4027,42 @@ async function syncCustomRules(
 ): Promise<WafEdgeSyncCustomOutcome> {
   const zoneName = params.zone;
 
-  // 1. Build everything (pure), so an over-long rule is refused before any write.
-  const builtBaseline = buildEdgeWafRules({
+  // 1. Build everything, so an over-long rule is refused before any write.
+  const baselineInput: WafRuleInput = {
     zone: zoneName,
     enabled: params.baseline.enabled,
     excludedHosts: params.baseline.excludedHosts,
     agentHosts: params.baseline.agentHosts,
     frontendGeoExemptions: params.baseline.frontendGeoExemptions,
-  });
+    wpAdminCountryAdditions: params.baseline.wpAdminCountryAdditions,
+  };
+  // A first, pure build before any call: an input too long already WITHOUT the IP-list clause is
+  // refused without spending a subrequest.
+  const builtWithoutList = buildEdgeWafRules(baselineInput);
+  if (!builtWithoutList.ok) {
+    return wafEdgeSyncRefusal(zoneName, "invalid", builtWithoutList.reason);
+  }
+  // agency-orchestrator#176: the agency's wp-admin IP list, one metadata read on the zone's account
+  // through the run's budget. Every outcome but "present" or "proven absent" refuses here, before any
+  // rule write.
+  if (accountId === null) {
+    return wafEdgeSyncRefusal(zoneName, "cloudflare", `Cloudflare did not return the account of zone ${zoneName}, so its IP lists cannot be found.`);
+  }
+  const wpAdminListPermit = budget.beginCall();
+  if (!wpAdminListPermit.ok) {
+    return edgeSyncStopped(zoneName, wpAdminListPermit.reason, "read the account's IP lists", { created: [], patched: [], deleted: [] });
+  }
+  const wpAdminIpList = await discoverWpAdminIpList(token, accountId, wpAdminListPermit.signal);
+  if (!wpAdminIpList.ok) {
+    let refusalCode: WafEdgeSyncRefusalCode = "cloudflare";
+    if (wpAdminIpList.denied === true) {
+      refusalCode = "token-scope-missing";
+    } else if (wpAdminIpList.misconfigured === true) {
+      refusalCode = "invalid";
+    }
+    return wafEdgeSyncRefusal(zoneName, refusalCode, `refusing to change anything: ${wpAdminIpList.detail}`);
+  }
+  const builtBaseline = buildEdgeWafRules({ ...baselineInput, wpAdminIpListReferenced: wpAdminIpList.report.state === "referenced" });
   if (!builtBaseline.ok) {
     return wafEdgeSyncRefusal(zoneName, "invalid", builtBaseline.reason);
   }
@@ -4717,6 +4824,7 @@ async function syncCustomRules(
     botGuard: true,
     ownInfraSkipRule: ownInfraSkipRule.state,
     ...(params.lists !== undefined ? { lists: listsReport } : {}),
+    wpAdminIpList: wpAdminIpList.report,
   };
 }
 

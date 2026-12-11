@@ -5,8 +5,9 @@
 // Storage: Edit". Cloudflare derives S3 credentials from any API token: the access key id is the token's id and the
 // secret access key is the SHA-256 (hex) of the token value (developers.cloudflare.com/r2/api/tokens). So the
 // Worker signs S3 requests with that token and needs no new secret. The token id comes from
-// GET /accounts/{id}/tokens/verify. Account id and token id are cached for the life of the isolate: one Cloudflare
-// API read per isolate, not per request.
+// GET /accounts/{id}/tokens/verify. The account id is R2_EXPECTED_ACCOUNT_ID when it is set, else GET /accounts.
+// Account id and token id are cached for the life of the isolate: at most two Cloudflare API reads per isolate, not
+// per request.
 //
 // THE TRASH MOVE (moveToTrash). Copy the live object to `trash/<UTC yyyy-mm-dd>/<key>` with
 // x-amz-metadata-directive: COPY (the content type, cache control and custom metadata travel with it), then the
@@ -28,9 +29,11 @@ import { CF_API, cloudflareErrorMessage, resolveAccountId, type CloudflareEnvelo
 import { encodeS3KeyPath, awsUriEncodeComponent, signS3Request } from "./sigv4.js";
 import { MEDIA_TRASH_PREFIX } from "./dispatch-params-media.js";
 import { errorMessage, extractXmlTag } from "./util.js";
+import { attemptsNote, fetchCloudflareWithRetry } from "./cloudflare-retry.js";
 
 const R2_REGION = "auto";
 const S3_ERROR_BODY_MAX_CHARS = 2000;
+const CLOUDFLARE_ACCOUNT_ID_PATTERN = /^[0-9a-f]{32}$/;
 const TOKEN_UNAUTHORIZED_HINT =
   "Cloudflare denied the request: R2_PROVISION_API_TOKEN must be an ACCOUNT-owned token with Workers R2 Storage: Edit.";
 
@@ -68,22 +71,43 @@ async function sha256Hex(text: string): Promise<string> {
   return hex;
 }
 
-async function readTokenId(accountId: string, apiToken: string): Promise<{ id: string } | { error: string }> {
-  let response: Response;
-  try {
-    response = await fetch(`${CF_API}/accounts/${encodeURIComponent(accountId)}/tokens/verify`, {
-      headers: { authorization: `Bearer ${apiToken}`, accept: "application/json" },
-    });
-  } catch (err) {
-    return { error: `could not reach Cloudflare to verify R2_PROVISION_API_TOKEN: ${errorMessage(err)}` };
+// agency-orchestrator#172: the two identity reads retry a Cloudflare 5xx, a 429 and a network error with the bounded
+// retry of cloudflare-retry.ts (3 attempts, waits of 0.5 s and 1.5 s, a Retry-After cut to 2 s). A 401 or 403 is an
+// answer and is never retried. Worst case about 4 s of waiting per read, 8 s for both: well inside one op call.
+// A cold isolate used to fail a media-backup-read-credential mint on one Cloudflare 500.
+
+async function readTokenId(
+  accountId: string,
+  apiToken: string,
+  accountIsPinned: boolean,
+): Promise<{ id: string } | { error: string }> {
+  const outcome = await fetchCloudflareWithRetry(`${CF_API}/accounts/${encodeURIComponent(accountId)}/tokens/verify`, {
+    headers: { authorization: `Bearer ${apiToken}`, accept: "application/json" },
+  });
+  if (outcome.kind === "network-error") {
+    return { error: `could not reach Cloudflare to verify R2_PROVISION_API_TOKEN: ${errorMessage(outcome.error)}${attemptsNote(outcome)}` };
+  }
+  const response = outcome.response;
+  const envelope = (await response.json().catch(() => null)) as CloudflareEnvelope | null;
+  // A 429 is a rate limit, not a refusal of the token: it falls through to the generic failure below.
+  const verifyRefusedTheToken = response.status >= 400 && response.status <= 499 && response.status !== 429;
+  if (accountIsPinned && verifyRefusedTheToken) {
+    // The account id came from R2_EXPECTED_ACCOUNT_ID, not from the token. Cloudflare verifies an account-owned token
+    // only under its own account, so a 4xx here is how a token of another account is refused.
+    return {
+      error:
+        `R2_PROVISION_API_TOKEN could not be verified under R2_EXPECTED_ACCOUNT_ID (HTTP ${response.status}${cloudflareErrorMessage(envelope)}): ` +
+        "it must be an ACCOUNT-owned token of that account with Workers R2 Storage: Edit. Refusing.",
+    };
   }
   if (response.status === 401 || response.status === 403) {
     return { error: TOKEN_UNAUTHORIZED_HINT };
   }
-  const envelope = (await response.json().catch(() => null)) as CloudflareEnvelope | null;
   const result = (envelope?.result ?? null) as { id?: unknown; status?: unknown } | null;
   if (response.status !== 200 || !envelope?.success || !result || typeof result.id !== "string" || result.id === "") {
-    return { error: `verifying R2_PROVISION_API_TOKEN failed with HTTP ${response.status}${cloudflareErrorMessage(envelope)}` };
+    return {
+      error: `verifying R2_PROVISION_API_TOKEN failed with HTTP ${response.status}${cloudflareErrorMessage(envelope)}${attemptsNote(outcome)}`,
+    };
   }
   if (result.status !== undefined && result.status !== "active") {
     return { error: "R2_PROVISION_API_TOKEN is not active." };
@@ -92,27 +116,45 @@ async function readTokenId(accountId: string, apiToken: string): Promise<{ id: s
 }
 
 /**
+ * The account id of the media store. When R2_EXPECTED_ACCOUNT_ID is set it IS the account (agency-orchestrator#172):
+ * no GET /accounts call, one Cloudflare call less per cold isolate. readTokenId then verifies the token under that
+ * account, which refuses a token of any other account. When it is not set, the token's own account is resolved.
+ */
+async function mediaStoreAccountId(apiToken: string, expectedAccountId: string): Promise<{ id: string; pinned: boolean } | { error: string }> {
+  if (expectedAccountId !== "") {
+    // The value becomes a host name (the S3 endpoint), so it must have the shape of a Cloudflare account id.
+    if (!CLOUDFLARE_ACCOUNT_ID_PATTERN.test(expectedAccountId)) {
+      return { error: "R2_EXPECTED_ACCOUNT_ID is not a Cloudflare account id (32 hex characters): refusing." };
+    }
+    return { id: expectedAccountId, pinned: true };
+  }
+  const account = await resolveAccountId(apiToken, TOKEN_UNAUTHORIZED_HINT, { retryTransient: true });
+  if ("error" in account) {
+    return account;
+  }
+  return { id: account.id, pinned: false };
+}
+
+/**
  * The Worker's R2 identity: account, S3 endpoint and S3 credentials derived from R2_PROVISION_API_TOKEN. When
- * R2_EXPECTED_ACCOUNT_ID is set, a token of any other account is refused (the same rule as the hub#43 ops).
+ * R2_EXPECTED_ACCOUNT_ID is set, it is the account, and a token of any other account is refused (the same rule as
+ * the hub#43 ops).
  */
 export async function mediaStoreIdentity(env: Env): Promise<MediaStoreIdentity | { error: string }> {
   const apiToken = env.R2_PROVISION_API_TOKEN;
   if (!apiToken) {
     return { error: "R2_PROVISION_API_TOKEN is not configured on this Worker." };
   }
-  const expectedAccountId = (env.R2_EXPECTED_ACCOUNT_ID ?? "").toLowerCase();
+  const expectedAccountId = (env.R2_EXPECTED_ACCOUNT_ID ?? "").trim().toLowerCase();
   if (cachedIdentity !== null && cachedIdentity.apiToken === apiToken && cachedIdentity.expectedAccountId === expectedAccountId) {
     return cachedIdentity.identity;
   }
 
-  const account = await resolveAccountId(apiToken, TOKEN_UNAUTHORIZED_HINT);
+  const account = await mediaStoreAccountId(apiToken, expectedAccountId);
   if ("error" in account) {
     return account;
   }
-  if (expectedAccountId !== "" && expectedAccountId !== account.id.toLowerCase()) {
-    return { error: "R2_PROVISION_API_TOKEN belongs to a different Cloudflare account than R2_EXPECTED_ACCOUNT_ID: refusing." };
-  }
-  const tokenId = await readTokenId(account.id, apiToken);
+  const tokenId = await readTokenId(account.id, apiToken, account.pinned);
   if ("error" in tokenId) {
     return tokenId;
   }
