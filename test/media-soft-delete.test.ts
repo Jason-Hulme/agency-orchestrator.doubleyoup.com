@@ -226,6 +226,10 @@ class FakeCloud {
     if (url === `${CF}/accounts/${ACCOUNT_ID}/tokens/verify`) {
       return this.cfJson({ success: true, result: { id: R2_TOKEN_ID, status: "active" } });
     }
+    if (/^https:\/\/api\.cloudflare\.com\/client\/v4\/accounts\/[^/]+\/tokens\/verify$/.test(url)) {
+      // Cloudflare verifies an account-owned token only under its own account.
+      return this.cfJson({ success: false, errors: [{ code: 1000, message: "Invalid API Token" }] }, 401);
+    }
     const bucketApi = `${CF}/accounts/${ACCOUNT_ID}/r2/buckets/${BUCKET}/`;
     if (method === "GET" && url === `${bucketApi}domains/custom`) {
       return this.cfJson({ success: true, result: this.customDomainsResult });

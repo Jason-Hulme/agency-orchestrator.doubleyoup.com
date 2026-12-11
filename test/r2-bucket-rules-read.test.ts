@@ -56,6 +56,10 @@ class FakeCloudflare {
     if (url === `${CF}/accounts/${ACCOUNT_ID}/tokens/verify`) {
       return this.toResponse(envelope({ id: R2_TOKEN_ID, status: "active" }));
     }
+    if (/^https:\/\/api\.cloudflare\.com\/client\/v4\/accounts\/[^/]+\/tokens\/verify$/.test(url)) {
+      // Cloudflare verifies an account-owned token only under its own account.
+      return this.toResponse({ status: 401, body: { success: false, errors: [{ code: 1000, message: "Invalid API Token" }] } });
+    }
     if (url === BUCKET_API) {
       return this.toResponse(this.bucketReply);
     }
@@ -164,8 +168,8 @@ describe("r2-bucket-rules-read actuation", () => {
   it("every Cloudflare request is a GET, to the pinned account and the named bucket", async () => {
     const fake = new FakeCloudflare().install();
     await readR2BucketRules({ bucket: BUCKET }, env());
+    // R2_EXPECTED_ACCOUNT_ID is set, so no GET /accounts (agency-orchestrator#172).
     expect(fake.calls).toEqual([
-      { method: "GET", url: `${CF}/accounts?per_page=1` },
       { method: "GET", url: `${CF}/accounts/${ACCOUNT_ID}/tokens/verify` },
       { method: "GET", url: BUCKET_API },
       { method: "GET", url: `${BUCKET_API}/lock` },
