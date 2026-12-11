@@ -89,6 +89,7 @@
 // quoted Rules-language string (escapeRulesString is defense in depth).
 
 import { jsonValuesEqual } from "./edge-cache-rule.js";
+import { WPADMIN_ALLOW_IP_LIST_NAME } from "./edge-wpadmin-access.js";
 
 /** The stable identity of the uniform country-BLOCK rule. */
 export const WAF_COUNTRY_BLOCK_DESCRIPTION = "doubleyoup-country-block";
@@ -240,6 +241,16 @@ export interface WafRuleInput {
    * the front-end rule is byte-identical to the text before hub#598.
    */
   frontendGeoExemptions?: readonly WafFrontendGeoExemption[];
+  /**
+   * agency-orchestrator#176: validated wp-admin country additions (sorted, unique, known ISO codes).
+   * They extend ONLY the wp-admin geo allow-list. Absent or empty => the rule text is unchanged.
+   */
+  wpAdminCountryAdditions?: readonly string[];
+  /**
+   * agency-orchestrator#176: true when the agency's account list `doubleyoup_wpadmin_allow_ips`
+   * exists, so the wp-admin geo rule exempts its IPs. Absent or false => no list clause.
+   */
+  wpAdminIpListReferenced?: boolean;
 }
 
 /**
@@ -348,16 +359,37 @@ export function wafCountryBlockExpression(codes: readonly string[]): string | nu
  * path-less `--url`, an import rsyncs only `wp-content/` into that docroot, and a multisite dump is
  * refused outright.
  */
-export function wafWpAdminGeoExpression(codes: readonly string[]): string | null {
+export function wafWpAdminGeoExpression(codes: readonly string[], ipListReferenced = false): string | null {
   const normalized = normalizeWafCountryCodes(codes);
   if (normalized.length === 0) {
     return null;
   }
-  return (
+  let expression =
     `(starts_with(http.request.uri.path, "/wp-admin") or http.request.uri.path eq "/wp-login.php") ` +
     `and ${wpAdminExemptPathsClause()} ` +
-    `and not (${countrySetExpression(normalized)})`
-  );
+    `and not (${countrySetExpression(normalized)})`;
+  // agency-orchestrator#176: the agency's own IP list, only when the account holds it (Cloudflare
+  // refuses a rule that names a list that does not exist).
+  if (ipListReferenced) {
+    expression += ` and not (ip.src in $${WPADMIN_ALLOW_IP_LIST_NAME})`;
+  }
+  return expression;
+}
+
+/**
+ * The wp-admin allow-list (agency-orchestrator#176): the baseline countries in their own order, then
+ * each addition the baseline does not already hold, in the additions' (sorted) order. With no
+ * additions this is the baseline itself, so the rule text stays byte-identical.
+ */
+export function wpAdminAllowCountries(baselineCountries: readonly string[], additions: readonly string[]): string[] {
+  const countries = [...baselineCountries];
+  for (const addition of additions) {
+    if (countries.includes(addition)) {
+      continue;
+    }
+    countries.push(addition);
+  }
+  return countries;
 }
 
 /**
@@ -443,7 +475,9 @@ export function buildEdgeWafRules(input: WafRuleInput): WafRulesVerdict {
     return { ok: false, reason: "the country-block list resolved to an empty set" };
   }
   const allowCountries = normalizeWafCountryCodes(WAF_ALLOW_COUNTRIES);
-  const wpAdminGeoExpression = wafWpAdminGeoExpression(allowCountries);
+  // The additions and the IP list reach the wp-admin rule ONLY; the front-end rule keeps `allowCountries`.
+  const wpAdminCountries = wpAdminAllowCountries(allowCountries, input.wpAdminCountryAdditions ?? []);
+  const wpAdminGeoExpression = wafWpAdminGeoExpression(wpAdminCountries, input.wpAdminIpListReferenced === true);
   if (wpAdminGeoExpression === null) {
     return { ok: false, reason: "the allow-list resolved to an empty set" };
   }

@@ -2009,6 +2009,92 @@ describe("per-op params validation (Worker side — twin of the app's rules)", (
     expect(disabled.frontendGeo.expression).toBe(EXPECTED_FRONTEND_GEO_EXPRESSION);
   });
 
+  it("waf-rule-upsert: wpAdminCountryAdditions — absent and [] mean none; a valid list rides along fresh (agency-orchestrator#176)", () => {
+    expect(validateWafRuleUpsertParams(WAF_RULE_PARAMS)).toEqual({ ok: true, params: WAF_RULE_PARAMS });
+    expect(validateWafRuleUpsertParams({ ...WAF_RULE_PARAMS, wpAdminCountryAdditions: [] })).toEqual({ ok: true, params: WAF_RULE_PARAMS });
+    const additions = ["DE", "JP", "SG"];
+    const verdict = validateWafRuleUpsertParams({ ...WAF_RULE_PARAMS, wpAdminCountryAdditions: additions });
+    expect(verdict).toEqual({ ok: true, params: { ...WAF_RULE_PARAMS, wpAdminCountryAdditions: ["DE", "JP", "SG"] } });
+    if (!verdict.ok) throw new Error(verdict.reason);
+    expect(verdict.params.wpAdminCountryAdditions).not.toBe(additions);
+    // Twenty known codes are the ceiling.
+    const twenty = ["AD", "AE", "AF", "AG", "AI", "AL", "AM", "AO", "AQ", "AR", "AS", "AT", "AW", "AX", "AZ", "BA", "BB", "BD", "BE", "BF"];
+    expect(validateWafRuleUpsertParams({ ...WAF_RULE_PARAMS, wpAdminCountryAdditions: twenty }).ok).toBe(true);
+  });
+
+  it("waf-rule-upsert: wpAdminCountryAdditions refuses unknown, lower-case, duplicate, unsorted, over-20, RU/CN/KP and non-arrays", () => {
+    const bad = (wpAdminCountryAdditions: unknown) => validateWafRuleUpsertParams({ ...WAF_RULE_PARAMS, wpAdminCountryAdditions });
+    const twentyOne = ["AD", "AE", "AF", "AG", "AI", "AL", "AM", "AO", "AQ", "AR", "AS", "AT", "AW", "AX", "AZ", "BA", "BB", "BD", "BE", "BF", "BG"];
+    for (const value of [
+      ["ZZ"],
+      ["XK"],
+      ["T1"],
+      ["de"],
+      [" DE"],
+      ["DE", "DE"],
+      ["JP", "DE"],
+      twentyOne,
+      ["RU"],
+      ["CN"],
+      ["KP"],
+      ["DE", "RU"],
+      "DE",
+      null,
+      { DE: true },
+      [1],
+      ["ip.src in {1.2.3.4}"],
+    ]) {
+      expect(bad(value).ok, JSON.stringify(value)).toBe(false);
+    }
+    expect(bad(["CN"])).toEqual({
+      ok: false,
+      reason: 'wpAdminCountryAdditions[0] "CN" is blocked outright by the baseline and cannot be added to the wp-admin allow-list',
+    });
+  });
+
+  it("waf-rule-upsert: wp-admin additions and the IP list change ONLY the wp-admin rule — pinned texts for the orchestrator twin (agency-orchestrator#176)", () => {
+    const baseline = builtWafRules();
+    // No additions and no list: byte-identical to the text before #176.
+    expect(builtWafRules({ ...WAF_BUILD_INPUT, wpAdminCountryAdditions: [], wpAdminIpListReferenced: false })).toEqual(baseline);
+    expect(baseline.wpAdminGeo.expression).toBe(EXPECTED_WPADMIN_GEO_EXPRESSION);
+
+    // Additions: the baseline order is kept, then the sorted additions the baseline does not hold.
+    const withAdditions = builtWafRules({ ...WAF_BUILD_INPUT, wpAdminCountryAdditions: ["DE", "IN", "JP"] });
+    expect(withAdditions.wpAdminGeo.expression).toBe(
+      '(starts_with(http.request.uri.path, "/wp-admin") or http.request.uri.path eq "/wp-login.php") ' +
+        'and not (http.request.uri.path in {"/wp-admin/admin-ajax.php" "/wp-admin/js/password-strength-meter.js" "/wp-admin/js/password-strength-meter.min.js"}) ' +
+        'and not (ip.geoip.country in {"AU" "US" "GB" "NZ" "FR" "IE" "TH" "ID" "VN" "PH" "IN" "DE" "JP"})',
+    );
+
+    // The list alone: exactly one clause appended.
+    const withList = builtWafRules({ ...WAF_BUILD_INPUT, wpAdminIpListReferenced: true });
+    expect(withList.wpAdminGeo.expression).toBe(`${EXPECTED_WPADMIN_GEO_EXPRESSION} and not (ip.src in $doubleyoup_wpadmin_allow_ips)`);
+
+    // Both together.
+    const withBoth = builtWafRules({ ...WAF_BUILD_INPUT, wpAdminCountryAdditions: ["DE"], wpAdminIpListReferenced: true });
+    expect(withBoth.wpAdminGeo.expression).toBe(
+      '(starts_with(http.request.uri.path, "/wp-admin") or http.request.uri.path eq "/wp-login.php") ' +
+        'and not (http.request.uri.path in {"/wp-admin/admin-ajax.php" "/wp-admin/js/password-strength-meter.js" "/wp-admin/js/password-strength-meter.min.js"}) ' +
+        'and not (ip.geoip.country in {"AU" "US" "GB" "NZ" "FR" "IE" "TH" "ID" "VN" "PH" "IN" "DE"}) ' +
+        "and not (ip.src in $doubleyoup_wpadmin_allow_ips)",
+    );
+
+    // Every other rule, the action and the enabled flag stay exactly as the baseline builds them.
+    for (const changed of [withAdditions, withList, withBoth]) {
+      expect(changed.countryBlock).toEqual(baseline.countryBlock);
+      expect(changed.loginGate).toEqual(baseline.loginGate);
+      expect(changed.frontendGeo).toEqual(baseline.frontendGeo);
+      expect(changed.execSkip).toEqual(baseline.execSkip);
+      expect(changed.wpAdminGeo.action).toBe("block");
+      expect(changed.wpAdminGeo.enabled).toBe(true);
+      expect(changed.wpAdminGeo.description).toBe(WAF_WPADMIN_GEO_DESCRIPTION);
+    }
+    // A rollback keeps the additions and the list but switches the rule off, like the others.
+    const rolledBack = builtWafRules({ ...WAF_BUILD_INPUT, enabled: false, wpAdminCountryAdditions: ["DE"], wpAdminIpListReferenced: true });
+    expect(rolledBack.wpAdminGeo.expression).toBe(withBoth.wpAdminGeo.expression);
+    expect(rolledBack.wpAdminGeo.enabled).toBe(false);
+  });
+
   it("waf-rule-upsert: the expression helpers normalize codes and REFUSE an empty set", () => {
     expect(wafCountryBlockExpression(["RU", "CN", "KP"])).toBe(EXPECTED_COUNTRY_BLOCK_EXPRESSION);
     expect(wafCountryBlockExpression([" ru ", "cn", "RU", "kp"])).toBe(EXPECTED_COUNTRY_BLOCK_EXPRESSION);
@@ -6745,6 +6831,10 @@ describe("POST /actuate route", () => {
     refuseWriteFor?: string;
     /** Makes every write to the MANAGED phase fail. */
     refuseManagedWrite?: boolean;
+    /** The account's IP-lists read (agency-orchestrator#176). Default: 200 with no list, i.e. "missing". */
+    ipListsReply?: { status: number; body: unknown };
+    /** The zone object carries no account at all. */
+    noAccount?: boolean;
   }
 
   /**
@@ -6770,8 +6860,13 @@ describe("POST /actuate route", () => {
       if (parsed.pathname === "/client/v4/zones" && method === "GET") {
         expect(parsed.searchParams.get("name")).toBe(zoneName);
         const zone: Record<string, unknown> = { id: "zone-1", name: zoneName };
+        if (options.noAccount !== true) zone.account = { id: "acct-1" };
         if (plan !== null) zone.plan = { id: "plan-id", name: `${plan} plan`, legacy_id: plan };
         return jsonResponse({ success: true, result: [zone] });
+      }
+      if (parsed.pathname === "/client/v4/accounts/acct-1/rules/lists" && method === "GET") {
+        const reply = options.ipListsReply ?? { status: 200, body: { success: true, result: [] } };
+        return jsonResponse(reply.body, reply.status);
       }
       if (parsed.pathname === "/client/v4/zones/zone-1/rulesets/phases/http_request_firewall_custom/entrypoint" && method === "GET") {
         if (options.denyStatus !== undefined) {
@@ -6861,6 +6956,7 @@ describe("POST /actuate route", () => {
       ],
       otherWafRules: [],
       managedRuleset: "deployed",
+      wpAdminIpList: { name: "doubleyoup_wpadmin_allow_ips", state: "missing" },
     });
     const writes = calls.filter((call) => call.method !== "GET");
     expect(writes).toHaveLength(6);
@@ -6976,6 +7072,7 @@ describe("POST /actuate route", () => {
       otherWafRules: [],
       // syd's live execute rule was added by hand, without our description: another owner's, left alone.
       managedRuleset: "already-deployed",
+      wpAdminIpList: { name: "doubleyoup_wpadmin_allow_ips", state: "missing" },
     });
     const writes = calls.filter((call) => call.method !== "GET");
     expect(writes.map((call) => `${call.method} ${call.path}`)).toEqual([
@@ -7214,6 +7311,164 @@ describe("POST /actuate route", () => {
     expect(body.detail).toMatch(/doubleyoup-wpadmin-geo/);
     expect(body.wafRulesApplied).toBeUndefined();
     expect(calls.every((call) => call.method === "GET")).toBe(true);
+  });
+
+  it("waf-rule-upsert: the agency's wp-admin IP list — present (even empty) is referenced, absent is missing, never its items (agency-orchestrator#176)", async () => {
+    vi.setSystemTime(new Date(FREEZE_MS));
+    const [countryBlock, wpAdminGeo, loginGate, frontendGeo, execSkip] = expectedWafRules();
+    const existing = [
+      { ...countryBlock, id: "rule-country" },
+      { ...wpAdminGeo, id: "rule-wpadmin" },
+      { ...loginGate, id: "rule-login" },
+      { ...frontendGeo, id: "rule-frontend" },
+      { ...execSkip, id: "rule-exec" },
+    ];
+    const foreignList = { id: "list-other", name: "doubleyoup_ban_edge_block", kind: "ip", num_items: 3 };
+    // The list's own metadata says it is EMPTY: an empty-but-present list is still referenced.
+    const agencyList = { id: "list-agency", name: "doubleyoup_wpadmin_allow_ips", kind: "ip", num_items: 0 };
+    const cases = [
+      { lists: [foreignList, agencyList], state: "referenced", clause: true },
+      { lists: [foreignList], state: "missing", clause: false },
+      { lists: [], state: "missing", clause: false },
+    ] as const;
+    for (const testCase of cases) {
+      vi.restoreAllMocks();
+      vi.setSystemTime(new Date(FREEZE_MS));
+      const job = wafRuleJob({
+        params: JSON.stringify({ ...WAF_RULE_PARAMS, includeManagedRuleset: false, wpAdminCountryAdditions: ["DE"] }),
+      });
+      const signature = await signAsApp(job, privateKey);
+      const calls = mockWafRuleApi(existing, {
+        ipListsReply: { status: 200, body: { success: true, result: testCase.lists, result_info: { total_count: testCase.lists.length } } },
+      });
+
+      const response = await worker.fetch(actuateRequest({ job, signature }), envWith());
+      expect(response.status).toBe(200);
+      const body = (await response.json()) as Record<string, unknown>;
+      expect(body.ok).toBe(true);
+      expect(body.wpAdminIpList).toEqual({ name: "doubleyoup_wpadmin_allow_ips", state: testCase.state });
+      // The result never carries the list's items or a count.
+      expect(JSON.stringify(body)).not.toMatch(/num_items|items/);
+      const writes = calls.filter((call) => call.method !== "GET");
+      // Only the wp-admin rule changes.
+      expect(writes.map((call) => `${call.method} ${call.path}`)).toEqual(["PATCH /client/v4/zones/zone-1/rulesets/rs-1/rules/rule-wpadmin"]);
+      let expectedExpression = EXPECTED_WPADMIN_GEO_EXPRESSION.replace('"PH" "IN"})', '"PH" "IN" "DE"})');
+      if (testCase.clause) expectedExpression += " and not (ip.src in $doubleyoup_wpadmin_allow_ips)";
+      expect(writes[0]?.body?.expression).toBe(expectedExpression);
+      // ONE metadata read of the zone's account lists; never an items endpoint.
+      expect(calls.filter((call) => call.path.includes("/rules/lists"))).toEqual([
+        { method: "GET", path: "/client/v4/accounts/acct-1/rules/lists", body: undefined },
+      ]);
+    }
+  });
+
+  it("waf-rule-upsert: a denied, failed, malformed, incomplete or wrong-kind IP-list read REFUSES before any write (agency-orchestrator#176)", async () => {
+    const replies: Array<{ reply: { status: number; body: unknown }; detail: RegExp }> = [
+      { reply: { status: 403, body: { success: false, errors: [{ code: 10000, message: "Authentication error" }] } }, detail: /Account Filter Lists Read/ },
+      { reply: { status: 401, body: { success: false } }, detail: /Account Filter Lists Read/ },
+      { reply: { status: 500, body: { success: false, errors: [{ code: 1, message: "boom" }] } }, detail: /HTTP 500/ },
+      { reply: { status: 200, body: { success: true, result: { name: "doubleyoup_wpadmin_allow_ips" } } }, detail: /unexpected shape/ },
+      { reply: { status: 200, body: { success: true, result: [{ kind: "ip" }] } }, detail: /without a name/ },
+      {
+        reply: { status: 200, body: { success: true, result: [], result_info: { cursors: { after: "next-page" } } } },
+        detail: /only part of the account's IP lists/,
+      },
+      {
+        reply: { status: 200, body: { success: true, result: [{ name: "a", kind: "ip" }], result_info: { total_count: 2 } } },
+        detail: /only part of the account's IP lists/,
+      },
+      { reply: { status: 200, body: { success: true, result: [], result_info: null } }, detail: /malformed account IP list pagination/ },
+      { reply: { status: 200, body: { success: true, result: [], result_info: { total_count: "0" } } }, detail: /malformed account IP list pagination/ },
+      { reply: { status: 200, body: { success: true, result: [], result_info: { cursors: { after: 1 } } } }, detail: /malformed account IP list pagination/ },
+      {
+        reply: { status: 200, body: { success: true, result: [{ name: "doubleyoup_wpadmin_allow_ips", kind: "hostname" }] } },
+        detail: /is not an IP list/,
+      },
+      {
+        reply: {
+          status: 200,
+          body: {
+            success: true,
+            result: [
+              { name: "doubleyoup_wpadmin_allow_ips", kind: "ip" },
+              { name: "doubleyoup_wpadmin_allow_ips", kind: "ip" },
+            ],
+          },
+        },
+        detail: /refusing to guess/,
+      },
+    ];
+    for (const { reply, detail } of replies) {
+      vi.restoreAllMocks();
+      vi.setSystemTime(new Date(FREEZE_MS));
+      const job = wafRuleJob();
+      const signature = await signAsApp(job, privateKey);
+      const calls = mockWafRuleApi(null, { ipListsReply: reply });
+      const response = await worker.fetch(actuateRequest({ job, signature }), envWith());
+      expect(response.status).toBe(200);
+      const body = (await response.json()) as { ok: boolean; detail: string; wpAdminIpList?: unknown };
+      expect(body.ok, JSON.stringify(reply)).toBe(false);
+      expect(body.detail).toMatch(/refusing to change anything/);
+      expect(body.detail).toMatch(detail);
+      expect(body.wpAdminIpList).toBeUndefined();
+      expect(calls.every((call) => call.method === "GET")).toBe(true);
+      // Refused before the rule reads too: the zone lookup and the list read only.
+      expect(calls.map((call) => call.path)).toEqual(["/client/v4/zones", "/client/v4/accounts/acct-1/rules/lists"]);
+    }
+  });
+
+  it("waf-rule-upsert: a zone reply without an account is refused before the list read and any write (agency-orchestrator#176)", async () => {
+    vi.setSystemTime(new Date(FREEZE_MS));
+    const job = wafRuleJob();
+    const signature = await signAsApp(job, privateKey);
+    const calls = mockWafRuleApi(null, { noAccount: true });
+    const response = await worker.fetch(actuateRequest({ job, signature }), envWith());
+    const body = (await response.json()) as { ok: boolean; detail: string };
+    expect(body.ok).toBe(false);
+    expect(body.detail).toMatch(/did not return the account of zone example\.com/);
+    expect(calls.map((call) => call.path)).toEqual(["/client/v4/zones"]);
+  });
+
+  it("waf-rule-upsert: the final texts, list clause included, are checked against 4,096 characters — 4,096 builds, 4,097 is refused (agency-orchestrator#176)", () => {
+    const buildInput: WafRuleInput = {
+      zone: WAF_RULE_PARAMS.zone,
+      enabled: true,
+      excludedHosts: WAF_RULE_PARAMS.excludedHosts,
+      agentHosts: WAF_RULE_PARAMS.agentHosts,
+    };
+    const clause = " and not (ip.src in $doubleyoup_wpadmin_allow_ips)";
+    const additions = ["AD", "AE", "AF", "AG", "AI", "AL", "AM", "AO", "AQ", "AR", "AS", "AT", "AW", "AX", "AZ", "BA", "BB", "BD", "BE", "BF"];
+    const withoutList = buildEdgeWafRules({ ...buildInput, wpAdminCountryAdditions: additions });
+    const withList = buildEdgeWafRules({ ...buildInput, wpAdminCountryAdditions: additions, wpAdminIpListReferenced: true });
+    if (!withoutList.ok) throw new Error(withoutList.reason);
+    if (!withList.ok) throw new Error(withList.reason);
+    expect(withList.rules.wpAdminGeo.expression).toBe(`${withoutList.rules.wpAdminGeo.expression}${clause}`);
+    // The largest wp-admin text the inputs allow (20 additions + the clause) stays far below the limit.
+    expect(withList.rules.wpAdminGeo.expression.length).toBeLessThan(WAF_EXPRESSION_MAX_LENGTH);
+
+    // The boundary itself: pad one excluded host until the front-end rule is exactly 4,096 characters,
+    // with the additions and the list present, then add one more character.
+    const hostsOfLength = (padding: number) => [
+      ...Array.from({ length: 60 }, (_, index) => `infrastructure-host-${index}.example.com`),
+      `${"a".repeat(padding)}.example.com`,
+    ];
+    const inputFor = (padding: number): WafRuleInput => ({
+      ...buildInput,
+      excludedHosts: hostsOfLength(padding),
+      agentHosts: ["cell-x.example.com"],
+      wpAdminCountryAdditions: additions,
+      wpAdminIpListReferenced: true,
+    });
+    const probe = buildEdgeWafRules(inputFor(1));
+    if (!probe.ok) throw new Error(probe.reason);
+    const paddingAtLimit = 1 + WAF_EXPRESSION_MAX_LENGTH - probe.rules.frontendGeo.expression.length;
+    const atLimit = buildEdgeWafRules(inputFor(paddingAtLimit));
+    if (!atLimit.ok) throw new Error(atLimit.reason);
+    expect(atLimit.rules.frontendGeo.expression.length).toBe(WAF_EXPRESSION_MAX_LENGTH);
+    expect(atLimit.rules.wpAdminGeo.expression).toBe(withList.rules.wpAdminGeo.expression);
+    const overLimit = buildEdgeWafRules(inputFor(paddingAtLimit + 1));
+    expect(overLimit.ok).toBe(false);
+    if (!overLimit.ok) expect(overLimit.reason).toMatch(new RegExp(`${WAF_EXPRESSION_MAX_LENGTH}-character`));
   });
 
   it("waf-rule-upsert: a Free zone without room is REFUSED before ANY write — custom or managed", async () => {

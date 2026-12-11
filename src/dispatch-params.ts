@@ -20,6 +20,7 @@
 import { isCustomHostnameFqdn } from "./dispatch-params-custom-hostname.js";
 import { RATE_LIMIT_MITIGATION_SECONDS, RATE_LIMIT_PERIOD_SECONDS, RATE_LIMIT_REQUESTS_MAX } from "./edge-rate-limit.js";
 import type { WafFrontendGeoExemption } from "./edge-waf-rule.js";
+import { cleanWpAdminCountryAdditions } from "./edge-wpadmin-access.js";
 
 /** Outcome of validating a parsed params object for one op. */
 export type ParamsVerdict<P> = { ok: true; params: P } | { ok: false; reason: string };
@@ -619,6 +620,12 @@ export interface WafRuleUpsertParams {
    * job carried a non-empty list.
    */
   frontendGeoExemptions?: WafFrontendGeoExemption[];
+  /**
+   * agency-orchestrator#176: 1..20 known ISO 3166-1 alpha-2 codes (not RU/CN/KP), strictly ascending,
+   * that extend ONLY the wp-admin geo allow-list. Absent or `[]` in the job => none, and the wp-admin
+   * rule keeps the baseline countries. Present here only when the job carried a non-empty list.
+   */
+  wpAdminCountryAdditions?: string[];
 }
 
 /** Every key a waf-rule-upsert job may carry. Anything else fails the job. */
@@ -629,6 +636,7 @@ const WAF_RULE_UPSERT_KEYS: readonly string[] = [
   "agentHosts",
   "includeManagedRuleset",
   "frontendGeoExemptions",
+  "wpAdminCountryAdditions",
 ];
 // Generous for one zone's infrastructure; Cloudflare's 4,096-character expression limit is the real
 // ceiling, and the builder checks that before any write.
@@ -759,7 +767,7 @@ export function validateWafRuleUpsertParams(raw: unknown): ParamsVerdict<WafRule
       return { ok: false, reason: `unknown param "${key}" — waf-rule-upsert takes only ${WAF_RULE_UPSERT_KEYS.join(", ")}` };
     }
   }
-  const { zone, enabled, excludedHosts, agentHosts, includeManagedRuleset, frontendGeoExemptions } = raw;
+  const { zone, enabled, excludedHosts, agentHosts, includeManagedRuleset, frontendGeoExemptions, wpAdminCountryAdditions } = raw;
 
   // The same zone grammar the DNS ops use. It also reaches the front-end rule's media-suffix clause,
   // inside a quoted string, which this grammar keeps safe.
@@ -791,6 +799,10 @@ export function validateWafRuleUpsertParams(raw: unknown): ParamsVerdict<WafRule
   if (!exemptions.ok) {
     return exemptions;
   }
+  const wpAdminAdditions = cleanWpAdminCountryAdditions(wpAdminCountryAdditions, "wpAdminCountryAdditions");
+  if (!wpAdminAdditions.ok) {
+    return wpAdminAdditions;
+  }
 
   // An absent `enabled` means "on". Normalize it here so the actuator always sees a boolean.
   let enabledValue = true;
@@ -807,6 +819,10 @@ export function validateWafRuleUpsertParams(raw: unknown): ParamsVerdict<WafRule
   // Only a non-empty list rides along, so a job without exemptions validates to the same params as before.
   if (exemptions.exemptions.length > 0) {
     params.frontendGeoExemptions = exemptions.exemptions;
+  }
+  // Only a non-empty list rides along, as a fresh array, so a job without additions validates as before.
+  if (wpAdminAdditions.values.length > 0) {
+    params.wpAdminCountryAdditions = [...wpAdminAdditions.values];
   }
   return { ok: true, params };
 }
@@ -851,6 +867,8 @@ export interface WafEdgeSyncBaseline {
   xmlrpc: "block" | "off";
   /** The waf-rule-upsert meaning (hub#598): 0..5 front-end geo exemptions. Present only when non-empty. */
   frontendGeoExemptions?: WafFrontendGeoExemption[];
+  /** The waf-rule-upsert meaning (agency-orchestrator#176): 1..20 wp-admin country additions. Present only when non-empty. */
+  wpAdminCountryAdditions?: string[];
   /**
    * hub#835 Part B: `true` switches the `doubleyoup-probe-paths` rule on (an edge 404 for Tier 1
    * scanner paths), when `enabled` is also true. Absent = off: an existing copy is disabled in place,
@@ -1012,6 +1030,7 @@ const WAF_EDGE_SYNC_BASELINE_KEYS: readonly string[] = [
   "includeManagedRuleset",
   "xmlrpc",
   "frontendGeoExemptions",
+  "wpAdminCountryAdditions",
   "probePaths",
   "customHostnames",
   "rateLimitExemptHosts",
@@ -2029,6 +2048,10 @@ export function validateWafEdgeSyncParams(raw: unknown): ParamsVerdict<WafEdgeSy
   if (!exemptions.ok) {
     return exemptions;
   }
+  const wpAdminAdditions = cleanWpAdminCountryAdditions(baseline.wpAdminCountryAdditions, "baseline.wpAdminCountryAdditions");
+  if (!wpAdminAdditions.ok) {
+    return wpAdminAdditions;
+  }
 
   const blockList = validateWafEdgeSyncList(block, "block", excluded.hosts);
   if (!blockList.ok) {
@@ -2102,6 +2125,10 @@ export function validateWafEdgeSyncParams(raw: unknown): ParamsVerdict<WafEdgeSy
   // Only a non-empty list rides along, so a job without exemptions validates to the same params as before.
   if (exemptions.exemptions.length > 0) {
     cleanBaseline.frontendGeoExemptions = exemptions.exemptions;
+  }
+  // Only a non-empty list rides along, as a fresh array, so a job without additions validates as before.
+  if (wpAdminAdditions.values.length > 0) {
+    cleanBaseline.wpAdminCountryAdditions = [...wpAdminAdditions.values];
   }
   // Only a present switch rides along, so a job without the key validates to the same params as before.
   if (baseline.probePaths === true) {
