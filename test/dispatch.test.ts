@@ -312,9 +312,9 @@ const SYD_LIVE_LOGIN_GATE_EXPRESSION =
   '(http.request.uri.path eq "/wp-login.php") or (starts_with(http.request.uri.path, "/wp-admin/") and not (http.request.uri.path eq "/wp-admin/admin-ajax.php") and not (http.cookie contains "wordpress_logged_in_"))';
 const SYD_LIVE_COUNTRY_BLOCK_EXPRESSION = 'ip.geoip.country in {"RU" "CN" "KP"}';
 const SYD_LIVE_WPADMIN_GEO_EXPRESSION =
-  '(http.request.uri.path contains "/wp-admin" or http.request.uri.path eq "/wp-login.php") and not (ip.geoip.country in {"AU" "US" "GB" "NZ" "FR" "IE" "TH" "ID" "VN"})';
+  '(http.request.uri.path contains "/wp-admin" or http.request.uri.path eq "/wp-login.php") and not (ip.geoip.country in {"AU" "US" "GB" "NZ" "FR" "IE" "TH" "ID" "VN" "PH" "IN"})';
 const SYD_LIVE_FRONTEND_GEO_EXPRESSION =
-  'not (ip.geoip.country in {"AU" "US" "GB" "NZ" "FR" "IE" "TH" "ID" "VN"}) and not (cf.verified_bot_category eq "Search Engine Crawler") and not (http.host in {"app.doubleyoup.com" "status.doubleyoup.com" "media.doubleyoup.com" "host.doubleyoup.com" "cell-syd.doubleyoup.com"})';
+  'not (ip.geoip.country in {"AU" "US" "GB" "NZ" "FR" "IE" "TH" "ID" "VN" "PH" "IN"}) and not (cf.verified_bot_category eq "Search Engine Crawler") and not (http.host in {"app.doubleyoup.com" "status.doubleyoup.com" "media.doubleyoup.com" "host.doubleyoup.com" "cell-syd.doubleyoup.com"})';
 // hub#997: the category clause that replaced the live one. Everything else in the front-end rule is
 // unchanged, so the new expression is the live text with this one clause swapped.
 const SYD_LIVE_CATEGORY_CLAUSE = 'and not (cf.verified_bot_category eq "Search Engine Crawler")';
@@ -344,7 +344,7 @@ function syd_live_login_gate_without_cookie_and_with_exempt_paths(): string {
 const EXPECTED_WPADMIN_GEO_EXPRESSION =
   '(starts_with(http.request.uri.path, "/wp-admin") or http.request.uri.path eq "/wp-login.php") ' +
   'and not (http.request.uri.path in {"/wp-admin/admin-ajax.php" "/wp-admin/js/password-strength-meter.js" "/wp-admin/js/password-strength-meter.min.js"}) ' +
-  'and not (ip.geoip.country in {"AU" "US" "GB" "NZ" "FR" "IE" "TH" "ID" "VN"})';
+  'and not (ip.geoip.country in {"AU" "US" "GB" "NZ" "FR" "IE" "TH" "ID" "VN" "PH" "IN"})';
 
 // A wp-cli job — a SAFE read-only command (option get siteurl) by default.
 const WP_CLI_PARAMS = {
@@ -1810,7 +1810,7 @@ describe("per-op params validation (Worker side — twin of the app's rules)", (
 
   // The front-end rule for WAF_RULE_PARAMS (example.com, two excluded hosts).
   const EXPECTED_FRONTEND_GEO_EXPRESSION =
-    'not (ip.geoip.country in {"AU" "US" "GB" "NZ" "FR" "IE" "TH" "ID" "VN"}) ' +
+    'not (ip.geoip.country in {"AU" "US" "GB" "NZ" "FR" "IE" "TH" "ID" "VN" "PH" "IN"}) ' +
     `${AI_EXEMPT_CATEGORY_CLAUSE} ` +
     'and not (http.host in {"cell-x.example.com" "host.example.com"}) ' +
     'and not ends_with(http.host, "-media.example.com")';
@@ -1851,8 +1851,8 @@ describe("per-op params validation (Worker side — twin of the app's rules)", (
     // Deliberate change 1 (2026-10-04): `starts_with` + the admin-ajax.php exemption.
     expect(rules.wpAdminGeo.expression).not.toBe(SYD_LIVE_WPADMIN_GEO_EXPRESSION);
     expect(rules.wpAdminGeo.expression).toBe(EXPECTED_WPADMIN_GEO_EXPRESSION);
-    // Deliberate change 2 (2026-10-07): ONE clause appended for the per-site media hosts. The live
-    // text is an exact prefix, so nothing else in the rule moved.
+    // Deliberate change 2 (2026-10-07): ONE clause appended for the per-site media hosts. Apart from
+    // the hub#997 category swap, the rest of the live text is unchanged.
     expect(rules.frontendGeo.expression).toBe(
       `${sydFrontendGeoWithAiCategories()} and not ends_with(http.host, "-media.doubleyoup.com")`,
     );
@@ -2012,7 +2012,7 @@ describe("per-op params validation (Worker side — twin of the app's rules)", (
   it("waf-rule-upsert: the expression helpers normalize codes and REFUSE an empty set", () => {
     expect(wafCountryBlockExpression(["RU", "CN", "KP"])).toBe(EXPECTED_COUNTRY_BLOCK_EXPRESSION);
     expect(wafCountryBlockExpression([" ru ", "cn", "RU", "kp"])).toBe(EXPECTED_COUNTRY_BLOCK_EXPRESSION);
-    expect(wafWpAdminGeoExpression(["AU", "US", "GB", "NZ", "FR", "IE", "TH", "ID", "VN"])).toBe(EXPECTED_WPADMIN_GEO_EXPRESSION);
+    expect(wafWpAdminGeoExpression(["AU", "US", "GB", "NZ", "FR", "IE", "TH", "ID", "VN", "PH", "IN"])).toBe(EXPECTED_WPADMIN_GEO_EXPRESSION);
     expect(wafLoginGateExpression()).toBe(EXPECTED_LOGIN_GATE_EXPRESSION);
     expect(normalizeWafCountryCodes([" ru ", "cn", "RU", "", "kp"])).toEqual(["RU", "CN", "KP"]);
     // `block nothing` and `allow nobody` are both silent disasters; CF rejects `{}` anyway.
@@ -2214,7 +2214,7 @@ describe("per-op params validation (Worker side — twin of the app's rules)", (
   };
 
   it("waf-rule-upsert: a normal page from an allowed country is UNTOUCHED — it reaches the site", () => {
-    for (const country of ["AU", "US", "GB", "NZ", "FR", "IE", "TH", "ID", "VN"]) {
+    for (const country of ["AU", "US", "GB", "NZ", "FR", "IE", "TH", "ID", "VN", "PH", "IN"]) {
       expect(edgeVerdict({ ...ANON_PAGE, country })).toBe("reaches-origin");
     }
     expect(edgeVerdict({ ...ANON_PAGE, path: "/" })).toBe("reaches-origin");
@@ -2224,7 +2224,7 @@ describe("per-op params validation (Worker side — twin of the app's rules)", (
   });
 
   it("waf-rule-upsert: a country outside the allow-list is CHALLENGED on the front end — not blocked", () => {
-    for (const country of ["DE", "IN", "BR", "SG", "CA"]) {
+    for (const country of ["DE", "ZA", "BR", "SG", "CA"]) {
       expect(edgeVerdict({ ...ANON_PAGE, country })).toBe("managed_challenge");
       expect(edgeVerdict({ ...ANON_PAGE, country, host: "www.customer-site.com.au" })).toBe("managed_challenge");
     }
@@ -2315,7 +2315,7 @@ describe("per-op params validation (Worker side — twin of the app's rules)", (
   });
 
   it("waf-rule-upsert: /wp-admin and /wp-login.php from a non-allowed country are BLOCKED", () => {
-    for (const country of ["DE", "IN", "BR", "SG"]) {
+    for (const country of ["DE", "ZA", "BR", "SG"]) {
       expect(edgeVerdict({ ...ANON_PAGE, country, path: "/wp-admin/" })).toBe("block");
       expect(edgeVerdict({ ...ANON_PAGE, country, path: "/wp-login.php" })).toBe("block");
       expect(edgeVerdict({ ...ANON_PAGE, country, path: "/wp-admin/edit.php" })).toBe("block");
@@ -2334,7 +2334,7 @@ describe("per-op params validation (Worker side — twin of the app's rules)", (
     // The bug the 2026-10-04 exemption fixes: admin-ajax.php serves contact forms, add-to-cart, search
     // filters and load-more in most themes and plugins. The admin rules must not BLOCK it. A visitor
     // from outside the allow-list meets the same front-end challenge as on every other page.
-    for (const country of ["DE", "IN", "BR", "SG"]) {
+    for (const country of ["DE", "ZA", "BR", "SG"]) {
       expect(edgeVerdict({ ...ANON_PAGE, country, path: "/wp-admin/admin-ajax.php" })).toBe("managed_challenge");
     }
     // An allow-listed country reaches it — the login gate exempts it too, so the exemptions agree.
@@ -2386,7 +2386,7 @@ describe("per-op params validation (Worker side — twin of the app's rules)", (
     // which matched the substring ANYWHERE, so a visitor outside the allow-list was BLOCKED from an
     // ordinary article whose URL happens to contain "wp-admin". Now that visitor meets only the
     // front-end challenge, like on any other article.
-    for (const country of ["DE", "IN", "BR", "SG"]) {
+    for (const country of ["DE", "ZA", "BR", "SG"]) {
       expect(edgeVerdict({ ...ANON_PAGE, country, path: "/docs/wp-admin-tips/" })).toBe("managed_challenge");
       expect(edgeVerdict({ ...ANON_PAGE, country, path: "/blog/how-to-secure-wp-admin/" })).toBe("managed_challenge");
       // A WordPress install BELOW the docroot root would also fall out of the admin rule — the
@@ -7165,7 +7165,7 @@ describe("POST /actuate route", () => {
     const oldWpAdminGeoExpression =
       '(starts_with(http.request.uri.path, "/wp-admin") or http.request.uri.path eq "/wp-login.php") ' +
       'and not (http.request.uri.path eq "/wp-admin/admin-ajax.php") ' +
-      'and not (ip.geoip.country in {"AU" "US" "GB" "NZ" "FR" "IE" "TH" "ID" "VN"})';
+      'and not (ip.geoip.country in {"AU" "US" "GB" "NZ" "FR" "IE" "TH" "ID" "VN" "PH" "IN"})';
     const oldLoginGateExpression =
       '(http.request.uri.path eq "/wp-login.php") or (starts_with(http.request.uri.path, "/wp-admin/") ' +
       'and not (http.request.uri.path eq "/wp-admin/admin-ajax.php"))';

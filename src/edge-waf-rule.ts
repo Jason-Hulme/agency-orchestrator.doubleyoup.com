@@ -12,7 +12,7 @@
 // WHAT THE FIVE RULES DO, in APPLY order:
 //   1. doubleyoup-country-block  BLOCK traffic from a small set of high-abuse countries (RU/CN/KP).
 //   2. doubleyoup-wpadmin-geo    BLOCK the WordPress admin/login surface (/wp-admin + /wp-login.php)
-//                                for everyone outside the allow-list (AU/US/GB/NZ/FR/IE/TH/ID/VN).
+//                                for everyone outside the allow-list (AU/US/GB/NZ/FR/IE/TH/ID/VN/PH/IN).
 //   3. doubleyoup-login-gate     MANAGED-CHALLENGE what is left of the login surface, so brute force
 //                                dies at the edge: /wp-login.php unconditionally, and /wp-admin/
 //                                except admin-ajax.php and two core static files
@@ -61,14 +61,15 @@
 //
 // THE LIVE syd RULES. doubleyoup.com carries these five rules today (applied with the orchestrator's
 // own token). The descriptions here are IDENTICAL, so this op finds them and PATCHes them in place.
-// For syd-equivalent hosts the rendered text is byte-identical to the live rules EXCEPT four
-// deliberate changes, so the first run against syd updates exactly four rules' text:
+// For syd-equivalent hosts the rendered text is byte-identical to the live rules EXCEPT these
+// deliberate changes, so the first run against syd updates the affected rules' text:
 //   - login gate: the `wordpress_logged_in_` cookie exemption is gone (doubleyoup#759, see
 //     wafLoginGateExpression). The new text is the live text without its cookie clause;
 //   - wp-admin geo: `starts_with` + the exact-path exemption (admin-ajax.php since the 2026-10-04 fix, plus the
 //     password-strength-meter files, see WP_ADMIN_EXEMPT_PATHS);
-//   - front-end geo: one clause APPENDED, `and not ends_with(http.host, "-media.<zone>")` (the media
-//     hosts, Jason 2026-10-07). The live text is an exact prefix of the new text;
+//   - front-end geo: the category clause now exempts verified AI Assistant and AI Search bots too
+//     (hub#997), so it no longer matches the live text; and one clause APPENDED,
+//     `and not ends_with(http.host, "-media.<zone>")` (the media hosts, Jason 2026-10-07);
 //   - the agent skip: `(http.host eq "cell-syd.doubleyoup.com" and starts_with(http.request.uri.path,
 //     "/exec"))` becomes `(http.host in {"cell-syd.doubleyoup.com"})` (every path, review H1).
 // The run also MOVES syd's login gate from first to third (see ORDER IS THE POLICY).
@@ -189,7 +190,7 @@ const WAF_BLOCK_COUNTRIES: readonly string[] = ["RU", "CN", "KP"];
  * The allow-list: countries that may reach the WordPress admin/login surface and that are NOT
  * challenged on the front end. ISO-3166 alpha-2. A CONSTANT: no signed job can change it.
  */
-const WAF_ALLOW_COUNTRIES: readonly string[] = ["AU", "US", "GB", "NZ", "FR", "IE", "TH", "ID", "VN"];
+const WAF_ALLOW_COUNTRIES: readonly string[] = ["AU", "US", "GB", "NZ", "FR", "IE", "TH", "ID", "VN", "PH", "IN"];
 
 /** The rule body Cloudflare's ruleset API takes (POST/PATCH of one rule). */
 export interface WafRule {
