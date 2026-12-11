@@ -176,7 +176,7 @@ import {
 } from "./dispatch-params-cloudrun-pwt.js";
 import { type ServiceAccountKey, GOOGLE_SCOPE_CLOUD_PLATFORM, mintGoogleAccessToken, mintGoogleIdToken } from "./validators.js";
 import { errorMessage, stripTrailingSlash } from "./util.js";
-import { attemptsNote, fetchCloudflareWithRetry } from "./cloudflare-retry.js";
+import { CLOUDFLARE_MAX_ATTEMPTS, attemptsNote, fetchCloudflareWithRetry } from "./cloudflare-retry.js";
 import { WPADMIN_IP_LIST_DENIED_DETAIL, type WpAdminIpListReport, wpAdminIpListStateFromReply } from "./edge-wpadmin-access.js";
 import type { CfTunnelGetResult, GcpDiskSnapshotCreateResult, GcpInstanceRemoveServiceAccountResult } from "./actuate-hub58.js";
 import type { R2MediaBucketsResult, R2MediaStateResult, R2SiteKeyInstallResult, R2SiteKeyRevokeResult } from "./actuate-r2-media.js";
@@ -1010,15 +1010,23 @@ export function cloudflareHeaders(token: string): Record<string, string> {
 export async function resolveAccountId(
   token: string,
   unauthorizedHint?: string,
+  options: { retryTransient?: boolean } = {},
 ): Promise<{ id: string } | { error: string }> {
-  let response: Response;
-  try {
-    response = await fetch(`${CF_API}/accounts?per_page=1`, {
-      headers: { authorization: `Bearer ${token}`, accept: "application/json" },
-    });
-  } catch (err) {
-    return { error: `could not reach Cloudflare to resolve account: ${errorMessage(err)}` };
+  // agency-orchestrator#172: only the media store path opts into the bounded retry (cloudflare-retry.ts). The
+  // other callers (tunnel, hub58, p47, host) keep one call, exactly as before.
+  let maxAttempts = 1;
+  if (options.retryTransient === true) {
+    maxAttempts = CLOUDFLARE_MAX_ATTEMPTS;
   }
+  const outcome = await fetchCloudflareWithRetry(
+    `${CF_API}/accounts?per_page=1`,
+    { headers: { authorization: `Bearer ${token}`, accept: "application/json" } },
+    { maxAttempts },
+  );
+  if (outcome.kind === "network-error") {
+    return { error: `could not reach Cloudflare to resolve account: ${errorMessage(outcome.error)}${attemptsNote(outcome)}` };
+  }
+  const response = outcome.response;
 
   if (response.status === 401 || response.status === 403) {
     return {
@@ -1033,7 +1041,7 @@ export async function resolveAccountId(
     | null;
   const id = body?.success && body.result && body.result.length > 0 ? body.result[0]?.id : undefined;
   if (!id) {
-    return { error: `could not resolve the token's account (HTTP ${response.status})` };
+    return { error: `could not resolve the token's account (HTTP ${response.status}${attemptsNote(outcome)})` };
   }
   return { id };
 }
