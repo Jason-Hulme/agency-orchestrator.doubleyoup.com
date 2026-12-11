@@ -648,6 +648,34 @@ describe("validateCfDns", () => {
     expect(result.detail).toMatch(/API-token editor/);
   });
 
+  it("agency-orchestrator#176: probes the zone account's IP lists READ-ONLY; a 200 never claims Edit, a 403 names the Read permission", async () => {
+    for (const [status, expected] of [
+      [200, /Account IP lists: read access OK \(this does not prove "Account Filter Lists Edit"/],
+      [403, /Account IP lists: NOT available — add "Account Filter Lists Read"/],
+    ] as const) {
+      const listCalls: string[] = [];
+      const fetchMock = vi.fn(async (input: unknown, init?: RequestInit) => {
+        const url = String(input);
+        if (url === "https://api.cloudflare.com/client/v4/zones?per_page=1") {
+          return jsonResponse({ success: true, result: [{ id: "z1", name: "example.com", account: { id: "acc-zone" } }] });
+        }
+        if (url.startsWith("https://api.cloudflare.com/client/v4/accounts/acc-zone/rules/lists")) {
+          listCalls.push(`${init?.method ?? "GET"} ${url}`);
+          if (status === 200) return jsonResponse({ success: true, result: [] });
+          return new Response("", { status });
+        }
+        return new Response("", { status: 404 });
+      });
+      vi.stubGlobal("fetch", fetchMock);
+      const result = await validateCfDns({ ...baseEnv, CF_DNS_API_TOKEN: "cf-dns-token" });
+      expect(result.ok).toBe(true);
+      expect(result.detail).toMatch(expected);
+      // One metadata read of the account the ZONE belongs to; never a list's items, never a write.
+      expect(listCalls).toEqual(["GET https://api.cloudflare.com/client/v4/accounts/acc-zone/rules/lists"]);
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("planning/49 Phase 3: stays green when the Workers scopes are NOT readable, and names the scopes to add", async () => {
     const fetchMock = routedFetch([
       { match: (u) => u === "https://api.cloudflare.com/client/v4/zones?per_page=1", respond: () => jsonResponse({ success: true, result: [{ id: "z1", name: "jasonhulme.com" }] }) },
