@@ -30,13 +30,16 @@ export const HOST_SESSION_OPS = [
 export type HostSessionOp = (typeof HOST_SESSION_OPS)[number];
 
 /** The session purposes a self-hosted cell builds: the host label prefix, and the image name of each. */
-export const HOST_SESSION_PREFIXES = ["term", "pma", "staging", "pwt"] as const;
+export const HOST_SESSION_PREFIXES = ["term", "pma", "staging", "pwt", "dev1", "dev2", "dev3"] as const;
 export type HostSessionPrefix = (typeof HOST_SESSION_PREFIXES)[number];
 export const HOST_SESSION_IMAGE_NAMES: Readonly<Record<HostSessionPrefix, string>> = {
   term: "dy-run-terminal",
   pma: "dy-run-pma",
   staging: "dy-run-wp",
   pwt: "dy-run-playwright",
+  dev1: "dy-run-wp",
+  dev2: "dy-run-wp",
+  dev3: "dy-run-wp",
 };
 /** The platform's public session image repo (planning/49 §4.5). Equal to SESSION_IMAGE_REPO. */
 export const HOST_SESSION_IMAGE_REPO = "australia-southeast1-docker.pkg.dev/doubleyoup/dy-run-public";
@@ -168,7 +171,7 @@ export function sessionGrantHost(cellSubnet: string, slot: number): string | nul
   return cidr.slice(0, cidr.length - "0/24".length) + "%";
 }
 
-/** The fixed anchor address of a purpose in the site's session network: term .2, pma .3, staging .4, pwt .5. */
+/** The fixed anchors: term .2, pma .3, staging .4, pwt .5, dev1 .6, dev2 .7, dev3 .8. */
 export function hostSessionAnchorIpFor(sessionCidr: string, prefix: HostSessionPrefix): string {
   const networkBase = sessionCidr.slice(0, sessionCidr.length - "0/24".length);
   if (prefix === "term") {
@@ -179,6 +182,15 @@ export function hostSessionAnchorIpFor(sessionCidr: string, prefix: HostSessionP
   }
   if (prefix === "pwt") {
     return `${networkBase}5`;
+  }
+  if (prefix === "dev1") {
+    return `${networkBase}6`;
+  }
+  if (prefix === "dev2") {
+    return `${networkBase}7`;
+  }
+  if (prefix === "dev3") {
+    return `${networkBase}8`;
   }
   return `${networkBase}4`;
 }
@@ -285,9 +297,10 @@ export function hostSessionNfsPathsFor(prefix: HostSessionPrefix, slug: string):
   if (prefix === "pwt") {
     return [{ path: sitesPath, readOnly: false, required: true }];
   }
+  // Each WordPress preview gets only its own slot's files and config, never another preview's DB credentials.
   return [
-    { path: `${sitesPath}/staging`, readOnly: false, required: true },
-    { path: stagingPlatformPath, readOnly: true, required: true },
+    { path: `${sitesPath}/${prefix}`, readOnly: false, required: true },
+    { path: `${HOST_SESSION_STORAGE_ROOT}/platform/${derivedSlotNameFor(slug, prefix)}`, readOnly: true, required: true },
   ];
 }
 
@@ -440,7 +453,7 @@ export function validateHostContainerUpsertParams(raw: unknown): HostSessionPara
   }
   const session = splitHostSessionName(name);
   if (session === null) {
-    return { ok: false, reason: "name must be term-<slug>, pma-<slug>, staging-<slug> or pwt-<slug> with a site slug" };
+    return { ok: false, reason: "name must be term-<slug>, pma-<slug>, staging-<slug>, pwt-<slug>, dev1-<slug>, dev2-<slug> or dev3-<slug> with a site slug" };
   }
   const imagePrefix = `${HOST_SESSION_IMAGE_REPO}/${HOST_SESSION_IMAGE_NAMES[session.prefix]}@sha256:`;
   if (typeof image !== "string" || !image.startsWith(imagePrefix) || !HOST_SESSION_IMAGE_DIGEST_RE.test(image.slice(imagePrefix.length))) {
@@ -501,7 +514,7 @@ function validateHostContainerNameOnly(raw: unknown): HostSessionParamsVerdict<H
     return target;
   }
   if (splitHostSessionName(keys.object.name) === null) {
-    return { ok: false, reason: "name must be term-<slug>, pma-<slug>, staging-<slug> or pwt-<slug> with a site slug" };
+    return { ok: false, reason: "name must be term-<slug>, pma-<slug>, staging-<slug>, pwt-<slug>, dev1-<slug>, dev2-<slug> or dev3-<slug> with a site slug" };
   }
   return { ok: true, params: { ...target.params, name: keys.object.name as string } };
 }
@@ -554,7 +567,7 @@ function validateHostSessionRouteParams(raw: unknown): HostSessionParamsVerdict<
   if (!isSessionDnsName(zone)) {
     return { ok: false, reason: "zone must be a lowercase DNS zone name" };
   }
-  const hostRule = `host must be exactly term-<slug>.${zone}, pma-<slug>.${zone} or staging-<slug>.${zone}`;
+  const hostRule = `host must be exactly term-<slug>.${zone}, pma-<slug>.${zone}, staging-<slug>.${zone}, dev1-<slug>.${zone}, dev2-<slug>.${zone} or dev3-<slug>.${zone}`;
   if (!isSessionDnsName(host) || !host.endsWith(`.${zone}`)) {
     return { ok: false, reason: hostRule };
   }

@@ -1,7 +1,7 @@
 // hub#622 / planning/62 §9 — the six self-hosted session ops, Worker side (Node project; fetch mocked).
 //
 // What these tests pin:
-//   - the twin block is the pinned one, with pwt (the sha256 of planning/62 §9.8; app and the orchestrator pin the same value);
+//   - the twin block is the pinned one, with pwt and dev1–dev3 (planning/62 §9.8; app and orchestrator follow);
 //   - the six op names are allowlisted and registered, exactly as planning/62 names them;
 //   - the §4.1 test vectors of sessionCidr and sessionGrantHost;
 //   - the env control-character refusals of §6.2 (LF, CR, CRLF and NUL in a value are refused, nothing is sent);
@@ -25,6 +25,7 @@ import {
   hostSessionAnchorIpFor,
   sessionCidr,
   sessionGrantHost,
+  splitHostSessionName,
   validateHostContainerDeleteParams,
   validateHostContainerGetParams,
   validateHostContainerUpsertParams,
@@ -49,7 +50,7 @@ const hostSessionParamsSource: string = rawHostSessionParamsSource as string;
 const TWIN_BLOCK_START_MARKER = "// ── self-hosted session ops (hub#622): twin block start";
 const TWIN_BLOCK_END_MARKER = "// ── self-hosted session ops (hub#622): twin block end";
 // planning/62 §9.8.
-const TWIN_BLOCK_SHA256 = "6b8ab5b7a82c156b5552899dbcfba1655bb23f83149b6399dc8c607fdfe82df1";
+const TWIN_BLOCK_SHA256 = "d1620647f9d0a7fa313c600c2383f2c480d0a1297a2a4a2e4b18edd56681b520";
 
 // Example values only (planning/62 "Example values").
 const CELL_ID = "clh622testcell000000000001";
@@ -144,6 +145,9 @@ describe("planning/62 §4.1 test vectors", () => {
     expect(hostSessionAnchorIpFor("10.67.5.0/24", "pma")).toBe("10.67.5.3");
     expect(hostSessionAnchorIpFor("10.67.5.0/24", "staging")).toBe("10.67.5.4");
     expect(hostSessionAnchorIpFor("10.67.5.0/24", "pwt")).toBe("10.67.5.5");
+    expect(hostSessionAnchorIpFor("10.67.5.0/24", "dev1")).toBe("10.67.5.6");
+    expect(hostSessionAnchorIpFor("10.67.5.0/24", "dev2")).toBe("10.67.5.7");
+    expect(hostSessionAnchorIpFor("10.67.5.0/24", "dev3")).toBe("10.67.5.8");
   });
 
   it("the regexes", () => {
@@ -187,6 +191,95 @@ describe("self-hosted session op params", () => {
     ]) {
       expect(validateHostContainerUpsertParams({ ...TERM_UPSERT, ...patch }).ok, JSON.stringify(patch)).toBe(false);
     }
+  });
+
+  it.each(["pma", "staging"] as const)("keeps the %s upsert valid", (prefix) => {
+    const platformVolume = {
+      name: "platform",
+      server: "10.40.3.3",
+      path: "/srv/dy-storage/platform/shop",
+      mountPath: "/platform/shop",
+      readOnly: true,
+    };
+    let imageName = "dy-run-pma";
+    let nfsVolumes = [platformVolume];
+    if (prefix === "staging") {
+      imageName = "dy-run-wp";
+      nfsVolumes = [
+        { ...platformVolume, name: "sites", path: "/srv/dy-storage/sites/shop/staging", mountPath: "/sites/shop/staging", readOnly: false },
+        { ...platformVolume, path: "/srv/dy-storage/platform/shop-staging", mountPath: "/platform/shop-staging" },
+      ];
+    }
+    const upsert = { ...TERM_UPSERT, name: `${prefix}-shop`, image: `${IMAGE_REPO}/${imageName}@sha256:${DIGEST}`, nfsVolumes };
+    expect(validateHostContainerUpsertParams(upsert)).toEqual({ ok: true, params: upsert });
+  });
+
+  describe.each(["dev1", "dev2", "dev3"] as const)("%s WordPress preview", (prefix) => {
+    const upsert = {
+      ...TERM_UPSERT,
+      name: `${prefix}-shop`,
+      image: `${IMAGE_REPO}/dy-run-wp@sha256:${DIGEST}`,
+      nfsVolumes: [
+        { name: "sites", server: "10.40.3.3", path: `/srv/dy-storage/sites/shop/${prefix}`, mountPath: `/sites/shop/${prefix}` },
+        { name: "platform", server: "10.40.3.3", path: `/srv/dy-storage/platform/shop-${prefix}`, mountPath: `/platform/shop-${prefix}`, readOnly: true },
+      ],
+    };
+
+    it("accepts its name and digest-pinned WordPress image", () => {
+      expect(splitHostSessionName(upsert.name)).toEqual({ prefix, slug: "shop" });
+      expect(validateHostContainerUpsertParams(upsert)).toEqual({ ok: true, params: upsert });
+      for (const image of [
+        TERM_UPSERT.image,
+        `${IMAGE_REPO}/dy-run-pma@sha256:${DIGEST}`,
+        `${IMAGE_REPO}/dy-run-playwright@sha256:${DIGEST}`,
+        `${IMAGE_REPO}/dy-run-wp:latest`,
+        `evil.example/dy-run-wp@sha256:${DIGEST}`,
+      ]) {
+        expect(validateHostContainerUpsertParams({ ...upsert, image }).ok, image).toBe(false);
+      }
+    });
+
+    it("accepts get, delete and route operations", () => {
+      const target = { cellId: CELL_ID, hostAgentUrl: HOST_AGENT_URL, name: upsert.name };
+      expect(validateHostContainerGetParams(target)).toEqual({ ok: true, params: target });
+      expect(validateHostContainerDeleteParams(target)).toEqual({ ok: true, params: target });
+      const route = { cellId: CELL_ID, zone: ZONE, host: `${upsert.name}.${ZONE}` };
+      expect(validateHostSessionRouteUpsertParams(route)).toEqual({ ok: true, params: route });
+      expect(validateHostSessionRouteDeleteParams(route)).toEqual({ ok: true, params: route });
+    });
+
+    it("keeps the reserved-slug and name-length rules", () => {
+      for (const slug of ["sg-shop", "shop-staging", "shop-dev1", "shop-dev2", "shop-dev3", "", "-shop", "shop-"]) {
+        const name = `${prefix}-${slug}`;
+        expect(splitHostSessionName(name), name).toBeNull();
+        expect(validateHostContainerUpsertParams({ ...upsert, name }).ok, name).toBe(false);
+      }
+      expect(splitHostSessionName(`${prefix}-${"a".repeat(44)}`)).toEqual({ prefix, slug: "a".repeat(44) });
+      expect(splitHostSessionName(`${prefix}-${"a".repeat(45)}`)).toBeNull();
+      expect(splitHostSessionName("dev4-shop")).toBeNull();
+    });
+
+    it("refuses live, staging, other-slot and other-site mounts", () => {
+      for (const slot of ["public", "staging", "dev1", "dev2", "dev3"]) {
+        if (slot === prefix) {
+          continue;
+        }
+        const sitesVolume = { ...upsert.nfsVolumes[0], path: `/srv/dy-storage/sites/shop/${slot}`, mountPath: `/sites/shop/${slot}` };
+        expect(validateHostContainerUpsertParams({ ...upsert, nfsVolumes: [sitesVolume, upsert.nfsVolumes[1]] }).ok, slot).toBe(false);
+      }
+      for (const config of ["shop", "shop-staging", "shop-dev1", "shop-dev2", "shop-dev3", `other-${prefix}`]) {
+        if (config === `shop-${prefix}`) {
+          continue;
+        }
+        const platformVolume = { ...upsert.nfsVolumes[1], path: `/srv/dy-storage/platform/${config}`, mountPath: `/platform/${config}` };
+        expect(validateHostContainerUpsertParams({ ...upsert, nfsVolumes: [upsert.nfsVolumes[0], platformVolume] }).ok, config).toBe(false);
+      }
+      const writableConfig = { ...upsert.nfsVolumes[1], readOnly: false };
+      expect(validateHostContainerUpsertParams({ ...upsert, nfsVolumes: [upsert.nfsVolumes[0], writableConfig] }).ok).toBe(false);
+      for (const volume of upsert.nfsVolumes) {
+        expect(validateHostContainerUpsertParams({ ...upsert, nfsVolumes: [volume] }).ok).toBe(false);
+      }
+    });
   });
 
   describe("pwt- (the Playwright runner, planning/65)", () => {
@@ -285,7 +378,7 @@ describe("self-hosted session op params", () => {
     const route = { cellId: CELL_ID, zone: ZONE, host: `staging-shop.${ZONE}` };
     expect(validateHostSessionRouteUpsertParams(route)).toEqual({ ok: true, params: route });
     expect(validateHostSessionRouteDeleteParams(route)).toEqual({ ok: true, params: route });
-    for (const host of [`*.${ZONE}`, `staging-shop.other.example`, `a.staging-shop.${ZONE}`, `dev1-shop.${ZONE}`, `shop.${ZONE}`]) {
+    for (const host of [`*.${ZONE}`, `staging-shop.other.example`, `a.staging-shop.${ZONE}`, `dev4-shop.${ZONE}`, `shop.${ZONE}`]) {
       expect(validateHostSessionRouteUpsertParams({ ...route, host }).ok, host).toBe(false);
     }
   });
