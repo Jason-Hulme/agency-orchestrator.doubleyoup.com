@@ -3384,11 +3384,16 @@ type WafEdgeSyncCustomOutcome = WafEdgeSyncApplied | WafEdgeSyncRefused | WafEdg
  * `rateLimit` is on every result of a run that reached the zone: the rate-limit part runs whatever
  * the custom part did (Amendment A10). It is absent only for notConfigured, busy and a failed zone
  * lookup, where nothing ran.
+ *
+ * `zoneId` (doubleyoup#938) is the Cloudflare zone id (32 lowercase hex characters) and is on every
+ * result of a run that resolved the zone: ok, a refusal of the custom part, writeFailed. app records it
+ * as the zone's tag for its Cloudflare read tools. Like `rateLimit` it is absent for notConfigured, busy
+ * and a failed zone lookup.
  */
 export type WafEdgeSyncResult =
-  | (WafEdgeSyncApplied & { rateLimit: WafEdgeSyncRateLimitReport })
-  | (WafEdgeSyncRefused & { rateLimit?: WafEdgeSyncRateLimitReport })
-  | (WafEdgeSyncWriteFailed & { rateLimit?: WafEdgeSyncRateLimitReport });
+  | (WafEdgeSyncApplied & { rateLimit: WafEdgeSyncRateLimitReport; zoneId?: string })
+  | (WafEdgeSyncRefused & { rateLimit?: WafEdgeSyncRateLimitReport; zoneId?: string })
+  | (WafEdgeSyncWriteFailed & { rateLimit?: WafEdgeSyncRateLimitReport; zoneId?: string });
 
 function wafEdgeSyncRefusal(zone: string, code: WafEdgeSyncRefusalCode, detail: string): WafEdgeSyncRefused {
   return { ok: false, op: "waf-edge-sync", zone, code, detail };
@@ -4007,7 +4012,7 @@ async function syncEdgeZone(params: WafEdgeSyncParams, token: string, budget: Ed
     customOutcome,
     budget,
   });
-  return { ...custom, rateLimit };
+  return { ...custom, rateLimit, zoneId: zone.id };
 }
 
 /**
