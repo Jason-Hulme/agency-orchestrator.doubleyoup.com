@@ -1357,6 +1357,7 @@ describe("per-op params validation (Worker side — twin of the app's rules)", (
       "r2-media-state",
       "r2-site-key-install",
       "r2-site-key-revoke",
+      "software-inventory-get",
       "tracking-param-rule-upsert",
       "waf-edge-sync",
       "waf-rule-upsert",
@@ -11580,6 +11581,9 @@ describe("POST /actuate route", () => {
       subnet: null,
       image: null,
       specLabel: null,
+      // The fixture has no latestReadyRevision, so no revision is read.
+      revision: null,
+      imageDigest: null,
     });
     vi.restoreAllMocks();
 
@@ -11598,6 +11602,8 @@ describe("POST /actuate route", () => {
       subnet: null,
       image: null,
       specLabel: null,
+      revision: null,
+      imageDigest: null,
     });
   });
 

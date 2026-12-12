@@ -117,6 +117,8 @@
 // The three hub#817 Cloud Run Playwright-run ops (planning/65 §12.5) are all idempotent: `cloudrun-pwt-get` is a
 // read; `cloudrun-pwt-upsert` answers created:false for a managed service with the same dy-spec and replaces one
 // with another dy-spec; `cloudrun-pwt-delete` treats an absent service as "already-absent".
+// `software-inventory-get` (app#236 Zero Wire, actuate-software-inventory.ts) is a read: one fixed GET of a
+// node's inventory report, directly or through its cell's relay.
 
 import type { Env } from "./env.js";
 import { actuateZoneCacheStats, type ZoneCacheStatsResult } from "./actuate-zone-cache-stats.js";
@@ -142,6 +144,8 @@ import {
   type AgentCliRemoveParams,
 } from "./dispatch-params-agent-cli.js";
 import { actuateAgentCliEventKeyInstall, actuateAgentCliRemove, type AgentCliOpResult } from "./actuate-agent-cli.js";
+import { validateSoftwareInventoryGetParams, type SoftwareInventoryGetParams } from "./dispatch-params-software-inventory.js";
+import { actuateSoftwareInventoryGet, type SoftwareInventoryGetResult } from "./actuate-software-inventory.js";
 import type { DispatchOp } from "./dispatch-verify.js";
 import {
   type CustomHostnameDeleteParams,
@@ -448,7 +452,7 @@ export interface ActuateContext {
 /** A fully-typed op definition: validate/actuate agree on the params type P. */
 interface OpDefinition<P> {
   validateParams(raw: unknown): ParamsVerdict<P>;
-  actuate(params: P, env: Env, context?: ActuateContext): Promise<ActuateResult | HostOpResult | HostSessionOpResult | ZoneCacheStatsResult | CfGraphqlReadResult | IpLockOpResult | AgentCliOpResult>;
+  actuate(params: P, env: Env, context?: ActuateContext): Promise<ActuateResult | HostOpResult | HostSessionOpResult | ZoneCacheStatsResult | CfGraphqlReadResult | IpLockOpResult | AgentCliOpResult | SoftwareInventoryGetResult>;
 }
 
 /**
@@ -458,7 +462,7 @@ interface OpDefinition<P> {
  */
 export interface RegisteredOp {
   validateParams(raw: unknown): ParamsVerdict<unknown>;
-  actuate(params: unknown, env: Env, context?: ActuateContext): Promise<ActuateResult | HostOpResult | HostSessionOpResult | ZoneCacheStatsResult | CfGraphqlReadResult | IpLockOpResult | AgentCliOpResult>;
+  actuate(params: unknown, env: Env, context?: ActuateContext): Promise<ActuateResult | HostOpResult | HostSessionOpResult | ZoneCacheStatsResult | CfGraphqlReadResult | IpLockOpResult | AgentCliOpResult | SoftwareInventoryGetResult>;
 }
 
 function defineOp<P>(definition: OpDefinition<P>): RegisteredOp {
@@ -657,6 +661,10 @@ export const DISPATCH_OP_REGISTRY: Record<DispatchOp, RegisteredOp> = {
   "gcp-instance-get": defineOp<GcpInstanceGetParams>({
     validateParams: validateGcpInstanceGetParams,
     actuate: (params, env) => readComputeInstanceAddress(params, env),
+  }),
+  "software-inventory-get": defineOp<SoftwareInventoryGetParams>({
+    validateParams: validateSoftwareInventoryGetParams,
+    actuate: (params, env) => actuateSoftwareInventoryGet(params, env),
   }),
   "gcp-subnet-create": defineOp<GcpSubnetCreateParams>({
     validateParams: validateGcpSubnetCreateParams,

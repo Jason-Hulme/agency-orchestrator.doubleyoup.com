@@ -278,6 +278,8 @@ interface FakeList {
 }
 
 const FAKE_ACCOUNT_ID = "acct-1";
+/** A dummy Cloudflare zone id: 32 lowercase hex characters, as Cloudflare returns it. */
+const FAKE_ZONE_ID = "0123456789abcdef0123456789abcdef";
 
 const PHASE_NAMES: Record<FakePhase, string> = {
   custom: "http_request_firewall_custom",
@@ -455,7 +457,7 @@ class FakeCloudflare {
     if (typeof init?.body === "string") body = JSON.parse(init.body) as Record<string, unknown>;
 
     if (path === "/client/v4/zones" && method === "GET") {
-      const zone: Record<string, unknown> = { id: "zone-1", name: parsed.searchParams.get("name"), account: { id: FAKE_ACCOUNT_ID } };
+      const zone: Record<string, unknown> = { id: FAKE_ZONE_ID, name: parsed.searchParams.get("name"), account: { id: FAKE_ACCOUNT_ID } };
       if (this.plan !== null) zone.plan = { legacy_id: this.plan };
       return jsonResponse({ success: true, result: [zone] });
     }
@@ -463,7 +465,7 @@ class FakeCloudflare {
       return this.handleList(method, path, parsed.searchParams, init?.body);
     }
     for (const candidate of FAKE_PHASES) {
-      if (path !== `/client/v4/zones/zone-1/rulesets/phases/${PHASE_NAMES[candidate]}/entrypoint` || method !== "GET") continue;
+      if (path !== `/client/v4/zones/${FAKE_ZONE_ID}/rulesets/phases/${PHASE_NAMES[candidate]}/entrypoint` || method !== "GET") continue;
       if (this.failRead === candidate) return jsonResponse({ success: false, errors: [{ message: "Authentication error" }] }, 403);
       const rules = this.rulesOf(candidate);
       if (rules === null) return jsonResponse({ success: false, errors: [{ message: "not found" }] }, 404);
@@ -471,10 +473,10 @@ class FakeCloudflare {
     }
 
     // Writes.
-    const ruleMatch = /^\/client\/v4\/zones\/zone-1\/rulesets\/(rs-custom|rs-managed|rs-ratelimit)\/rules(?:\/([^/]+))?$/.exec(path);
+    const ruleMatch = new RegExp(`^/client/v4/zones/${FAKE_ZONE_ID}/rulesets/(rs-custom|rs-managed|rs-ratelimit)/rules(?:/([^/]+))?$`).exec(path);
     let phase: FakePhase = "custom";
     let ruleId: string | null = null;
-    if (path === "/client/v4/zones/zone-1/rulesets" && method === "POST") {
+    if (path === `/client/v4/zones/${FAKE_ZONE_ID}/rulesets` && method === "POST") {
       const named = FAKE_PHASES.find((candidate) => PHASE_NAMES[candidate] === body?.phase);
       if (named === undefined) throw new Error(`entrypoint create for an unknown phase ${String(body?.phase)}`);
       phase = named;
@@ -1955,6 +1957,7 @@ describe("waf-edge-sync: actuation", () => {
       ownInfraSkipRule: "unset",
       rateLimit: { ok: true, created: [], patched: [], deleted: [], omittedClauses: [] },
       wpAdminIpList: { name: "doubleyoup_wpadmin_allow_ips", state: "missing" },
+      zoneId: FAKE_ZONE_ID,
     } satisfies WafEdgeSyncResult);
     expect(writeLog(fake)).toEqual(["POST entrypoint"]);
     expect(fake.customDescriptions()).toEqual(expectedOrder);
@@ -1986,7 +1989,7 @@ describe("waf-edge-sync: actuation", () => {
         validParams({ block: [{ key: "ban1", hosts: ["a.example.com"], ips: ["192.0.2.7"], uas: [] }] }),
         envWithToken(),
       );
-      expect(result).toMatchObject({ ok: false, op: "waf-edge-sync", zone: ZONE, code: "planTooSmall" });
+      expect(result).toMatchObject({ ok: false, op: "waf-edge-sync", zone: ZONE, code: "planTooSmall", zoneId: FAKE_ZONE_ID });
       expect(fake.writes).toEqual([]);
       vi.restoreAllMocks();
     }
@@ -2386,6 +2389,7 @@ describe("waf-edge-sync: actuation", () => {
       zone: ZONE,
       code: "writeFailed",
       landed: { created: [], patched: ["doubleyoup-edge-block:1"], deleted: [] },
+      zoneId: FAKE_ZONE_ID,
     });
     expect(fake.writes.some((write) => write.method === "DELETE")).toBe(false);
     expect(fake.customDescriptions()).toContain("doubleyoup-ban:old1");
@@ -2470,12 +2474,19 @@ describe("waf-edge-sync: actuation", () => {
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
       const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
       if (new URL(url).pathname === "/client/v4/zones") {
-        return jsonResponse({ success: true, result: [{ id: "zone-1", name: ZONE, plan: { legacy_id: "pro" } }] });
+        return jsonResponse({ success: true, result: [{ id: FAKE_ZONE_ID, name: ZONE, plan: { legacy_id: "pro" } }] });
       }
       return jsonResponse({ success: false, errors: [{ message: "Authentication error" }] }, 403);
     });
     const result = await actuateWafEdgeSync(validParams(), envWithToken());
+    expect(result).toMatchObject({ ok: false, code: "cloudflare", zoneId: FAKE_ZONE_ID });
+  });
+
+  it("carries no zoneId when the zone lookup fails", async () => {
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () => jsonResponse({ success: false, errors: [{ message: "Authentication error" }] }, 403));
+    const result = await actuateWafEdgeSync(validParams(), envWithToken());
     expect(result).toMatchObject({ ok: false, code: "cloudflare" });
+    expect("zoneId" in result).toBe(false);
   });
 });
 
@@ -3522,7 +3533,8 @@ describe("waf-rule-upsert: unchanged by the waf-edge-sync run limits", () => {
     // re-recorded when ID and VN joined the allow-list (hub#944);
     // re-recorded when PH and IN joined the allow-list (hub#995).
     // re-recorded when AI Assistant and AI Search joined the verified-category exemption (hub#997).
-    expect(await sha256Hex(transcript)).toBe("55ed50b00fb01ed37b7174d1074f7db2cfdd97c24f39b826042de904a04f9067");
+    // The fake zone id is mapped back to the old fixture id, so the recorded bytes stay the same.
+    expect(await sha256Hex(transcript.split(FAKE_ZONE_ID).join("zone-1"))).toBe("55ed50b00fb01ed37b7174d1074f7db2cfdd97c24f39b826042de904a04f9067");
   });
 });
 
@@ -4175,17 +4187,17 @@ describe("waf-edge-sync: every write kind, every answer that is not definite (re
     isTheWrite: (method: string, path: string) => boolean;
   }
   const writeKinds: WriteKind[] = [
-    { name: "custom entrypoint create", setUp: (fake) => { fake.customRules = null; }, params: validParams({ block: [ban("192.0.2.1")] }), isTheWrite: (method, path) => method === "POST" && path.endsWith("/zone-1/rulesets") },
+    { name: "custom entrypoint create", setUp: (fake) => { fake.customRules = null; }, params: validParams({ block: [ban("192.0.2.1")] }), isTheWrite: (method, path) => method === "POST" && path.endsWith(`/${FAKE_ZONE_ID}/rulesets`) },
     { name: "custom rule create", setUp: (fake) => { fake.customRules = agencyRulesOnly(); }, params: validParams({ block: [ban("192.0.2.1")] }), isTheWrite: (method, path) => method === "POST" && path.endsWith("/rs-custom/rules") },
     { name: "custom gain patch", setUp: (fake) => { fake.customRules = [{ id: "c1", ...buildEdgeChunkRule("block", 1, [kept]) } as FakeRule, ...baselineRulesInOrder()]; }, params: validParams({ block: [ban("192.0.2.1"), ban("192.0.2.3")] }), isTheWrite: (method, path) => method === "PATCH" && path.endsWith("/rules/c1") },
     { name: "custom move patch", setUp: (fake) => { const baseline = baselineRulesInOrder(); fake.customRules = [baseline[3], baseline[0], baseline[1], baseline[2], baseline[4], baseline[5]] as FakeRule[]; }, params: validParams(), isTheWrite: (method, path) => method === "PATCH" && path.endsWith("/rules/b-login") },
     { name: "empty chunk delete", setUp: (fake) => { fake.customRules = [{ id: "c1", ...buildEdgeChunkRule("block", 1, [kept]) } as FakeRule, { id: "c2", ...buildEdgeChunkRule("block", 2, [other]) } as FakeRule, ...baselineRulesInOrder()]; }, params: validParams({ block: [ban("192.0.2.1")] }), isTheWrite: (method, path) => method === "DELETE" && path.endsWith("/rules/c2") },
     { name: "duplicate delete", setUp: (fake) => { const chunk = { id: "c1", ...buildEdgeChunkRule("block", 1, [kept]) } as FakeRule; fake.customRules = [chunk, ...baselineRulesInOrder(), { ...chunk, id: "c1-copy" }]; }, params: validParams({ block: [ban("192.0.2.1")] }), isTheWrite: (method, path) => method === "DELETE" && path.endsWith("/rules/c1-copy") },
     { name: "legacy delete", setUp: (fake) => { fake.customRules = [{ id: "c1", ...buildEdgeChunkRule("block", 1, [kept]) } as FakeRule, ...baselineRulesInOrder(), { ...legacyRule }]; }, params: validParams({ block: [ban("192.0.2.1")], retireLegacy: true }), isTheWrite: (method, path) => method === "DELETE" && path.endsWith("/rules/l-0") },
-    { name: "Managed Ruleset entrypoint create", setUp: async (fake) => { await converge(fake, validParams({ block: [ban("192.0.2.1")] })); fake.managedRules = null; }, params: validParams({ block: [ban("192.0.2.1")], baseline: MANAGED_ON }), isTheWrite: (method, path) => method === "POST" && path.endsWith("/zone-1/rulesets") },
+    { name: "Managed Ruleset entrypoint create", setUp: async (fake) => { await converge(fake, validParams({ block: [ban("192.0.2.1")] })); fake.managedRules = null; }, params: validParams({ block: [ban("192.0.2.1")], baseline: MANAGED_ON }), isTheWrite: (method, path) => method === "POST" && path.endsWith(`/${FAKE_ZONE_ID}/rulesets`) },
     { name: "Managed Ruleset rule create", setUp: async (fake) => { await converge(fake, validParams({ block: [ban("192.0.2.1")] })); fake.managedRules = []; }, params: validParams({ block: [ban("192.0.2.1")], baseline: MANAGED_ON }), isTheWrite: (method, path) => method === "POST" && path.endsWith("/rs-managed/rules") },
     { name: "Managed Ruleset rollback patch", setUp: async (fake) => { fake.managedRules = []; await converge(fake, validParams({ block: [ban("192.0.2.1")], baseline: MANAGED_ON })); }, params: validParams({ block: [ban("192.0.2.1")], baseline: MANAGED_OFF }), isTheWrite: (method, path) => method === "PATCH" && path.includes("/rs-managed/rules/") },
-    { name: "rate-limit entrypoint create", setUp: async (fake) => { await converge(fake, validParams({ block: [ban("192.0.2.1")] })); fake.rateLimitRules = null; }, params: validParams({ block: [ban("192.0.2.1")], rateLimit: RATE_LIMIT_ON }), isTheWrite: (method, path) => method === "POST" && path.endsWith("/zone-1/rulesets") },
+    { name: "rate-limit entrypoint create", setUp: async (fake) => { await converge(fake, validParams({ block: [ban("192.0.2.1")] })); fake.rateLimitRules = null; }, params: validParams({ block: [ban("192.0.2.1")], rateLimit: RATE_LIMIT_ON }), isTheWrite: (method, path) => method === "POST" && path.endsWith(`/${FAKE_ZONE_ID}/rulesets`) },
     { name: "rate-limit rule create", setUp: async (fake) => { await converge(fake, validParams({ block: [ban("192.0.2.1")] })); fake.rateLimitRules = []; }, params: validParams({ block: [ban("192.0.2.1")], rateLimit: RATE_LIMIT_ON }), isTheWrite: (method, path) => method === "POST" && path.endsWith("/rs-ratelimit/rules") },
     { name: "rate-limit update patch", setUp: async (fake) => { fake.rateLimitRules = []; await converge(fake, validParams({ block: [ban("192.0.2.1")], rateLimit: RATE_LIMIT_ON })); }, params: validParams({ block: [ban("192.0.2.1")], rateLimit: RATE_LIMIT_CHANGED }), isTheWrite: (method, path) => method === "PATCH" && path.includes("/rs-ratelimit/rules/") },
     { name: "rate-limit switch-off patch", setUp: async (fake) => { fake.rateLimitRules = []; await converge(fake, validParams({ block: [ban("192.0.2.1")], rateLimit: RATE_LIMIT_ON })); }, params: validParams({ block: [ban("192.0.2.1")], rateLimit: RATE_LIMIT_OFF }), isTheWrite: (method, path) => method === "PATCH" && path.includes("/rs-ratelimit/rules/") },
@@ -5171,7 +5183,7 @@ describe("waf-edge-sync: probe-path rule (hub#835 Part B)", () => {
 // ── the app-owned IP lists (agency-orchestrator#132) ─────────────────────────────────────
 
 describe("waf-edge-sync: app-owned IP lists (agency-orchestrator#132)", () => {
-  const OWN_LIST_DESCRIPTION = edgeListDescription("zone-1");
+  const OWN_LIST_DESCRIPTION = edgeListDescription(FAKE_ZONE_ID);
   const SKIP_RULE: FakeRule = {
     id: "own-infra-skip",
     description: "agency own infra",

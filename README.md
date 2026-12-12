@@ -51,6 +51,7 @@ Worker never persists them anywhere else and we never hold them. See
 | `DY_SIGNING_PUBLIC_KEY` | secret | your account's ed25519 public key (SPKI PEM) from onboarding. `/actuate` checks each job with it. Unset, `/actuate` refuses every job |
 | `DY_SETUP_SECRET` | secret | agency-orchestrator#79: a secret you choose, at least 32 characters (for example `openssl rand -hex 32`). `POST /validate`, `GET /whoami` and `POST /complete` answer only a request with `Authorization: Bearer <DY_SETUP_SECRET>` or a signed control-plane job (header `X-DY-Dispatch-Proof`: base64 of the `{job, signature}` that `/actuate` takes; its nonce is spent). Any other request gets 401 before the Worker calls out. Type the value on the setup page (`GET /`) to use **Check my setup**. Unset, only a signed job is accepted. Proven requests to the three routes share a limit of 30 a minute per Worker (429 above it) |
 | `CELL_AGENT_URL` / `CELL_AGENT_TOKEN` | secrets | your **web-node** cell-agent base URL and bearer token. The `wp-cli`, `db-export` and `db-import` ops post to its `/exec` endpoint. The pair serves one cell only. `provision-ssh-keys` does not use it: see [SSH keys](#ssh-keys-provision-ssh-keys) |
+| `SOFTWARE_INVENTORY_CREDENTIALS` | secret (optional) | app#236: the bearers of the read-only `software-inventory-get` op, one JSON value: `{ "agents": { "<agent host>": "<bearer>" }, "relayTargets": { "<relay agent host>": { "<private IPv4>": "<target bearer>" } } }`. Each cell's web agent has its own entry, and a private node (the data node) has its own bearer under its own cell's relay only. A host or target with no entry is refused before any request; the op never uses `CELL_AGENT_URL` / `CELL_AGENT_TOKEN`. See [Software inventory](#software-inventory-software-inventory-get) |
 | `CELL_FILE_AGENT_URL` / `CELL_FILE_AGENT_TOKEN` | secrets (optional) | a fallback file-node agent for `r2-site-key-install`. A current job names its own agent, and the job's pair wins, so most agencies do not set them. Set both or neither |
 | `R2_EXPECTED_ACCOUNT_ID` | var (optional) | the Cloudflare account id that `R2_PROVISION_API_TOKEN` must belong to. When set, the `r2-media-*` and `r2-site-key-*` ops refuse any other account, and the media store ops (`media-*`, `/media/*`) use it as the account without a `GET /accounts` call and verify the token under it |
 | `MEDIA_SITE_SECRET` | secret | hub#222: at least 32 characters (for example `openssl rand -hex 32`). The root of every site's media credential for `POST /media/*`, see [Media soft delete](#media-soft-delete). Changing it invalidates every site's credential until `media-site-credential-install` runs again |
@@ -783,6 +784,39 @@ Success:
   of an existing bucket, or an answer or rule this Worker does not understand
   (for example an unknown lock condition type) is a failure. It is never
   reported as an empty rule list.
+
+## Software inventory (`software-inventory-get`)
+
+app#236 (Zero Wire): a read-only signed `/actuate` op. It fetches the software
+inventory report (app `docs/zero-wire-interfaces.md` §3) of one registered cell
+node and returns it to the app. The app builds the params from its node registry;
+the Worker checks their shape with the twin validator
+(`src/dispatch-params-software-inventory.ts`).
+
+- A web node with a public agent: `GET https://<agentUrl host>/software-inventory`
+  with that host's bearer. Timeout 80 s.
+- A private node (the data node): `GET https://<relay host>/software-inventory/relay?target=<private IPv4>`
+  through its own cell's web agent, with the relay's bearer and the target's
+  bearer (`X-Inventory-Target-Bearer`). The relay itself refuses a target outside
+  its cell. Timeout 35 s.
+
+The job names no path, command, port or free URL. Redirects are refused, the
+answer is capped at 2 MiB, and the report must be schema version 1 with a
+boolean `complete` and a `packages` list. Tokens are never in a result or a log.
+
+- Success: `{ "ok": true, "op": "software-inventory-get", "cellNodeId", "nodeName", "route": "direct" | "relay", "report" }`.
+  An empty inventory is a success with an empty `packages` list.
+- Failure: `{ "ok": false, "op": "software-inventory-get", "cellNodeId", "nodeName", "route", "reason", "httpStatus", "relayError", "detail" }`,
+  `reason` one of `not-configured`, `unreachable`, `timeout`, `redirect-refused`,
+  `agent-refused`, `relay-refused`, `too-large`, `malformed-report`. A failure
+  has no `report`, so it is never read as an empty inventory.
+
+Cost: one Worker invocation and one subrequest per node per collection.
+
+`cloudrun-service-get` also returns `revision` (the latest **ready** revision)
+and `imageDigest` (`sha256:<64 hex>` from that revision's container status, or
+`null`). It is one more Cloud Run GET when the service has a ready revision. The
+image tag is never taken as a digest.
 
 ## Local dev
 

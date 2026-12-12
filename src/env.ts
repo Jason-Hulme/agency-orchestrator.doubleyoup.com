@@ -202,6 +202,16 @@ export interface Env {
   // neither, set only as Worker secrets. Same v1 single-cell limit as CELL_AGENT_URL above.
   CELL_GATEWAY_AGENT_URL?: string;
   CELL_GATEWAY_AGENT_TOKEN?: string;
+  // app#236 Zero Wire: the credentials of `software-inventory-get` (src/actuate-software-inventory.ts), for
+  // EVERY cell and node of the agency, as one JSON secret:
+  //   { "agents": { "<agent host>": "<bearer>" },
+  //     "relayTargets": { "<relay agent host>": { "<target private IPv4>": "<target bearer>" } } }
+  // `agents` holds the bearer of each cell agent the op may read directly or use as a relay; `relayTargets`
+  // holds, under the relay of a cell, the bearer of each private node behind it (the data node's
+  // DY_METRICS_TOKEN). The signed job names the agent host and the target address; a host or address that
+  // is not here is refused before any request. There is NO fallback to CELL_AGENT_URL / CELL_AGENT_TOKEN.
+  // Unset => the op answers ok:false (not-configured) and sends nothing. Set only as a Worker secret.
+  SOFTWARE_INVENTORY_CREDENTIALS?: string;
   /** hub#43 L7: the Cloudflare account id R2_PROVISION_API_TOKEN must belong to. When set, the media ops refuse any other account. */
   R2_EXPECTED_ACCOUNT_ID?: string;
 
