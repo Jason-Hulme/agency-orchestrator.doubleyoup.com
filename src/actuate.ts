@@ -850,6 +850,12 @@ export type CloudRunServiceGetResult =
       subnet: string | null;
       image: string | null;
       specLabel: string | null;
+      // app#236 Zero Wire: the service's latest READY revision (short name) and the image digest Cloud Run
+      // resolved for that revision when it was created. `image` above may be a mutable tag; the digest is
+      // what the revision really runs. Null when the service has no ready revision, or the revision read
+      // failed, or Cloud Run reported no digest of the form sha256:<64 hex>.
+      revision: string | null;
+      imageDigest: string | null;
     }
   | { ok: false; op: "cloudrun-service-get"; serviceName: string; detail: string };
 
@@ -9699,6 +9705,7 @@ interface CloudRunService {
   labels?: Record<string, string>;
   reconciling?: boolean;
   latestCreatedRevision?: string;
+  latestReadyRevision?: string;
   terminalCondition?: { type?: string; state?: string; message?: string };
   /**
    * The deployed spec. The probe invoke reads its OWN DY_PROBE_TARGETS back from here, and
@@ -10237,6 +10244,8 @@ export async function readCloudRunService(params: CloudRunServiceGetParams, env:
       subnet: null,
       image: null,
       specLabel: null,
+      revision: null,
+      imageDigest: null,
     };
   }
 
@@ -10250,6 +10259,11 @@ export async function readCloudRunService(params: CloudRunServiceGetParams, env:
     uri = service.uri;
   }
   const egress = cloudRunEgressNames(service);
+  const revision = cloudRunShortName(service.latestReadyRevision);
+  let imageDigest: string | null = null;
+  if (revision !== null) {
+    imageDigest = await readCloudRunRevisionDigest({ serviceUrl, revision, accessToken: token.accessToken });
+  }
   return {
     ok: true,
     op: "cloudrun-service-get",
@@ -10264,7 +10278,60 @@ export async function readCloudRunService(params: CloudRunServiceGetParams, env:
     subnet: egress.subnet,
     image: cloudRunServiceImage(service),
     specLabel: nonEmptyStringOrNull(service.labels?.[CLOUD_RUN_SPEC_LABEL_KEY]),
+    revision,
+    imageDigest,
   };
+}
+
+/** A Cloud Run revision short name (`<service>-<5 digits>-<suffix>`); anything else is not read. */
+const CLOUD_RUN_REVISION_NAME_RE = /^[a-z][a-z0-9-]{0,99}$/;
+/** A resolved image digest. A tag is never accepted in its place. */
+const IMAGE_DIGEST_RE = /^sha256:[a-f0-9]{64}$/;
+
+/**
+ * app#236 Zero Wire: the image digest Cloud Run resolved for one revision of THIS service, or null.
+ * A READ of the revision resource only; it never invokes or starts the service. The URL is built
+ * from the service URL of the signed params and the revision short name, so it cannot leave the
+ * agency's own project, region and service. Cloud Run answers containerStatuses[].imageDigest either as
+ * `sha256:<hex>` or as `<image>@sha256:<hex>`; only the sha256 part is kept, and it must be exact.
+ * A failed read is logged and answers null ("digest not known"): the rest of cloudrun-service-get
+ * stays useful, and null is never read as a digest.
+ */
+async function readCloudRunRevisionDigest(input: { serviceUrl: string; revision: string; accessToken: string }): Promise<string | null> {
+  const { serviceUrl, revision, accessToken } = input;
+  if (!CLOUD_RUN_REVISION_NAME_RE.test(revision)) {
+    console.warn("cloudrun-service-get: revision name is not a Cloud Run revision name; digest not read.");
+    return null;
+  }
+  let response: Response;
+  try {
+    response = await fetch(`${serviceUrl}/revisions/${encodeURIComponent(revision)}`, { headers: gcpHeaders(accessToken) });
+  } catch (err) {
+    console.warn(`cloudrun-service-get: could not read revision ${revision}: ${errorMessage(err)}`);
+    return null;
+  }
+  const body = (await response.json().catch(() => null)) as { containerStatuses?: Array<{ imageDigest?: unknown }> } | null;
+  if (!response.ok || body === null) {
+    console.warn(`cloudrun-service-get: reading revision ${revision} failed with HTTP ${response.status}; digest not known.`);
+    return null;
+  }
+  const statuses = body.containerStatuses;
+  if (!Array.isArray(statuses) || statuses.length === 0) {
+    return null;
+  }
+  const reported = statuses[0]?.imageDigest;
+  if (typeof reported !== "string") {
+    return null;
+  }
+  const atIndex = reported.lastIndexOf("@");
+  let digest = reported;
+  if (atIndex >= 0) {
+    digest = reported.slice(atIndex + 1);
+  }
+  if (!IMAGE_DIGEST_RE.test(digest)) {
+    return null;
+  }
+  return digest;
 }
 
 /**
