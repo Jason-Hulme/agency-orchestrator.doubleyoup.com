@@ -4496,7 +4496,11 @@ describe("waf-edge-sync: random walk under small budgets, failed writes, duplica
   }
 });
 
-describe("waf-edge-sync: random add/remove sequences (property)", () => {
+// This seeded property test runs many sync rounds. It takes about 1.2 s alone, but it passed the 5 s default
+// under full `npm test` load on the harness box. The answers do not change; only the time limit is raised.
+const PROPERTY_TEST_TIMEOUT_MS = 30_000;
+
+describe("waf-edge-sync: random add/remove sequences (property)", { timeout: PROPERTY_TEST_TIMEOUT_MS }, () => {
   it("no still-wanted clause leaves its chunk, additions land before removals, and a present clause is never absent again", async () => {
     const random = seededRandom(20261029);
     const pick = <T>(values: readonly T[]): T => values[Math.floor(random() * values.length)] as T;

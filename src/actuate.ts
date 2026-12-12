@@ -85,6 +85,8 @@ import {
   siteSubnetDescriptionFor,
   splitCloudRunSessionServiceName,
   workersRoutePatternFor,
+  isSessionsFirewallRuleName,
+  sessionsFirewallAllowedShape,
 } from "./dispatch-params.js";
 import {
   EDGE_CACHE_PHASE,
@@ -428,9 +430,11 @@ export type GcpNetworkCreateResult =
     }
   | { ok: false; op: "gcp-network-create"; networkName: string; subnetName: string; detail: string };
 
-// firewalls.insert is async: "created" means Google ACCEPTED the insert.
+// firewalls.insert is async: "created" means Google ACCEPTED the insert. `allowedUpdated` is set only
+// when the rule already existed as the LEGACY sessions rule and this run updated its allowed list to
+// the current one (hub#940); the update was waited on, so the rule is current on return.
 export type GcpFirewallCreateResult =
-  | { ok: true; op: "gcp-firewall-create"; ruleName: string; status: GcpResourceStatus }
+  | { ok: true; op: "gcp-firewall-create"; ruleName: string; status: GcpResourceStatus; allowedUpdated?: true }
   | { ok: false; op: "gcp-firewall-create"; ruleName: string; detail: string };
 
 // `address` is the reserved IP read back after the insert, or null while Google is still
@@ -6849,6 +6853,157 @@ export async function actuateGcpNetworkCreate(
 // success, and a re-run with a different body under the same name is a no-op, not an update. The
 // insert is async; "created" means Google ACCEPTED it (nothing in the cell bring-up depends on a
 // rule having finished propagating before the next step).
+//
+// ONE exception (hub#940): the cell's sessions rule `dy-cell-<region>-sessions-to-nodes`. The rule is
+// ensured on every session open, so this is where an existing cell picks up the Redis port range.
+// On a 409 for that name with a request in the CURRENT shape, the live rule is read: if it is exactly
+// the LEGACY sessions rule, its allowed list is patched to the current one and the patch is waited
+// on. It converges one way only. A live current rule with a legacy request stays a no-op (the Redis
+// ports are never stripped), and a live rule that matches neither shape stays a no-op (a foreign
+// rule is never adopted or overwritten).
+
+/** What firewalls.get answers with (the fields the sessions-rule converge compares). */
+interface ComputeFirewallResponse {
+  network?: string;
+  direction?: string;
+  allowed?: Array<{ IPProtocol?: string; ports?: string[] }>;
+  denied?: unknown[];
+  sourceRanges?: string[];
+  sourceTags?: string[];
+  sourceServiceAccounts?: string[];
+  targetTags?: string[];
+  targetServiceAccounts?: string[];
+  error?: ComputeInsertResponse["error"];
+}
+
+/** Map validated allowed entries onto Google's shape: `protocol` -> `IPProtocol`; `ports` only when present. */
+function computeFirewallAllowedOf(allowed: GcpFirewallCreateParams["allowed"]): Array<Record<string, unknown>> {
+  return allowed.map((entry) => {
+    const rule: Record<string, unknown> = { IPProtocol: entry.protocol };
+    if (entry.ports !== undefined) {
+      rule.ports = [...entry.ports];
+    }
+    return rule;
+  });
+}
+
+/**
+ * True when the live rule is EXACTLY the legacy sessions rule for these params: same network, INGRESS,
+ * the same source ranges and target tags, the legacy allowed list, and nothing else that widens or
+ * narrows it (no denied list, no source or target service accounts, no source tags).
+ */
+function isLiveLegacySessionsRule(live: ComputeFirewallResponse, params: GcpFirewallCreateParams): boolean {
+  const networkSuffix = `/projects/${params.project}/global/networks/${params.networkName}`;
+  if (typeof live.network !== "string" || !live.network.endsWith(networkSuffix)) {
+    return false;
+  }
+  if (live.direction !== "INGRESS") {
+    return false;
+  }
+  if (JSON.stringify(live.sourceRanges ?? []) !== JSON.stringify(params.sourceRanges)) {
+    return false;
+  }
+  if (JSON.stringify(live.targetTags ?? []) !== JSON.stringify(params.targetTags)) {
+    return false;
+  }
+  const hasExtraScope =
+    (live.denied ?? []).length > 0 ||
+    (live.sourceTags ?? []).length > 0 ||
+    (live.sourceServiceAccounts ?? []).length > 0 ||
+    (live.targetServiceAccounts ?? []).length > 0;
+  if (hasExtraScope) {
+    return false;
+  }
+  if (!Array.isArray(live.allowed)) {
+    return false;
+  }
+  // Google answers `IPProtocol`; the shape check speaks `protocol`. A port-less entry has no `ports`.
+  const liveAllowed: GcpFirewallCreateParams["allowed"] = [];
+  for (const entry of live.allowed) {
+    if (entry.ports === undefined) {
+      liveAllowed.push({ protocol: entry.IPProtocol as GcpFirewallCreateParams["allowed"][number]["protocol"] });
+      continue;
+    }
+    liveAllowed.push({
+      protocol: entry.IPProtocol as GcpFirewallCreateParams["allowed"][number]["protocol"],
+      ports: entry.ports,
+    });
+  }
+  return sessionsFirewallAllowedShape(liveAllowed) === "legacy";
+}
+
+/**
+ * The 409 path of the sessions rule (see the section comment): read the live rule and, when it is the
+ * legacy sessions rule, patch its allowed list to the requested current one and wait for the patch.
+ * Returns the op result. A read or patch failure is ok:false: the converge state is unknown, and the
+ * op is idempotent, so a re-run reads again.
+ */
+async function convergeLegacySessionsFirewallRule(input: {
+  params: GcpFirewallCreateParams;
+  projectPath: string;
+  accessToken: string;
+}): Promise<GcpFirewallCreateResult> {
+  const { params, projectPath, accessToken } = input;
+  const { project, ruleName } = params;
+  const failure = (detail: string): GcpFirewallCreateResult => ({ ok: false, op: "gcp-firewall-create", ruleName, detail });
+  const alreadyExisted: GcpFirewallCreateResult = { ok: true, op: "gcp-firewall-create", ruleName, status: "already-existed" };
+  const ruleUrl = `${projectPath}/global/firewalls/${encodeURIComponent(ruleName)}`;
+
+  let readResponse: Response;
+  try {
+    readResponse = await fetch(ruleUrl, { headers: gcpHeaders(accessToken) });
+  } catch (err) {
+    return failure(`firewall rule "${ruleName}" already exists, but reading it to check its ports failed — could not reach Google Compute Engine: ${errorMessage(err)}`);
+  }
+  const live = (await readResponse.json().catch(() => null)) as ComputeFirewallResponse | null;
+  if (!readResponse.ok || live === null) {
+    return failure(
+      `firewall rule "${ruleName}" already exists, but reading it to check its ports failed with HTTP ${readResponse.status}` +
+        `${googleErrorMessage(live)} — re-run to resume.`,
+    );
+  }
+  if (!isLiveLegacySessionsRule(live, params)) {
+    // Already current, or a foreign body: leave it exactly as it is.
+    return alreadyExisted;
+  }
+
+  let patchResponse: Response;
+  try {
+    patchResponse = await fetch(ruleUrl, {
+      method: "PATCH",
+      headers: gcpHeaders(accessToken),
+      body: JSON.stringify({ allowed: computeFirewallAllowedOf(params.allowed) }),
+    });
+  } catch (err) {
+    return failure(`could not reach Google Compute Engine to update firewall rule "${ruleName}": ${errorMessage(err)}`);
+  }
+  const patchBody = (await patchResponse.json().catch(() => null)) as ComputeInsertResponse | null;
+  if (patchResponse.status === 401 || patchResponse.status === 403) {
+    return failure(
+      `Google Cloud denied the firewall rule "${ruleName}" update (HTTP ${patchResponse.status})${googleErrorMessage(patchBody)} — ` +
+        `the service account needs compute.firewalls.update (e.g. roles/compute.securityAdmin) on project "${project}".`,
+    );
+  }
+  if (!patchResponse.ok) {
+    return failure(`firewall rule "${ruleName}" update failed with HTTP ${patchResponse.status}${googleErrorMessage(patchBody)}.`);
+  }
+  const operationName = patchBody?.name;
+  if (!operationName) {
+    return failure(
+      `Compute Engine returned HTTP ${patchResponse.status} but no operation — cannot confirm the firewall rule "${ruleName}" update was accepted.`,
+    );
+  }
+  const waited = await waitForComputeOperation({
+    waitUrl: `${projectPath}/global/operations/${encodeURIComponent(operationName)}/wait`,
+    accessToken,
+    what: `firewall rule "${ruleName}"`,
+    verb: "update",
+  });
+  if (!waited.ok) {
+    return failure(waited.detail);
+  }
+  return { ok: true, op: "gcp-firewall-create", ruleName, status: "already-existed", allowedUpdated: true };
+}
 
 export async function actuateGcpFirewallCreate(
   params: GcpFirewallCreateParams,
@@ -6865,13 +7020,7 @@ export async function actuateGcpFirewallCreate(
 
   // Map the validated entries onto Google's shape: `protocol` -> `IPProtocol` ("all" is Google's
   // own spelling for every protocol); `ports` rides only when present. Every list is rebuilt fresh.
-  const allowed = params.allowed.map((entry) => {
-    const rule: Record<string, unknown> = { IPProtocol: entry.protocol };
-    if (entry.ports !== undefined) {
-      rule.ports = [...entry.ports];
-    }
-    return rule;
-  });
+  const allowed = computeFirewallAllowedOf(params.allowed);
 
   const outcome = await insertComputeResource({
     url: `${projectPath}/global/firewalls`,
@@ -6890,6 +7039,15 @@ export async function actuateGcpFirewallCreate(
   });
   if (outcome.kind === "failed") {
     return failure(outcome.detail);
+  }
+  // hub#940: only the sessions rule with a CURRENT-shape request may converge a live legacy rule.
+  // Every other 409 (any other rule name, or a legacy-shape request) keeps the no-op.
+  const convergesSessionsRule =
+    outcome.kind === "already-existed" &&
+    isSessionsFirewallRuleName(ruleName) &&
+    sessionsFirewallAllowedShape(params.allowed) === "current";
+  if (convergesSessionsRule) {
+    return convergeLegacySessionsFirewallRule({ params, projectPath, accessToken: token.accessToken });
   }
   return { ok: true, op: "gcp-firewall-create", ruleName, status: outcome.kind };
 }

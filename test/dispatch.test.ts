@@ -621,7 +621,7 @@ const CLOUD_RUN_PROBE_REF_PARAMS = { project: "dy-agency-proof", region: "austra
 // this marker up to, not including, the next section rule after it). Changing the block means changing
 // BOTH twins and BOTH pins in one go.
 const TWIN_BLOCK_START_MARKER = "// ── planning/49: the agency-side ephemeral-compute ops";
-const TWIN_BLOCK_SHA256 = "6474aac1467440b230cd64c57e8825d72981478f188a9ed3998a571867f86ef6";
+const TWIN_BLOCK_SHA256 = "e6d8c709c7bcb8398101c221d4fb5405f5bdd8df31a496e6649606034b72df07";
 
 function planning49Job(op: DispatchJob["op"], params: unknown, nonce: string): DispatchJob {
   return sampleJob({ op, params: JSON.stringify(params), nonce });
@@ -4828,17 +4828,33 @@ describe("per-op params validation (Worker side — twin of the app's rules)", (
       networkName: "dy-cell-australia-southeast2",
       ruleName: "dy-cell-australia-southeast2-sessions-to-nodes",
       allowed: [
-        { protocol: "tcp", ports: ["3306", "2049"] },
+        { protocol: "tcp", ports: ["3306", "2049", "22000-32767"] },
         { protocol: "udp", ports: ["2049"] },
       ],
       sourceRanges: ["10.20.128.0/17"],
       targetTags: ["dy-cell-australia-southeast2-node"],
     });
     expect(validateGcpFirewallCreateParams(sessionsRule)).toEqual({ ok: true, params: sessionsRule });
+    // hub#940 transition window: the LEGACY shape (no Redis range) is still accepted.
+    const legacyRule = {
+      ...sessionsRule,
+      allowed: [
+        { protocol: "tcp", ports: ["3306", "2049"] },
+        { protocol: "udp", ports: ["2049"] },
+      ],
+    };
+    expect(validateGcpFirewallCreateParams(legacyRule)).toEqual({ ok: true, params: legacyRule });
     const bad = (overrides: Record<string, unknown>) => validateGcpFirewallCreateParams({ ...sessionsRule, ...overrides });
     expectRefused(bad({ sourceRanges: ["0.0.0.0/0"] }), /^a sessions rule must have exactly the source range 10\.20\.128\.0\/17/);
     expectRefused(bad({ sourceRanges: ["10.20.128.0/17", "10.20.4.0/24"] }), /^a sessions rule must have exactly the source range/);
-    expectRefused(bad({ allowed: [{ protocol: "all" }] }), /^a sessions rule must allow exactly tcp 3306 and 2049, then udp 2049/);
+    const allowedRefusal = /^a sessions rule must allow exactly tcp 3306, 2049 and 22000-32767, then udp 2049 \(or the legacy tcp 3306 and 2049, then udp 2049\)/;
+    expectRefused(bad({ allowed: [{ protocol: "all" }] }), allowedRefusal);
+    // A third shape is refused: a wider Redis range, a reordered list, and the Redis range on udp too.
+    expectRefused(bad({ allowed: [{ protocol: "tcp", ports: ["3306", "2049", "1024-65535"] }, { protocol: "udp", ports: ["2049"] }] }), allowedRefusal);
+    expectRefused(bad({ allowed: [{ protocol: "udp", ports: ["2049"] }, { protocol: "tcp", ports: ["3306", "2049", "22000-32767"] }] }), allowedRefusal);
+    expectRefused(bad({ allowed: [{ protocol: "tcp", ports: ["3306", "2049", "22000-32767"] }, { protocol: "udp", ports: ["2049", "22000-32767"] }] }), allowedRefusal);
+    // The legacy allowed list does not loosen any other part of the rule.
+    expectRefused(validateGcpFirewallCreateParams({ ...legacyRule, sourceRanges: ["0.0.0.0/0"] }), /^a sessions rule must have exactly the source range/);
     expectRefused(bad({ targetTags: ["dy-gateway"] }), /^a sessions rule must target exactly/);
     expectRefused(bad({ networkName: "default" }), /^a sessions rule must attach to "dy-cell-australia-southeast2"/);
     expectRefused(bad({ ruleName: "dy-cell-a-b-c-sessions-to-nodes" }), /^a sessions rule must be named dy-cell-<region>-sessions-to-nodes/);
@@ -9673,6 +9689,205 @@ describe("POST /actuate route", () => {
 
     const response = await worker.fetch(actuateRequest({ job, signature }), envWith({ GCP_SERVICE_ACCOUNT_KEY: serviceAccountKey }));
     expect(await response.json()).toEqual({ ok: true, op: "gcp-firewall-create", ruleName: "dy-cell-allow-gateway-ssh", status: "already-existed" });
+    expect(computeCalls(calls)).toHaveLength(1);
+  });
+
+  // ── hub#940: the sessions rule converges one way (legacy -> current) on a 409 ──────────
+
+  const SESSIONS_RULE_NAME = "dy-cell-australia-southeast1-sessions-to-nodes";
+  const SESSIONS_RULE_URL = `${GCP_PROJECT_URL}/global/firewalls/${SESSIONS_RULE_NAME}`;
+  const CURRENT_SESSIONS_ALLOWED = [
+    { protocol: "tcp", ports: ["3306", "2049", "22000-32767"] },
+    { protocol: "udp", ports: ["2049"] },
+  ];
+  const LEGACY_SESSIONS_ALLOWED = [
+    { protocol: "tcp", ports: ["3306", "2049"] },
+    { protocol: "udp", ports: ["2049"] },
+  ];
+  function sessionsRuleJob(allowed: unknown): DispatchJob {
+    return gcpFirewallCreateJob({
+      params: JSON.stringify({
+        project: "dy-agency-proof",
+        networkName: "dy-cell-australia-southeast1",
+        ruleName: SESSIONS_RULE_NAME,
+        allowed,
+        sourceRanges: ["10.20.128.0/17"],
+        targetTags: ["dy-cell-australia-southeast1-node"],
+      }),
+    });
+  }
+  /** What firewalls.get answers for the sessions rule, with Google's `IPProtocol` spelling. */
+  function liveSessionsRule(allowed: Array<{ protocol: string; ports?: string[] }>, overrides: Record<string, unknown> = {}) {
+    return {
+      body: {
+        name: SESSIONS_RULE_NAME,
+        network: "https://www.googleapis.com/compute/v1/projects/dy-agency-proof/global/networks/dy-cell-australia-southeast1",
+        direction: "INGRESS",
+        priority: 1000,
+        allowed: allowed.map((entry) => ({ IPProtocol: entry.protocol, ports: entry.ports })),
+        sourceRanges: ["10.20.128.0/17"],
+        targetTags: ["dy-cell-australia-southeast1-node"],
+        ...overrides,
+      },
+    };
+  }
+  const SESSIONS_409 = alreadyExists409(`projects/dy-agency-proof/global/firewalls/${SESSIONS_RULE_NAME}`);
+
+  it("gcp-firewall-create (hub#940): a live LEGACY sessions rule and a CURRENT request -> PATCH the allowed list, wait, report success", async () => {
+    vi.setSystemTime(new Date(FREEZE_MS));
+    const job = sessionsRuleJob(CURRENT_SESSIONS_ALLOWED);
+    const signature = await signAsApp(job, privateKey);
+    const calls = mockGcpApiQueue([
+      SESSIONS_409,
+      liveSessionsRule(LEGACY_SESSIONS_ALLOWED),
+      { body: { name: "operation-fw-patch", status: "RUNNING", operationType: "patch" } },
+      { body: { name: "operation-fw-patch", status: "DONE" } },
+    ]);
+
+    const response = await worker.fetch(actuateRequest({ job, signature }), envWith({ GCP_SERVICE_ACCOUNT_KEY: serviceAccountKey }));
+    const resultBody = await response.json();
+    expect(resultBody).toEqual({
+      ok: true,
+      op: "gcp-firewall-create",
+      ruleName: SESSIONS_RULE_NAME,
+      status: "already-existed",
+      allowedUpdated: true,
+    });
+    expect(JSON.stringify(resultBody)).not.toContain(GCP_ACCESS_TOKEN);
+
+    const [insertCall, readCall, patchCall, waitCall] = computeCalls(calls);
+    expect(insertCall.method).toBe("POST");
+    expect(insertCall.url).toBe(`${GCP_PROJECT_URL}/global/firewalls`);
+    expect(readCall.method).toBe("GET");
+    expect(readCall.url).toBe(SESSIONS_RULE_URL);
+    expect(patchCall.method).toBe("PATCH");
+    expect(patchCall.url).toBe(SESSIONS_RULE_URL);
+    expect(patchCall.auth).toBe(`Bearer ${GCP_ACCESS_TOKEN}`);
+    // Only the allowed list changes; the network, sources and targets are left as they are.
+    expect(patchCall.body).toEqual({
+      allowed: [
+        { IPProtocol: "tcp", ports: ["3306", "2049", "22000-32767"] },
+        { IPProtocol: "udp", ports: ["2049"] },
+      ],
+    });
+    expect(waitCall.method).toBe("POST");
+    expect(waitCall.url).toBe(`${GCP_PROJECT_URL}/global/operations/operation-fw-patch/wait`);
+    expect(computeCalls(calls)).toHaveLength(4);
+  });
+
+  it("gcp-firewall-create (hub#940): a failed PATCH or a failed wait is ok:false (the converge is not reported as done)", async () => {
+    vi.setSystemTime(new Date(FREEZE_MS));
+    const denied = sessionsRuleJob(CURRENT_SESSIONS_ALLOWED);
+    mockGcpApiQueue([SESSIONS_409, liveSessionsRule(LEGACY_SESSIONS_ALLOWED), denied403("compute.firewalls.update")]);
+    const deniedResponse = await worker.fetch(
+      actuateRequest({ job: denied, signature: await signAsApp(denied, privateKey) }),
+      envWith({ GCP_SERVICE_ACCOUNT_KEY: serviceAccountKey }),
+    );
+    const deniedBody = (await deniedResponse.json()) as { ok: boolean; detail: string };
+    expect(deniedBody.ok).toBe(false);
+    expect(deniedBody.detail).toMatch(/denied the firewall rule "dy-cell-australia-southeast1-sessions-to-nodes" update \(HTTP 403\)/);
+    expect(deniedBody.detail).toMatch(/compute\.firewalls\.update/);
+    vi.restoreAllMocks();
+
+    const failedWait = sessionsRuleJob(CURRENT_SESSIONS_ALLOWED);
+    mockGcpApiQueue([
+      SESSIONS_409,
+      liveSessionsRule(LEGACY_SESSIONS_ALLOWED),
+      { body: { name: "operation-fw-patch", status: "RUNNING" } },
+      { body: { name: "operation-fw-patch", status: "DONE", error: { errors: [{ code: "INVALID_USAGE", message: "bad patch" }] } } },
+    ]);
+    const failedWaitResponse = await worker.fetch(
+      actuateRequest({ job: failedWait, signature: await signAsApp(failedWait, privateKey) }),
+      envWith({ GCP_SERVICE_ACCOUNT_KEY: serviceAccountKey }),
+    );
+    const failedWaitBody = (await failedWaitResponse.json()) as { ok: boolean; detail: string };
+    expect(failedWaitBody.ok).toBe(false);
+    expect(failedWaitBody.detail).toMatch(/update operation failed/);
+  });
+
+  it("gcp-firewall-create (hub#940): a live CURRENT sessions rule and a LEGACY request is a no-op — the Redis ports are never stripped", async () => {
+    vi.setSystemTime(new Date(FREEZE_MS));
+    const job = sessionsRuleJob(LEGACY_SESSIONS_ALLOWED);
+    const signature = await signAsApp(job, privateKey);
+    const calls = mockGcpApiQueue([SESSIONS_409]);
+
+    const response = await worker.fetch(actuateRequest({ job, signature }), envWith({ GCP_SERVICE_ACCOUNT_KEY: serviceAccountKey }));
+    expect(await response.json()).toEqual({ ok: true, op: "gcp-firewall-create", ruleName: SESSIONS_RULE_NAME, status: "already-existed" });
+    // A legacy request never reads or writes the live rule: only the insert ran.
+    expect(computeCalls(calls)).toHaveLength(1);
+  });
+
+  it("gcp-firewall-create (hub#940): a live CURRENT sessions rule and a CURRENT request is a no-op (read, no write)", async () => {
+    vi.setSystemTime(new Date(FREEZE_MS));
+    const job = sessionsRuleJob(CURRENT_SESSIONS_ALLOWED);
+    const signature = await signAsApp(job, privateKey);
+    const calls = mockGcpApiQueue([SESSIONS_409, liveSessionsRule(CURRENT_SESSIONS_ALLOWED)]);
+
+    const response = await worker.fetch(actuateRequest({ job, signature }), envWith({ GCP_SERVICE_ACCOUNT_KEY: serviceAccountKey }));
+    expect(await response.json()).toEqual({ ok: true, op: "gcp-firewall-create", ruleName: SESSIONS_RULE_NAME, status: "already-existed" });
+    expect(computeCalls(calls).map((call) => call.method)).toEqual(["POST", "GET"]);
+  });
+
+  it("gcp-firewall-create (hub#940): a live sessions rule that matches NEITHER shape is a no-op — a foreign rule is never overwritten", async () => {
+    vi.setSystemTime(new Date(FREEZE_MS));
+    const foreignBodies = [
+      liveSessionsRule([{ protocol: "tcp", ports: ["3306"] }]),
+      liveSessionsRule([{ protocol: "all" }]),
+      liveSessionsRule(LEGACY_SESSIONS_ALLOWED, { sourceRanges: ["0.0.0.0/0"] }),
+      liveSessionsRule(LEGACY_SESSIONS_ALLOWED, { targetTags: ["dy-gateway"] }),
+      liveSessionsRule(LEGACY_SESSIONS_ALLOWED, { network: "https://www.googleapis.com/compute/v1/projects/dy-agency-proof/global/networks/default" }),
+      liveSessionsRule(LEGACY_SESSIONS_ALLOWED, { sourceServiceAccounts: ["someone@dy-agency-proof.iam.gserviceaccount.com"] }),
+    ];
+    for (const foreignBody of foreignBodies) {
+      const job = sessionsRuleJob(CURRENT_SESSIONS_ALLOWED);
+      const signature = await signAsApp(job, privateKey);
+      const calls = mockGcpApiQueue([SESSIONS_409, foreignBody]);
+
+      const response = await worker.fetch(actuateRequest({ job, signature }), envWith({ GCP_SERVICE_ACCOUNT_KEY: serviceAccountKey }));
+      expect(await response.json()).toEqual({ ok: true, op: "gcp-firewall-create", ruleName: SESSIONS_RULE_NAME, status: "already-existed" });
+      expect(computeCalls(calls).map((call) => call.method)).toEqual(["POST", "GET"]);
+      vi.restoreAllMocks();
+    }
+  });
+
+  it("gcp-firewall-create (hub#940): a 409 on any OTHER rule name keeps the plain no-op, even with the current sessions ports", async () => {
+    vi.setSystemTime(new Date(FREEZE_MS));
+    const job = gcpFirewallCreateJob({
+      params: JSON.stringify({
+        project: "dy-agency-proof",
+        networkName: "dy-cell-australia-southeast1",
+        ruleName: "dy-cell-australia-southeast1-run-to-nodes",
+        allowed: CURRENT_SESSIONS_ALLOWED,
+        sourceRanges: ["10.20.4.0/24"],
+        targetTags: ["dy-cell-australia-southeast1-node"],
+      }),
+    });
+    const signature = await signAsApp(job, privateKey);
+    const calls = mockGcpApiQueue([alreadyExists409("projects/dy-agency-proof/global/firewalls/dy-cell-australia-southeast1-run-to-nodes")]);
+
+    const response = await worker.fetch(actuateRequest({ job, signature }), envWith({ GCP_SERVICE_ACCOUNT_KEY: serviceAccountKey }));
+    expect(await response.json()).toEqual({
+      ok: true,
+      op: "gcp-firewall-create",
+      ruleName: "dy-cell-australia-southeast1-run-to-nodes",
+      status: "already-existed",
+    });
+    expect(computeCalls(calls)).toHaveLength(1);
+  });
+
+  it("gcp-firewall-create (hub#940): a NEW sessions rule is a plain insert with the current shape (no read, no patch)", async () => {
+    vi.setSystemTime(new Date(FREEZE_MS));
+    const job = sessionsRuleJob(CURRENT_SESSIONS_ALLOWED);
+    const signature = await signAsApp(job, privateKey);
+    const calls = mockGcpApiQueue([{ body: { name: "operation-fw", status: "RUNNING" } }]);
+
+    const response = await worker.fetch(actuateRequest({ job, signature }), envWith({ GCP_SERVICE_ACCOUNT_KEY: serviceAccountKey }));
+    expect(await response.json()).toEqual({ ok: true, op: "gcp-firewall-create", ruleName: SESSIONS_RULE_NAME, status: "created" });
+    const [insertCall] = computeCalls(calls);
+    expect((insertCall.body as { allowed: unknown }).allowed).toEqual([
+      { IPProtocol: "tcp", ports: ["3306", "2049", "22000-32767"] },
+      { IPProtocol: "udp", ports: ["2049"] },
+    ]);
     expect(computeCalls(calls)).toHaveLength(1);
   });
 
