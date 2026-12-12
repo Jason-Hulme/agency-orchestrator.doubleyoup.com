@@ -2898,7 +2898,8 @@ export function validateGcpNetworkCreateParams(raw: unknown): ParamsVerdict<GcpN
 //
 // IDEMPOTENT: the insert treats Google's 409 alreadyExists as success (a re-run resumes). Registered
 // `true` in AGENCY_OP_IDEMPOTENT. Note that idempotence is by NAME — a re-run with a different body
-// under the same ruleName is a no-op, not an update.
+// under the same ruleName is a no-op, not an update. The ONE exception is the cell's sessions rule
+// (hub#940): a live LEGACY sessions rule is updated to a requested current one (actuateGcpFirewallCreate).
 
 export const GCP_FIREWALL_PROTOCOLS = ["tcp", "udp", "icmp", "all"] as const;
 export type GcpFirewallProtocol = (typeof GCP_FIREWALL_PROTOCOLS)[number];
@@ -4829,22 +4830,72 @@ export function cellSessionsFirewallRuleNameFor(region: string): string {
 }
 
 /**
- * The exact sessions rule (hub#93 §2, decision D4): from the session supernet to the cell's node tag,
- * tcp 3306 (MariaDB) and tcp+udp 2049 (NFS). It mirrors the probe's `<cell>-run-to-nodes` rule
+ * The sessions rule's allowed list (hub#940): tcp 3306 (MariaDB), tcp 2049 (NFS) and tcp 22000-32767
+ * (the per-site Redis listeners on the web nodes, infra#514), then udp 2049 (NFS).
+ */
+export const SESSIONS_FIREWALL_ALLOWED: readonly GcpFirewallAllowed[] = [
+  { protocol: "tcp", ports: ["3306", "2049", "22000-32767"] },
+  { protocol: "udp", ports: ["2049"] },
+];
+
+/**
+ * The LEGACY sessions allowed list (hub#93 §2), before hub#940 added the Redis range. Existing cells
+ * still carry it, and an orchestrator that has not taken hub#940 still sends it. The validator keeps
+ * accepting it for good, and gcp-firewall-create converges a live legacy rule to the current list
+ * (one way only: a current rule is never narrowed back).
+ */
+export const LEGACY_SESSIONS_FIREWALL_ALLOWED: readonly GcpFirewallAllowed[] = [
+  { protocol: "tcp", ports: ["3306", "2049"] },
+  { protocol: "udp", ports: ["2049"] },
+];
+
+/** A fresh copy of an allowed list, so no caller can mutate a shared constant through its params. */
+function copyFirewallAllowedList(allowed: readonly GcpFirewallAllowed[]): GcpFirewallAllowed[] {
+  const copies: GcpFirewallAllowed[] = [];
+  for (const entry of allowed) {
+    if (entry.ports === undefined) {
+      copies.push({ protocol: entry.protocol });
+      continue;
+    }
+    copies.push({ protocol: entry.protocol, ports: [...entry.ports] });
+  }
+  return copies;
+}
+
+/**
+ * Which canonical sessions allowed list `allowed` is EXACTLY: "current", "legacy", or null for any
+ * other list. Order matters: both lists are built in one fixed order.
+ */
+export function sessionsFirewallAllowedShape(allowed: readonly GcpFirewallAllowed[]): "current" | "legacy" | null {
+  const allowedJson = JSON.stringify(allowed);
+  if (allowedJson === JSON.stringify(SESSIONS_FIREWALL_ALLOWED)) {
+    return "current";
+  }
+  if (allowedJson === JSON.stringify(LEGACY_SESSIONS_FIREWALL_ALLOWED)) {
+    return "legacy";
+  }
+  return null;
+}
+
+/** True when `ruleName` has the sessions rule's name form `dy-cell-<anything>-sessions-to-nodes`. */
+export function isSessionsFirewallRuleName(ruleName: string): boolean {
+  return /^dy-cell-(.+)-sessions-to-nodes$/.test(ruleName);
+}
+
+/**
+ * The exact sessions rule (hub#93 §2, decision D4; hub#940): from the session supernet to the cell's
+ * node tag, with SESSIONS_FIREWALL_ALLOWED. It mirrors the probe's `<cell>-run-to-nodes` rule
  * (orchestrator cellRunIngressPolicy) with the supernet as its source, and is created with the
- * existing gcp-firewall-create. One rule per cell: every site needs the same ports on the same two
- * hosts, so a per-site rule would add no isolation — the per-site exports and grants are the
- * isolation layer.
+ * existing gcp-firewall-create. One rule per cell: every site needs the same ports on the same
+ * hosts, so a per-site rule would add no isolation — the per-site exports, grants and Redis ACL
+ * users are the isolation layer.
  */
 export function cellSessionsFirewallRuleFor(project: string, region: string): GcpFirewallCreateParams {
   return {
     project,
     networkName: cellNetworkNameFor(region),
     ruleName: cellSessionsFirewallRuleNameFor(region),
-    allowed: [
-      { protocol: "tcp", ports: ["3306", "2049"] },
-      { protocol: "udp", ports: ["2049"] },
-    ],
+    allowed: copyFirewallAllowedList(SESSIONS_FIREWALL_ALLOWED),
     sourceRanges: [SITE_RUN_SUPERNET_CIDR],
     targetTags: [cellNodeTagFor(region)],
   };
@@ -4852,8 +4903,9 @@ export function cellSessionsFirewallRuleFor(project: string, region: string): Gc
 
 /**
  * gcp-firewall-create's extra rule for the sessions rule. A rule NAMED `dy-cell-<region>-sessions-to-nodes`
- * must be EXACTLY cellSessionsFirewallRuleFor(project, region): any other source range, port or target
- * under that name is refused, so a caller bug cannot widen the one rule every site's sessions share.
+ * must be EXACTLY cellSessionsFirewallRuleFor(project, region), or that rule with the LEGACY allowed
+ * list (the transition window of hub#940): any other source range, port or target under that name is
+ * refused, so a caller bug cannot widen the one rule every site's sessions share.
  * Returns null for every other rule name (they are not pinned).
  */
 export function sessionsFirewallRuleShapeReason(params: GcpFirewallCreateParams): string | null {
@@ -4877,8 +4929,11 @@ export function sessionsFirewallRuleShapeReason(params: GcpFirewallCreateParams)
   if (JSON.stringify(params.targetTags) !== JSON.stringify(expected.targetTags)) {
     return `a sessions rule must target exactly the "${cellNodeTagFor(region)}" tag`;
   }
-  if (JSON.stringify(params.allowed) !== JSON.stringify(expected.allowed)) {
-    return "a sessions rule must allow exactly tcp 3306 and 2049, then udp 2049";
+  if (sessionsFirewallAllowedShape(params.allowed) === null) {
+    return (
+      "a sessions rule must allow exactly tcp 3306, 2049 and 22000-32767, then udp 2049 " +
+      "(or the legacy tcp 3306 and 2049, then udp 2049)"
+    );
   }
   return null;
 }
