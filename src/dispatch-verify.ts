@@ -100,6 +100,10 @@ export const DISPATCH_OPS = [
   // planning/49 Phase 1 — READ one cell node's in-VPC private IP. Nothing else returns it, and a
   // Direct-VPC-egress Cloud Run service needs IP literals (it does not join the project's DNS).
   "gcp-instance-get",
+  // app#236 Zero Wire — READ-ONLY: one cell node's software inventory, through its registry-recorded
+  // agent (or, for a node with no public agent, a registry-recorded relay node of the same cell). No
+  // path, command or free URL travels; app signs it only for a node of the account's own cell.
+  "software-inventory-get",
   // planning/49 Phase 2 — the Cloud Run subnet on the cell's VPC (create, read, take back), the Cloud
   // Run service (upsert, read, delete), and the premise probe's invoke. Names are pinned in
   // dispatch-params.ts. No op writes IAM.
