@@ -1,0 +1,50 @@
+# md-policies: the mechanical parts of .policy-as-code/.md-policies/ on every PR and every push to main and dev
+# (agency-orchestrator#193).
+#
+# The job id is `md-policies` and it has no `name:` override, so the check run on the PR is named `md-policies`.
+# It runs scripts/md-policies.mjs, which checks each md-policy's mechanical part against the code (today: the
+# provider-parity twin table against the gcp-* and host-* ops in src/ops.ts) and exits 1 on a gap.
+# The rest of each md-policy is review guidance; no job reads it.
+#
+# It is a workflow of its own, not a step in policy.yml: the harness waits for the check run named `policy`, and a
+# separate job keeps that check's meaning unchanged.
+#
+# Trigger: `pull_request`, never `pull_request_target`. The script reads the PR's own files as text and needs no
+# token beyond read and no secret. A PR that changes an op also changes the twin table in the same PR, so the PR's
+# own table is the one to check. A PR can also edit the script itself; the review reads that change.
+#
+# There is no `npm ci`: the script imports only node: modules.
+#
+# Supply chain: every action is pinned to a full commit SHA with the tag in a comment, the same SHAs as ci.yml.
+name: md-policies
+
+on:
+  pull_request:
+  push:
+    branches: [main, dev]
+
+permissions:
+  contents: read
+
+# The group name starts with `md-policies-`, so it can never equal the group of another workflow (hub#520: a shared
+# group lets a PR workflow cancel a base-branch run).
+concurrency:
+  group: md-policies-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  md-policies:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the code
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Set up Node
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "20"
+
+      - name: Check the md-policies' mechanical parts
+        run: node scripts/md-policies.mjs
