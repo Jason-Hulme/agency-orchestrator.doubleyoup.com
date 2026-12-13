@@ -21,8 +21,13 @@ This Worker is where both providers actuate: the `gcp-*` ops call Google Cloud w
 1. **Handle each provider, or refuse.** A change that reads the cell's provider, or that adds or changes a
    `gcp-*` or `host-*` op, handles each provider value, or refuses a value it does not handle with a clear
    error. No silent default to `gcp`. In this Worker the job names its op, so the op family is the provider
-   choice: a `gcp-*` op must not take a self-hosted target (a `selfhosted-<cellId>` project fails the GCP
-   project grammar on purpose), and a `host-*` op must not fall back to a GCP call.
+   choice: a `gcp-*` op must not take a self-hosted target, and a `host-*` op must not fall back to a GCP call.
+   **This Worker does not enforce the first half.** Its GCP project grammar (`GCP_PROJECT_ID_RE` in
+   `src/dispatch-params.ts`) accepts a self-hosted project name such as `selfhosted-<cellId>`, and no other
+   check here rejects it. The separation is enforced upstream: app binds each job to the cell's own registry
+   row, and the orchestrator picks the op family from that row (`actuatorFamilyFor`, `isSelfHostedProjectOf`
+   in orchestrator `src/self-hosted.ts`). So a review must not assume that the Worker blocks a `gcp-*` op
+   aimed at a self-hosted cell: a change that adds a `gcp-*` caller needs its own provider check upstream.
 2. **A new `gcp-*` op needs its `host-*` twin** in the same epic, or a written reason why the self-hosted
    provider does not need one. The twin table below holds both. **This rule is checked in CI.**
 3. **Provider code goes in an adapter.** In the orchestrator that is `src/providers/` (after orchestrator#259).
