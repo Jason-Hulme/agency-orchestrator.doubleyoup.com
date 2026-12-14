@@ -13,8 +13,17 @@
 // is not in SOFTWARE_INVENTORY_CREDENTIALS is refused before any request, so this op can only reach the
 // agency's own configured agents. The relayed target's bearer is looked up under the RELAY's host and
 // the target address, so the bearer of one cell's data node is never sent to another cell's relay.
-// How the secret is filled (and whether it later becomes a derived value) is the follow-on credential
-// item of doubleyoup#366; resolveInventoryRoute is the one place that reads it.
+// resolveInventoryRoute is the one place that reads the secret.
+//
+// WHERE THE VALUES COME FROM (agency-orchestrator#182). Each value is a token the node ALREADY has: the
+// orchestrator derives it per cell (cell-bootstrap.ts deriveCellSecrets, HKDF-SHA256 of its own master
+// key) and boot installs it. A web, file or gateway agent's bearer is its CELL_AGENT_TOKEN
+// (/etc/doubleyoup/cell-agent.env, 0600 root); a data node's target bearer is its exporter's
+// DY_METRICS_TOKEN (/etc/doubleyoup/node-metrics.env, 0600 root). Boot installs nothing new for this op.
+// The Worker does NOT derive them: the orchestrator master key and the cell identity inputs are not
+// the Worker's, and a Worker-owned derivation would be a second token on every node. The target bearer
+// travels only in the one relay request, as X-Inventory-Target-Bearer; the relay passes it on STDIN to
+// its fixed helper and keeps nothing (infra#135).
 //
 // FAILURES. A failed read answers ok:false with a fixed `reason` and a locally written `detail`, never a
 // report, so a consumer cannot mistake it for a complete, empty inventory. No token, header or upstream
@@ -302,15 +311,22 @@ export async function actuateSoftwareInventoryGet(params: SoftwareInventoryGetPa
     return failure("redirect-refused", `the agent answered a redirect (HTTP ${response.status}); it was not followed.`, { httpStatus: response.status });
   }
   if (!response.ok) {
+    // The agent checks its bearer before any route (agent.php answers 401 unauthorized), so a 401 means
+    // the bearer this Worker holds for that host is wrong or stale, not that the node failed. Say so,
+    // so the agency knows which SOFTWARE_INVENTORY_CREDENTIALS entry to fix. The value is never named.
+    let credentialHint = "";
+    if (response.status === 401) {
+      credentialHint = " The agent refused this Worker's bearer for that host: check its entry under agents in SOFTWARE_INVENTORY_CREDENTIALS.";
+    }
     if (request.route === "relay") {
       const word = await relayErrorWord(response);
-      return failure("relay-refused", `the relay answered HTTP ${response.status}${word === null ? "" : ` (${word})`}.`, {
+      return failure("relay-refused", `the relay answered HTTP ${response.status}${word === null ? "" : ` (${word})`}.${credentialHint}`, {
         httpStatus: response.status,
         relayError: word,
       });
     }
     await response.body?.cancel();
-    return failure("agent-refused", `the agent answered HTTP ${response.status}.`, { httpStatus: response.status });
+    return failure("agent-refused", `the agent answered HTTP ${response.status}.${credentialHint}`, { httpStatus: response.status });
   }
 
   const read = await readBodyCapped(response, SOFTWARE_INVENTORY_BODY_MAX_BYTES);
