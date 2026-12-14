@@ -63,7 +63,12 @@ describe("existing endpoints still work", () => {
     expect(response.status).toBe(200);
     expect(response.headers.get("content-type")).toMatch(/application\/json/);
     const body = await response.json();
-    expect(body).toEqual({ ok: true, service: "agency-orchestrator" });
+    expect(body).toEqual({
+      ok: true,
+      service: "agency-orchestrator",
+      baselineKeys: expect.arrayContaining(["xmlrpcAllowHosts", "siteCountryExceptions"]),
+      blockEntryKeys: expect.arrayContaining(["countries"]),
+    });
   });
 
   it("POST /validate with the setup secret returns each credential result (all not-configured here)", async () => {

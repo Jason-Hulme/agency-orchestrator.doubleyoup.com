@@ -26,6 +26,8 @@
 //   countries any ip, ua or query clause above may end with ` and not ip.src.country in {"AU" "NZ"}`
 //             inside its parentheses, so the ban spares visitors from those countries (hub#737)
 //   site all  (lower(http.host) in {"a.example.com"} and not http.request.uri.path.extension in {"css" ...})
+//   site country deny (ip.geoip.country in {"BR" "IN"} and lower(http.host) in {"a.example.com"})
+//             block list only, sites only (hub planning/57 §11.2)
 //   global    the host test becomes `not http.host in {<excludedHosts>}` (hosts: [] in the job)
 // A QUERY IN AN ENTRY WITH IPS OR USER-AGENTS IS AND-ED (hub#737): one clause per (IP set or User-Agent,
 // query) pair, so a shop's own visitors who send `add-to-cart=` with a normal browser are not caught by a
@@ -319,18 +321,50 @@ export function classifyWafRuleDescription(description: string | undefined): Waf
  * (`location ~ \.php$`), so `/xmlrpc.php/anything` never reaches xmlrpc.php and needs no clause.
  * Blocking it breaks Jetpack and the WordPress mobile apps (spec decision D1).
  */
-export function wafXmlrpcExpression(): string {
-  return 'http.request.uri.path eq "/xmlrpc.php"';
+export function wafXmlrpcExpression(allowHosts: readonly string[] = []): string {
+  const pathTest = 'http.request.uri.path eq "/xmlrpc.php"';
+  // No exception: the exact text from before hub planning/57, so an old job changes no byte.
+  if (allowHosts.length === 0) {
+    return pathTest;
+  }
+  // hub planning/57 §9.2: a site that needs XML-RPC (Jetpack, the mobile apps) is spared by host. The
+  // Worker builds the clause; the hosts passed the hostname grammar, so none can leave its quotes.
+  // `lower()` because http.host keeps the client's case (Amendment A10).
+  const quoted = allowHosts.map((host) => `"${host}"`);
+  return `${pathTest} and not lower(http.host) in {${quoted.join(" ")}}`;
 }
 
-/** The xmlrpc rule. `enabled` = baseline.enabled AND xmlrpc "block"; otherwise present but disabled. */
-export function buildXmlrpcRule(enabled: boolean): WafRule {
+export type XmlrpcRuleVerdict = { ok: true; rule: WafRule } | { ok: false; reason: string };
+
+/**
+ * The xmlrpc rule. `enabled` = baseline.enabled AND xmlrpc "block"; otherwise present but disabled.
+ * `allowHosts` (hub planning/57 §9.2) are spared, in the signed order. No length check: the actuator
+ * uses `buildCheckedXmlrpcRule`.
+ */
+export function buildXmlrpcRule(enabled: boolean, allowHosts: readonly string[] = []): WafRule {
   return {
     description: WAF_XMLRPC_DESCRIPTION,
-    expression: wafXmlrpcExpression(),
+    expression: wafXmlrpcExpression(allowHosts),
     action: "block",
     enabled,
   };
+}
+
+/**
+ * `buildXmlrpcRule` with Cloudflare's expression limit enforced: a host list too long for one
+ * expression is refused with a reason, never cut short (a dropped host would block its XML-RPC).
+ */
+export function buildCheckedXmlrpcRule(enabled: boolean, allowHosts: readonly string[]): XmlrpcRuleVerdict {
+  const rule = buildXmlrpcRule(enabled, allowHosts);
+  if (rule.expression.length > WAF_EXPRESSION_MAX_LENGTH) {
+    return {
+      ok: false,
+      reason:
+        `rule "${WAF_XMLRPC_DESCRIPTION}" would be ${rule.expression.length} characters, over Cloudflare's ` +
+        `${WAF_EXPRESSION_MAX_LENGTH}-character expression limit — shorten baseline.xmlrpcAllowHosts`,
+    };
+  }
+  return { ok: true, rule };
 }
 
 // ── the probe-path rule ─────────────────────────────────────────────────────────────────
@@ -469,6 +503,11 @@ export interface EdgeClauseEntry {
   queries?: readonly string[];
   /** hub#737: country codes every clause of the entry spares. Absent or [] = none. */
   countriesNotIn?: readonly string[];
+  /**
+   * hub planning/57 §11.2: a site country DENY. The entry's clause matches visitors from these countries
+   * on its hosts. Absent or [] = none. The validator allows it only alone, on a site (non-empty hosts).
+   */
+  countries?: readonly string[];
 }
 
 export type EdgeClausesVerdict = { ok: true; clauses: string[] } | { ok: false; reason: string };
@@ -590,6 +629,14 @@ function clauseMakersFor(entry: EdgeClauseEntry, platformCheckIps: readonly stri
       makers.push((hostTest) => `(${decodedQueryContains(query)} and ${hostTest}${countries})`);
     }
   }
+  // hub planning/57 §11.2: a site country deny. The validator allows only [A-Z]{2}, so a code cannot
+  // leave its quoted string. `ip.geoip.country`, the field the baseline geo rules test.
+  const deniedCountries = sortedUnique(entry.countries ?? []);
+  if (deniedCountries.length > 0) {
+    const quotedCountries = deniedCountries.map((country) => `"${country}"`);
+    const countryTest = `ip.geoip.country in {${quotedCountries.join(" ")}}`;
+    makers.push((hostTest) => `(${countryTest} and ${hostTest})`);
+  }
   if (entry.all) {
     const checkExemption = platformCheckExemption(platformCheckIps);
     makers.push((hostTest) => `(${hostTest} and ${STATIC_FILE_EXEMPTION}${checkExemption})`);
@@ -707,6 +754,8 @@ const GRAMMAR_STATIC_EXEMPTION = STATIC_FILE_EXEMPTION.replace(/[.*+?^${}()|[\]\
 // hub#709: an `all` clause may end with the platform check exemption. A chunk written with it, or
 // without it, is still ours, so a run that adds or drops the key rewrites the chunk in place.
 const GRAMMAR_PLATFORM_CHECK_EXEMPTION = String.raw`(?: and not ip\.src in ${GRAMMAR_IP_SET})?`;
+// hub planning/57 §11.2: a site country deny names a non-empty country set.
+const GRAMMAR_COUNTRY_SET = String.raw`\{"[A-Z]{2}"(?: "[A-Z]{2}")*\}`;
 const EDGE_CLAUSE_GRAMMAR: readonly RegExp[] = [
   new RegExp(String.raw`^\(ip\.src in ${GRAMMAR_IP_SET}${GRAMMAR_QUERY_TEST} and ${GRAMMAR_HOST_TEST}${GRAMMAR_COUNTRY_EXEMPTION}\)$`),
   new RegExp(
@@ -715,6 +764,7 @@ const EDGE_CLAUSE_GRAMMAR: readonly RegExp[] = [
   ),
   new RegExp(String.raw`^\(${GRAMMAR_DECODED_QUERY_CONTAINS} and ${GRAMMAR_HOST_TEST}${GRAMMAR_COUNTRY_EXEMPTION}\)$`),
   new RegExp(String.raw`^\(${GRAMMAR_HOST_TEST} and ${GRAMMAR_STATIC_EXEMPTION}${GRAMMAR_PLATFORM_CHECK_EXEMPTION}\)$`),
+  new RegExp(String.raw`^\(ip\.geoip\.country in ${GRAMMAR_COUNTRY_SET} and ${GRAMMAR_HOST_TEST}\)$`),
 ];
 
 /**
