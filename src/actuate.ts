@@ -5329,13 +5329,29 @@ function truncateOutput(text: string): string {
  * of OOMing. On success the accumulated bytes (<= cap) are decoded to a UTF-8 string for the
  * caller to JSON.parse.
  */
+/**
+ * True when an error is the timeout of an AbortSignal.timeout signal. The name is TimeoutError in
+ * current runtimes and AbortError in older ones. A body read cut by such a signal rejects with it.
+ */
+export function isTimeoutError(error: unknown): boolean {
+  if (typeof error !== "object" || error === null) {
+    return false;
+  }
+  const name = (error as { name?: unknown }).name;
+  return name === "TimeoutError" || name === "AbortError";
+}
+
+/**
+ * `reason` says why the read failed, so a caller can tell a cap overflow ("over-cap") from a timeout
+ * ("timeout") and from any other failure ("read-error") without matching the detail text.
+ */
 export async function readBodyCapped(
   response: Response,
   capBytes: number,
-): Promise<{ ok: true; text: string } | { ok: false; detail: string }> {
+): Promise<{ ok: true; text: string } | { ok: false; reason: "no-body" | "over-cap" | "timeout" | "read-error"; detail: string }> {
   const stream = response.body;
   if (!stream) {
-    return { ok: false, detail: "cell-agent returned no response body." };
+    return { ok: false, reason: "no-body", detail: "cell-agent returned no response body." };
   }
   const reader = stream.getReader();
   const chunks: Uint8Array[] = [];
@@ -5352,13 +5368,17 @@ export async function readBodyCapped(
         await reader.cancel().catch(() => {});
         return {
           ok: false,
+          reason: "over-cap",
           detail: `cell-agent output exceeded ${capBytes} bytes (${Math.round(capBytes / 1024)} KiB) — this op is for small-output commands; large-output ops (e.g. wp db export) must stream to R2, not return through the Worker.`,
         };
       }
       chunks.push(value);
     }
   } catch (err) {
-    return { ok: false, detail: `error reading cell-agent response: ${errorMessage(err)}` };
+    if (isTimeoutError(err)) {
+      return { ok: false, reason: "timeout", detail: "the body read ran past its timeout." };
+    }
+    return { ok: false, reason: "read-error", detail: `error reading cell-agent response: ${errorMessage(err)}` };
   }
 
   const merged = new Uint8Array(total);

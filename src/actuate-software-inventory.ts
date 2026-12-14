@@ -31,7 +31,7 @@
 // pattern) and HTTP status codes do.
 
 import type { Env } from "./env.js";
-import { readBodyCapped } from "./actuate.js";
+import { isTimeoutError, readBodyCapped } from "./actuate.js";
 import type { SoftwareInventoryGetParams } from "./dispatch-params-software-inventory.js";
 
 /** infra#135 agent.php SOFTWARE_INVENTORY_BODY_MAX: the agent and the relay never answer more. */
@@ -249,15 +249,6 @@ function looksLikeInventoryReport(body: unknown): body is Record<string, unknown
   return Array.isArray(body.packages);
 }
 
-/** AbortSignal.timeout rejects with a DOMException named TimeoutError (AbortError in older runtimes). */
-function isTimeoutError(error: unknown): boolean {
-  if (typeof error !== "object" || error === null) {
-    return false;
-  }
-  const name = (error as { name?: unknown }).name;
-  return name === "TimeoutError" || name === "AbortError";
-}
-
 export async function actuateSoftwareInventoryGet(params: SoftwareInventoryGetParams, env: Env): Promise<SoftwareInventoryGetResult> {
   let routeName: "direct" | "relay" = "direct";
   if (params.agentUrl === null) {
@@ -331,9 +322,11 @@ export async function actuateSoftwareInventoryGet(params: SoftwareInventoryGetPa
 
   const read = await readBodyCapped(response, SOFTWARE_INVENTORY_BODY_MAX_BYTES);
   if (!read.ok) {
-    // readBodyCapped words an over-cap body as "... exceeded N bytes ..."; any other failure is a read error.
-    if (read.detail.includes("exceeded")) {
+    if (read.reason === "over-cap") {
       return failure("too-large", `the report is larger than ${SOFTWARE_INVENTORY_BODY_MAX_BYTES} bytes.`);
+    }
+    if (read.reason === "timeout") {
+      return failure("timeout", `the agent did not finish the report within ${Math.round(request.timeoutMs / 1000)} s.`);
     }
     return failure("unreachable", "the report could not be read to its end.");
   }
