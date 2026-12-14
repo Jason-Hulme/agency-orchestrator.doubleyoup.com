@@ -19,8 +19,8 @@
 // The custom-hostname module imports only a TYPE from this one, so this import makes no runtime cycle.
 import { isCustomHostnameFqdn } from "./dispatch-params-custom-hostname.js";
 import { RATE_LIMIT_MITIGATION_SECONDS, RATE_LIMIT_PERIOD_SECONDS, RATE_LIMIT_REQUESTS_MAX } from "./edge-rate-limit.js";
-import type { WafFrontendGeoExemption } from "./edge-waf-rule.js";
-import { cleanWpAdminCountryAdditions } from "./edge-wpadmin-access.js";
+import type { WafFrontendGeoExemption, WafSiteCountryException } from "./edge-waf-rule.js";
+import { cleanWpAdminCountryAdditions, isKnownIsoCountryCode, WPADMIN_REFUSED_ADDITIONS } from "./edge-wpadmin-access.js";
 
 /** Outcome of validating a parsed params object for one op. */
 export type ParamsVerdict<P> = { ok: true; params: P } | { ok: false; reason: string };
@@ -891,6 +891,18 @@ export interface WafEdgeSyncBaseline {
    * job carries the key.
    */
   rateLimitExemptHosts?: string[];
+  /**
+   * hub planning/57 §9.2: 1..50 hosts whose `/xmlrpc.php` the xmlrpc rule does NOT block, strictly
+   * ascending in code-unit order. Each is the zone apex, inside the zone, or in customHostnames. The
+   * Worker builds the exception itself (`and not lower(http.host) in {...}`). Present only when non-empty.
+   */
+  xmlrpcAllowHosts?: string[];
+  /**
+   * hub planning/57 §9.3: 1..40 per-site country exceptions inside the two geo rules, strictly ascending
+   * by host then rule. Each only SPARES visitors from the listed countries on one host; it never blocks
+   * anything new. Present only when non-empty.
+   */
+  siteCountryExceptions?: WafSiteCountryException[];
 }
 
 /** One ban-like entry of the `block` list. `hosts: []` = the whole zone except excludedHosts. */
@@ -910,6 +922,12 @@ export interface WafEdgeSyncBlockEntry {
    * visitors from these countries (`not ip.src.country in {...}`). Present only when the job carries the key.
    */
   countriesNotIn?: string[];
+  /**
+   * hub planning/57 §11.2: a site access DENY by country. 1..50 known ISO 3166-1 alpha-2 codes, strictly
+   * ascending; the entry blocks visitors from them on its hosts only (`hosts` must be non-empty). The
+   * entry then holds no other matcher. Present only when the job carries the key.
+   */
+  countries?: string[];
 }
 
 /** One entry of the `challenge` list. `all: true` challenges EVERY request to the entry's hosts. */
@@ -1023,7 +1041,12 @@ export const WAF_EDGE_SYNC_RELAY_ASNS: readonly number[] = [13335, 36183, 54113]
 const WAF_EDGE_SYNC_RULE_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const WAF_EDGE_SYNC_RATE_LIMIT_KEYS: readonly string[] = ["enabled", "origin", "expensive"];
 const WAF_EDGE_SYNC_RATE_LIMIT_THRESHOLD_KEYS: readonly string[] = ["requests", "periodSeconds", "mitigationSeconds"];
-const WAF_EDGE_SYNC_BASELINE_KEYS: readonly string[] = [
+/**
+ * Every baseline key the validator accepts. `GET /health` advertises this exact array as `baselineKeys`
+ * (hub planning/57 §9.2), so app can see whether this Worker knows a new key before it sends one: the
+ * unknown-key refusal below would fail the whole job otherwise.
+ */
+export const WAF_EDGE_SYNC_BASELINE_KEYS: readonly string[] = [
   "enabled",
   "excludedHosts",
   "agentHosts",
@@ -1034,8 +1057,14 @@ const WAF_EDGE_SYNC_BASELINE_KEYS: readonly string[] = [
   "probePaths",
   "customHostnames",
   "rateLimitExemptHosts",
+  "xmlrpcAllowHosts",
+  "siteCountryExceptions",
 ];
-const WAF_EDGE_SYNC_BLOCK_ENTRY_KEYS: readonly string[] = ["key", "hosts", "ips", "uas", "queries", "countriesNotIn"];
+/**
+ * Every block-list entry key (hub planning/57 §11.2: `countries`). `GET /health` advertises it as
+ * `blockEntryKeys`, for the same reason as `baselineKeys`.
+ */
+export const WAF_EDGE_SYNC_BLOCK_ENTRY_KEYS: readonly string[] = ["key", "hosts", "ips", "uas", "queries", "countriesNotIn", "countries"];
 const WAF_EDGE_SYNC_CHALLENGE_ENTRY_KEYS: readonly string[] = ["key", "hosts", "all", "ips", "uas", "queries", "countriesNotIn"];
 
 /** An entry key: what app derives from the ban id. Unique within its list. */
@@ -1661,6 +1690,8 @@ interface ValidEdgeEntry {
   queries: string[] | undefined;
   /** undefined when the job left the key out. */
   countriesNotIn: string[] | undefined;
+  /** hub planning/57 §11.2, block list only. undefined when the job left the key out. */
+  countries: string[] | undefined;
 }
 
 type EdgeEntryVerdict = { ok: true; entry: ValidEdgeEntry } | { ok: false; reason: string };
@@ -1721,16 +1752,43 @@ function validateWafEdgeSyncEntry(
   if (!countriesNotIn.ok) {
     return countriesNotIn;
   }
+  // The challenge list never reaches here with `countries`: its key list does not hold it.
+  const deniedCountries = cleanCountriesNotIn(raw.countries, `${label}.countries`);
+  if (!deniedCountries.ok) {
+    return deniedCountries;
+  }
+  // A deny's codes must be real countries: an unknown code would never match, so the row would read
+  // as on while nothing is blocked. The ban exemption (countriesNotIn) stays grammar-only, as before.
+  if (deniedCountries.values !== undefined) {
+    for (const country of deniedCountries.values) {
+      if (!isKnownIsoCountryCode(country)) {
+        return { ok: false, reason: `${label}.countries "${country}" is not a known ISO 3166-1 alpha-2 country code` };
+      }
+    }
+  }
   const hasQueries = queries.values !== undefined;
   const hasCountries = countriesNotIn.values !== undefined;
+  const hasDeniedCountries = deniedCountries.values !== undefined;
   // A query narrows the entry's IP and User-Agent clauses (both must match) or stands alone (hub#737).
   // `all` is Under Attack for the hosts: it takes no query and no country narrowing.
   if (all && (hasQueries || hasCountries)) {
     return { ok: false, reason: `${label}.all cannot be combined with queries or countriesNotIn` };
   }
+  // hub planning/57 §11.2: a country deny is one site access row. It renders its own clause form, so it
+  // takes no other matcher, and it needs the site's hosts: a global country block is the baseline's job.
+  if (hasDeniedCountries) {
+    const hasOtherMatcher = ips.values.length > 0 || uas.values.length > 0 || hasQueries || hasCountries;
+    if (hasOtherMatcher) {
+      return { ok: false, reason: `${label}.countries cannot be combined with ips, uas, queries or countriesNotIn` };
+    }
+    if (hosts.values.length === 0) {
+      return { ok: false, reason: `${label}.countries needs at least one host (a country deny applies to a site's hosts only)` };
+    }
+  }
   // countriesNotIn only narrows a ban, so it does not count as a matcher here.
-  if (ips.values.length === 0 && uas.values.length === 0 && !hasQueries && !all) {
-    return { ok: false, reason: `${label} needs at least one of ips, uas, queries or all` };
+  const hasMatcher = ips.values.length > 0 || uas.values.length > 0 || hasQueries || all || hasDeniedCountries;
+  if (!hasMatcher) {
+    return { ok: false, reason: `${label} needs at least one of ips, uas, queries, countries or all` };
   }
   return {
     ok: true,
@@ -1742,6 +1800,7 @@ function validateWafEdgeSyncEntry(
       all,
       queries: queries.values,
       countriesNotIn: countriesNotIn.values,
+      countries: deniedCountries.values,
     },
   };
 }
@@ -1850,6 +1909,13 @@ function addOptionalMatchers(cleanEntry: WafEdgeSyncBlockEntry | WafEdgeSyncChal
   }
 }
 
+/** Copy the hub planning/57 §11.2 country deny onto a clean BLOCK entry only when the job carried it. */
+function addDeniedCountries(cleanEntry: WafEdgeSyncBlockEntry, entry: ValidEdgeEntry): void {
+  if (entry.countries !== undefined) {
+    cleanEntry.countries = entry.countries;
+  }
+}
+
 const WAF_CUSTOM_HOSTNAMES_MAX = 10;
 
 /**
@@ -1953,6 +2019,162 @@ function cleanWafRateLimitExemptHosts(
   return { ok: true, hosts };
 }
 
+const WAF_XMLRPC_ALLOW_HOSTS_MAX = 50;
+
+/**
+ * The optional `baseline.xmlrpcAllowHosts` key (hub planning/57 §9.2). Absent => `hosts: undefined`.
+ * Present => 1..50 lowercase hostnames, strictly ascending in code-unit order (which also refuses a
+ * duplicate). Each is the zone apex, inside the zone, or listed in `customHostnames`: the exception
+ * can only spare one of the zone's own sites. Returns a FRESH array.
+ */
+function cleanWafXmlrpcAllowHosts(
+  value: unknown,
+  zone: string,
+  customHostnames: readonly string[],
+): { ok: true; hosts: string[] | undefined } | { ok: false; reason: string } {
+  if (value === undefined) {
+    return { ok: true, hosts: undefined };
+  }
+  // An empty list is refused, not read as "none": app leaves the key out when it has none.
+  if (!Array.isArray(value) || value.length === 0 || value.length > WAF_XMLRPC_ALLOW_HOSTS_MAX) {
+    return {
+      ok: false,
+      reason: `baseline.xmlrpcAllowHosts, when present, must be an array of 1-${WAF_XMLRPC_ALLOW_HOSTS_MAX} lowercase hostnames (leave the key out for none)`,
+    };
+  }
+  const hosts: string[] = [];
+  for (let index = 0; index < value.length; index += 1) {
+    const entry: unknown = value[index];
+    if (typeof entry !== "string" || entry.length > DNS_NAME_MAX_LENGTH || !DNS_ZONE_RE.test(entry)) {
+      return { ok: false, reason: `baseline.xmlrpcAllowHosts[${index}] must be a lowercase hostname` };
+    }
+    const insideZone = entry === zone || entry.endsWith(`.${zone}`);
+    if (!insideZone && !customHostnames.includes(entry)) {
+      return {
+        ok: false,
+        reason: `baseline.xmlrpcAllowHosts[${index}] "${entry}" is not the zone apex or inside the zone ${zone}, and baseline.customHostnames does not list it`,
+      };
+    }
+    const previous = hosts[hosts.length - 1];
+    if (previous !== undefined && previous >= entry) {
+      return {
+        ok: false,
+        reason: `baseline.xmlrpcAllowHosts must be strictly ascending in code-unit order, with no duplicate (at baseline.xmlrpcAllowHosts[${index}])`,
+      };
+    }
+    hosts.push(entry);
+  }
+  return { ok: true, hosts };
+}
+
+const WAF_SITE_COUNTRY_EXCEPTIONS_MAX = 40;
+const WAF_SITE_COUNTRY_EXCEPTION_COUNTRIES_MAX = 5;
+const WAF_SITE_COUNTRY_EXCEPTION_KEYS: readonly string[] = ["host", "rule", "countries"];
+
+/** The countries of one site country exception: 1..5 known ISO codes, strictly ascending, never RU/CN/KP. */
+function cleanSiteCountryExceptionCountries(
+  value: unknown,
+  label: string,
+): { ok: true; countries: string[] } | { ok: false; reason: string } {
+  if (!Array.isArray(value) || value.length === 0 || value.length > WAF_SITE_COUNTRY_EXCEPTION_COUNTRIES_MAX) {
+    return {
+      ok: false,
+      reason: `${label} must be an array of 1-${WAF_SITE_COUNTRY_EXCEPTION_COUNTRIES_MAX} ISO 3166-1 alpha-2 country codes`,
+    };
+  }
+  const countries: string[] = [];
+  for (let index = 0; index < value.length; index += 1) {
+    const entry: unknown = value[index];
+    const entryLabel = `${label}[${index}]`;
+    if (typeof entry !== "string" || !isKnownIsoCountryCode(entry)) {
+      return { ok: false, reason: `${entryLabel} "${String(entry)}" is not a known upper-case ISO 3166-1 alpha-2 country code` };
+    }
+    // The baseline blocks these outright, in a rule that runs before both geo rules: an exception
+    // for one of them could never take effect, so it is a caller bug.
+    if (WPADMIN_REFUSED_ADDITIONS.includes(entry)) {
+      return { ok: false, reason: `${entryLabel} "${entry}" is blocked outright by the baseline and cannot be a site exception` };
+    }
+    const previous = countries[countries.length - 1];
+    if (previous !== undefined && previous >= entry) {
+      return { ok: false, reason: `${label} must be strictly ascending, with no duplicate (at ${entryLabel})` };
+    }
+    countries.push(entry);
+  }
+  return { ok: true, countries };
+}
+
+/**
+ * The optional `baseline.siteCountryExceptions` key (hub planning/57 §9.3). Absent => `exceptions:
+ * undefined`. Present => 1..40 entries `{host, rule, countries}`, strictly ascending by host, then by
+ * rule (`"frontend"` before `"wpadmin"`), so one set of exceptions always renders one rule text. The
+ * host is the zone apex, inside the zone, or a customHostnames entry, and never an excludedHosts host
+ * (the front-end rule skips those already). Returns FRESH objects.
+ */
+function cleanWafSiteCountryExceptions(
+  value: unknown,
+  zone: string,
+  excludedHosts: readonly string[],
+  customHostnames: readonly string[],
+): { ok: true; exceptions: WafSiteCountryException[] | undefined } | { ok: false; reason: string } {
+  const label = "baseline.siteCountryExceptions";
+  if (value === undefined) {
+    return { ok: true, exceptions: undefined };
+  }
+  // An empty list is refused, not read as "none": app leaves the key out when it has none.
+  if (!Array.isArray(value) || value.length === 0 || value.length > WAF_SITE_COUNTRY_EXCEPTIONS_MAX) {
+    return {
+      ok: false,
+      reason: `${label}, when present, must be an array of 1-${WAF_SITE_COUNTRY_EXCEPTIONS_MAX} entries (leave the key out for none)`,
+    };
+  }
+  const exceptions: WafSiteCountryException[] = [];
+  for (let index = 0; index < value.length; index += 1) {
+    const entry: unknown = value[index];
+    const entryLabel = `${label}[${index}]`;
+    if (!isPlainObject(entry)) {
+      return { ok: false, reason: `${entryLabel} must be a JSON object` };
+    }
+    const unknownKey = unknownKeyReason(entry, WAF_SITE_COUNTRY_EXCEPTION_KEYS, entryLabel);
+    if (unknownKey !== null) {
+      return { ok: false, reason: unknownKey };
+    }
+    const host = entry.host;
+    if (typeof host !== "string" || host.length > DNS_NAME_MAX_LENGTH || !DNS_ZONE_RE.test(host)) {
+      return { ok: false, reason: `${entryLabel}.host must be a lowercase hostname` };
+    }
+    const insideZone = host === zone || host.endsWith(`.${zone}`);
+    if (!insideZone && !customHostnames.includes(host)) {
+      return {
+        ok: false,
+        reason: `${entryLabel}.host "${host}" is not the zone apex or inside the zone ${zone}, and baseline.customHostnames does not list it`,
+      };
+    }
+    if (excludedHosts.includes(host)) {
+      return { ok: false, reason: `${entryLabel}.host "${host}" is in baseline.excludedHosts, which the geo rules skip already` };
+    }
+    const rule = entry.rule;
+    if (rule !== "frontend" && rule !== "wpadmin") {
+      return { ok: false, reason: `${entryLabel}.rule must be "frontend" or "wpadmin"` };
+    }
+    const countries = cleanSiteCountryExceptionCountries(entry.countries, `${entryLabel}.countries`);
+    if (!countries.ok) {
+      return countries;
+    }
+    const previous = exceptions[exceptions.length - 1];
+    if (previous !== undefined) {
+      const sameHostNotAfter = previous.host === host && previous.rule >= rule;
+      if (previous.host > host || sameHostNotAfter) {
+        return {
+          ok: false,
+          reason: `${label} must be strictly ascending by host, then by rule, with no duplicate (at ${entryLabel})`,
+        };
+      }
+    }
+    exceptions.push({ host, rule, countries: countries.countries });
+  }
+  return { ok: true, exceptions };
+}
+
 export function validateWafEdgeSyncParams(raw: unknown): ParamsVerdict<WafEdgeSyncParams> {
   if (!isPlainObject(raw)) {
     return { ok: false, reason: "params must be a JSON object" };
@@ -2052,6 +2274,19 @@ export function validateWafEdgeSyncParams(raw: unknown): ParamsVerdict<WafEdgeSy
   if (!wpAdminAdditions.ok) {
     return wpAdminAdditions;
   }
+  const xmlrpcAllow = cleanWafXmlrpcAllowHosts(baseline.xmlrpcAllowHosts, zone, customHostnameList);
+  if (!xmlrpcAllow.ok) {
+    return xmlrpcAllow;
+  }
+  const siteCountryExceptions = cleanWafSiteCountryExceptions(
+    baseline.siteCountryExceptions,
+    zone,
+    excluded.hosts,
+    customHostnameList,
+  );
+  if (!siteCountryExceptions.ok) {
+    return siteCountryExceptions;
+  }
 
   const blockList = validateWafEdgeSyncList(block, "block", excluded.hosts);
   if (!blockList.ok) {
@@ -2104,6 +2339,7 @@ export function validateWafEdgeSyncParams(raw: unknown): ParamsVerdict<WafEdgeSy
   for (const entry of blockList.entries) {
     const blockEntry: WafEdgeSyncBlockEntry = { key: entry.key, hosts: entry.hosts, ips: entry.ips, uas: entry.uas };
     addOptionalMatchers(blockEntry, entry);
+    addDeniedCountries(blockEntry, entry);
     blockEntries.push(blockEntry);
   }
   const challengeEntries: WafEdgeSyncChallengeEntry[] = [];
@@ -2141,6 +2377,14 @@ export function validateWafEdgeSyncParams(raw: unknown): ParamsVerdict<WafEdgeSy
   // Only a present list rides along, as a fresh array, so a job without the key validates as before.
   if (rateLimitExempt.hosts !== undefined) {
     cleanBaseline.rateLimitExemptHosts = [...rateLimitExempt.hosts];
+  }
+  // Only a present list rides along, so a job without the key validates as before (hub planning/57 §9.2).
+  if (xmlrpcAllow.hosts !== undefined) {
+    cleanBaseline.xmlrpcAllowHosts = xmlrpcAllow.hosts;
+  }
+  // Only a present list rides along, so a job without the key validates as before (hub planning/57 §9.3).
+  if (siteCountryExceptions.exceptions !== undefined) {
+    cleanBaseline.siteCountryExceptions = siteCountryExceptions.exceptions;
   }
   const cleanParams: WafEdgeSyncParams = {
     zone,

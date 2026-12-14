@@ -182,7 +182,7 @@ npm run deploy
 | Method + path | Purpose |
 | --- | --- |
 | `GET /` | thin landing page (HTML): intro, onboarding-wizard link, and a live **Check my setup** self-check button |
-| `GET /health` | liveness — `{ok:true, service:"agency-orchestrator"}` |
+| `GET /health` | liveness and capabilities — `{ok:true, service:"agency-orchestrator", baselineKeys:[…], blockEntryKeys:[…]}`; the app reads the key lists before it signs a new `waf-edge-sync` key |
 | `POST /validate` | needs proof (see `DY_SETUP_SECRET`). Runs every validator; returns `{ok, gcp, s3, stripe, ai, r2Provision, cfDns, adminIps, callerGuard}`, each `{ok, detail}` |
 | `GET /whoami` | needs proof. Exercise Direction-A end-to-end; returns `{ok, accountId}` |
 | `POST /complete` | needs proof. If all green, call our app's onboarding-complete route; returns `{ok, validation, callback}`. Refuses with 409 while `ALLOWED_ADMIN_IPS` is empty |

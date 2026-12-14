@@ -26,7 +26,7 @@ export const WPADMIN_ALLOW_IP_LIST_NAME = "doubleyoup_wpadmin_allow_ips";
 export const WPADMIN_COUNTRY_ADDITIONS_MAX = 20;
 
 /** Countries the baseline blocks outright. An addition of one of them is refused. */
-const WPADMIN_REFUSED_ADDITIONS: readonly string[] = ["RU", "CN", "KP"];
+export const WPADMIN_REFUSED_ADDITIONS: readonly string[] = ["RU", "CN", "KP"];
 
 /**
  * Every officially assigned ISO 3166-1 alpha-2 code (249). Source: the ISO 3166 Maintenance Agency's
