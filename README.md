@@ -811,6 +811,40 @@ boolean `complete` and a `packages` list. Tokens are never in a result or a log.
   `agent-refused`, `relay-refused`, `too-large`, `malformed-report`. A failure
   has no `report`, so it is never read as an empty inventory.
 
+### Where the credentials come from
+
+agency-orchestrator#182. The Worker reads every bearer of this op from the one
+`SOFTWARE_INVENTORY_CREDENTIALS` secret. It does not derive them, and the signed
+job carries none. Each value is a token that the node already has. The
+orchestrator derives these tokens for each cell (HKDF-SHA256 of its own master
+key, with the cell's account, project and region as salt), and boot installs them:
+
+| Node role | Where it is used in the secret | The token on the node |
+|---|---|---|
+| web (also the relay of its cell) | `agents["<web agent host>"]` | `CELL_AGENT_TOKEN` in `/etc/doubleyoup/cell-agent.env` (root, 0600), from `DY_CELL_AGENT_TOKEN` |
+| file | `agents["<file agent host>"]` | `CELL_AGENT_TOKEN` in `/etc/doubleyoup/cell-agent.env` (root, 0600), from `DY_CELL_AGENT_TOKEN` |
+| gateway | `agents["<gateway agent host>"]` | `CELL_AGENT_TOKEN` in `/etc/doubleyoup/cell-agent.env` (root, 0600), from `DY_CELL_AGENT_TOKEN` |
+| data | `relayTargets["<web agent host of the same cell>"]["<data private IPv4>"]` | `DY_METRICS_TOKEN` in `/etc/doubleyoup/node-metrics.env` (root, 0600), from `DY_NODE_METRICS_TOKEN` |
+
+Boot installs nothing new for this op. Each bearer has 16 to 512 characters
+from `A-Za-z0-9._~+/=-` (the orchestrator's tokens are 64 hex). A value outside
+that grammar counts as missing.
+
+Why not a Worker-side derivation like the host-agent token
+(`HOST_AGENT_MASTER_KEY`): the cell tokens come from the orchestrator's master key
+and the cell identity, and the Worker holds neither. A Worker-owned key would put
+a second token on every node and a new secret class in boot.
+
+The relayed read sends the data node's bearer only in its one request, as
+`X-Inventory-Target-Bearer`, to the relay of its own cell. The relay passes it on
+STDIN to its fixed helper, uses it for one `GET /software-inventory` on port 9440
+of the target, and stores and logs nothing of it (infra#135).
+
+A missing entry is `not-configured`, and nothing is sent. A refused bearer is
+`agent-refused` (or `relay-refused` for the relay) with HTTP 401 and a detail
+that names the host's entry to fix. A failed node never hides the report of
+another node: each node is its own op call.
+
 Cost: one Worker invocation and one subrequest per node per collection.
 
 `cloudrun-service-get` also returns `revision` (the latest **ready** revision)

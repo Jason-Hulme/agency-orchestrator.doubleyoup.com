@@ -1,7 +1,7 @@
 // agency-orchestrator — the agency-side glue Worker for the doubleyoup
-// agency-cloud pivot. PHASE 1 = onboarding + credential self-validation only;
-// NO infrastructure provisioning (see doubleyoup-agency-cloud-pivot-answers.md
-// Q4 and the repo README).
+// agency-cloud pivot. It runs onboarding, credential self-validation and the
+// signed /actuate jobs that provision and tear down the agency's infrastructure
+// (see doubleyoup-agency-cloud-pivot-answers.md Q4 and the repo README).
 //
 // This Worker is thin, always-on glue (answers Q1): it validates the agency's
 // own service credentials (which live as Cloudflare secrets in the agency's
