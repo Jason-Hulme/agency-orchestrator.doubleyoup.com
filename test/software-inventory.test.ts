@@ -387,6 +387,20 @@ describe("closed failures", () => {
     expect(AbortSignal.timeout).toHaveBeenCalledWith(SOFTWARE_INVENTORY_RELAY_TIMEOUT_MS);
   });
 
+  it("a timeout while the body is read is a timeout failure, not unreachable", async () => {
+    mockAgents(() => {
+      const stream = new ReadableStream({
+        pull(controller) {
+          controller.error(new DOMException("The operation was aborted due to timeout", "TimeoutError"));
+        },
+      });
+      return new Response(stream, { status: 200 });
+    });
+    const result = await actuateSoftwareInventoryGet(DIRECT, environment());
+    expect(result).toMatchObject({ ok: false, reason: "timeout" });
+    expect("report" in result).toBe(false);
+  });
+
   it("a network error is unreachable, and its text (which can hold the URL) is not echoed", async () => {
     mockAgents(() => {
       throw new TypeError(`fetch failed for https://${CELL_ONE_WEB_HOST}/software-inventory token=${CELL_ONE_WEB_BEARER}`);
