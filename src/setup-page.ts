@@ -306,8 +306,8 @@ export function renderSetupPage(env: Env, visitorIp: string | null = null): stri
     </div>
 
     <footer>
-      AiReply Hosting agency-orchestrator &middot; Phase 1 (onboarding &amp; credential
-      self-validation). This Worker stores no credentials of its own.
+      AiReply Hosting agency-orchestrator &middot; onboarding, credential
+      self-validation and signed infrastructure jobs. This Worker stores no credentials of its own.
     </footer>
   </div>
   <script>${INLINE_SCRIPT}</script>

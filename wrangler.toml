@@ -1,9 +1,11 @@
 # doubleyoup agency-orchestrator Worker.
 #
 # Deployed by each AGENCY into their OWN Cloudflare account (pulled from our
-# GitHub). Phase 1 = onboarding + credential self-validation only — no
-# infrastructure provisioning. Uses only Web APIs (fetch + Web Crypto, and
-# cloudflare:sockets for the hub#476 SSH ops), so no nodejs_compat flag is needed.
+# GitHub). It runs onboarding, credential self-validation and the signed
+# /actuate jobs that create and delete the agency's infrastructure (GCP and
+# Cloudflare resources), each with the agency's own credentials. Uses only Web APIs
+# (fetch + Web Crypto, and cloudflare:sockets for the hub#476 SSH ops), so no
+# nodejs_compat flag is needed.
 #
 # CONFIG lives entirely in Cloudflare vars/secrets — NEVER hardcode a secret here.
 #

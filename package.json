@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "doubleyoup agency-orchestrator — the agency-side glue Cloudflare Worker. Phase 1: onboarding + credential self-validation (GCP/S3/Stripe/AI) and Direction-A OAuth2 callbacks to our control-plane app. No infrastructure provisioning.",
+  "description": "doubleyoup agency-orchestrator — the agency-side glue Cloudflare Worker. Onboarding + credential self-validation (GCP/S3/Stripe/AI), Direction-A OAuth2 callbacks to our control-plane app, and signed /actuate jobs that provision and tear down the agency's infrastructure.",
   "main": "src/index.ts",
   "scripts": {
     "dev": "wrangler dev",
