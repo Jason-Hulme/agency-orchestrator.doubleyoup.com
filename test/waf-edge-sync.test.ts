@@ -70,6 +70,7 @@ import {
   buildEdgeChunkRule,
   buildEdgeClauses,
   buildProbePathsRule,
+  buildCheckedXmlrpcRule,
   buildXmlrpcRule,
   chunkClausesForPlanning,
   classifyWafRuleDescription,
@@ -5868,5 +5869,233 @@ describe("waf-edge-sync: wp-admin exceptions (agency-orchestrator#176)", () => {
       expect(fake.listWrites).toEqual([]);
       expect(fake.requests.filter((request) => request.includes("/items"))).toEqual([]);
     }
+  });
+});
+
+describe("waf-edge-sync: Worker-built per-site exceptions (hub planning/57 §9.2, §9.3, §11.2)", () => {
+  function baselineWith(extra: Record<string, unknown>): Record<string, unknown> {
+    return { ...(rawParams().baseline as object), ...extra };
+  }
+
+  function refusalFor(overrides: Record<string, unknown>): string {
+    const verdict = validateWafEdgeSyncParams(rawParams(overrides));
+    if (verdict.ok) throw new Error("expected a refusal");
+    return verdict.reason;
+  }
+
+  it("an old job (no new key) validates to the same params and builds byte-identical rules", () => {
+    const params = validParams();
+    expect("xmlrpcAllowHosts" in params.baseline).toBe(false);
+    expect("siteCountryExceptions" in params.baseline).toBe(false);
+    expect(buildXmlrpcRule(true).expression).toBe('http.request.uri.path eq "/xmlrpc.php"');
+    expect(buildCheckedXmlrpcRule(true, [])).toEqual({ ok: true, rule: buildXmlrpcRule(true) });
+    const withoutKey = buildEdgeWafRules({ zone: ZONE, enabled: true, excludedHosts: EXCLUDED_HOSTS, agentHosts: AGENT_HOSTS });
+    const withEmpty = buildEdgeWafRules({
+      zone: ZONE,
+      enabled: true,
+      excludedHosts: EXCLUDED_HOSTS,
+      agentHosts: AGENT_HOSTS,
+      siteCountryExceptions: [],
+    });
+    expect(withEmpty).toEqual(withoutKey);
+  });
+
+  it("xmlrpcAllowHosts: renders the per-host exception in the signed order", () => {
+    const params = validParams({ baseline: baselineWith({ xmlrpcAllowHosts: ["a.example.com", "example.com"] }) });
+    expect(params.baseline.xmlrpcAllowHosts).toEqual(["a.example.com", "example.com"]);
+    expect(wafXmlrpcExpression(["a.example.com", "example.com"])).toBe(
+      'http.request.uri.path eq "/xmlrpc.php" and not lower(http.host) in {"a.example.com" "example.com"}',
+    );
+  });
+
+  it("xmlrpcAllowHosts: refuses a bad list (shape, size, order, case, foreign host)", () => {
+    const cases: Array<{ value: unknown; reason: RegExp }> = [
+      { value: [], reason: /1-50 lowercase hostnames/ },
+      { value: "a.example.com", reason: /1-50 lowercase hostnames/ },
+      { value: longHosts("x", 51, 20), reason: /1-50 lowercase hostnames/ },
+      { value: ["A.example.com"], reason: /must be a lowercase hostname/ },
+      { value: ['a.example.com" or true or "'], reason: /must be a lowercase hostname/ },
+      { value: ["b.example.com", "a.example.com"], reason: /strictly ascending/ },
+      { value: ["a.example.com", "a.example.com"], reason: /strictly ascending/ },
+      { value: ["shop.other.org"], reason: /not the zone apex or inside the zone/ },
+    ];
+    for (const testCase of cases) {
+      expect(refusalFor({ baseline: baselineWith({ xmlrpcAllowHosts: testCase.value }) })).toMatch(testCase.reason);
+    }
+    // A customHostnames entry outside the zone is one of the zone's own sites: allowed.
+    const custom = validParams({
+      baseline: baselineWith({
+        excludedHosts: [...EXCLUDED_HOSTS, "shop.other.org"],
+        customHostnames: ["shop.other.org"],
+        xmlrpcAllowHosts: ["shop.other.org"],
+      }),
+    });
+    expect(custom.baseline.xmlrpcAllowHosts).toEqual(["shop.other.org"]);
+  });
+
+  it("xmlrpcAllowHosts: an expression over 4096 characters is refused (code invalid) with nothing written", async () => {
+    // Each host is a label chain under the zone (a DNS label is at most 63 characters).
+    const label = "x".repeat(60);
+    const hosts = Array.from({ length: 25 }, (_unused, index) => `h${index}.${label}.${label}.${label}.${ZONE}`).sort();
+    const params = validParams({ baseline: baselineWith({ xmlrpcAllowHosts: hosts }) });
+    expect(wafXmlrpcExpression(hosts).length).toBeGreaterThan(WAF_EXPRESSION_MAX_LENGTH);
+    const fake = new FakeCloudflare(baselineRulesInOrder()).install();
+    const result = await actuateWafEdgeSync(params, envWithToken());
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.code).toBe("invalid");
+    expect(result.detail).toMatch(/doubleyoup-xmlrpc" would be \d+ characters/);
+    expect(writeLog(fake)).toEqual([]);
+  });
+
+  it("xmlrpcAllowHosts: a run patches only the xmlrpc rule with the Worker-built text", async () => {
+    const fake = new FakeCloudflare(baselineRulesInOrder()).install();
+    const result = await actuateWafEdgeSync(
+      validParams({ baseline: baselineWith({ xmlrpcAllowHosts: ["a.example.com"] }) }),
+      envWithToken(),
+    );
+    if (!result.ok) throw new Error(result.detail);
+    expect(writeLog(fake)).toEqual(["PATCH doubleyoup-xmlrpc"]);
+    expect(fake.customRules?.find((rule) => rule.id === "b-xmlrpc")).toMatchObject({
+      enabled: true,
+      expression: wafXmlrpcExpression(["a.example.com"]),
+    });
+  });
+
+  const EXCEPTIONS = [
+    { host: "a.example.com", rule: "frontend", countries: ["DE", "ES"] },
+    { host: "a.example.com", rule: "wpadmin", countries: ["DE"] },
+    { host: "b.example.com", rule: "wpadmin", countries: ["BR"] },
+  ];
+
+  it("siteCountryExceptions: appends one clause per entry to the geo rule it names, after the existing exemptions", () => {
+    const params = validParams({ baseline: baselineWith({ siteCountryExceptions: EXCEPTIONS }) });
+    expect(params.baseline.siteCountryExceptions).toEqual(EXCEPTIONS);
+    const plain = buildEdgeWafRules({ zone: ZONE, enabled: true, excludedHosts: EXCLUDED_HOSTS, agentHosts: AGENT_HOSTS });
+    const withExceptions = buildEdgeWafRules({
+      zone: ZONE,
+      enabled: true,
+      excludedHosts: EXCLUDED_HOSTS,
+      agentHosts: AGENT_HOSTS,
+      siteCountryExceptions: params.baseline.siteCountryExceptions,
+    });
+    if (!plain.ok || !withExceptions.ok) throw new Error("build failed");
+    expect(withExceptions.rules.frontendGeo.expression).toBe(
+      plain.rules.frontendGeo.expression +
+        ' and not (lower(http.host) eq "a.example.com" and ip.geoip.country in {"DE" "ES"})',
+    );
+    expect(withExceptions.rules.wpAdminGeo.expression).toBe(
+      plain.rules.wpAdminGeo.expression +
+        ' and not (lower(http.host) eq "a.example.com" and ip.geoip.country in {"DE"})' +
+        ' and not (lower(http.host) eq "b.example.com" and ip.geoip.country in {"BR"})',
+    );
+    // The other rules are untouched.
+    expect(withExceptions.rules.countryBlock).toEqual(plain.rules.countryBlock);
+    expect(withExceptions.rules.loginGate).toEqual(plain.rules.loginGate);
+    expect(withExceptions.rules.execSkip).toEqual(plain.rules.execSkip);
+  });
+
+  it("siteCountryExceptions: refuses a bad entry", () => {
+    const one = { host: "a.example.com", rule: "frontend", countries: ["DE"] };
+    const cases: Array<{ value: unknown; reason: RegExp }> = [
+      { value: [], reason: /1-40 entries/ },
+      { value: Array.from({ length: 41 }, () => one), reason: /1-40 entries/ },
+      { value: ["a.example.com"], reason: /must be a JSON object/ },
+      { value: [{ ...one, expression: "true" }], reason: /unknown key "expression"/ },
+      { value: [{ ...one, host: "A.example.com" }], reason: /\.host must be a lowercase hostname/ },
+      { value: [{ ...one, host: "shop.other.org" }], reason: /not the zone apex or inside the zone/ },
+      { value: [{ ...one, host: "host.example.com" }], reason: /is in baseline\.excludedHosts/ },
+      { value: [{ ...one, rule: "login" }], reason: /\.rule must be "frontend" or "wpadmin"/ },
+      { value: [{ ...one, countries: [] }], reason: /1-5 ISO 3166-1/ },
+      { value: [{ ...one, countries: ["AT", "BE", "CH", "DE", "ES", "FR"] }], reason: /1-5 ISO 3166-1/ },
+      { value: [{ ...one, countries: ["XX"] }], reason: /not a known upper-case ISO/ },
+      { value: [{ ...one, countries: ["de"] }], reason: /not a known upper-case ISO/ },
+      { value: [{ ...one, countries: ["RU"] }], reason: /blocked outright by the baseline/ },
+      { value: [{ ...one, countries: ["ES", "DE"] }], reason: /strictly ascending/ },
+      { value: [one, one], reason: /strictly ascending by host, then by rule/ },
+      { value: [{ ...one, rule: "wpadmin" }, one], reason: /strictly ascending by host, then by rule/ },
+      { value: [{ ...one, host: "b.example.com" }, one], reason: /strictly ascending by host, then by rule/ },
+    ];
+    for (const testCase of cases) {
+      expect(refusalFor({ baseline: baselineWith({ siteCountryExceptions: testCase.value }) })).toMatch(testCase.reason);
+    }
+  });
+
+  it("siteCountryExceptions: a geo rule over 4096 characters is refused (code invalid) with nothing written", async () => {
+    const label = "y".repeat(60);
+    const hosts = Array.from({ length: 14 }, (_unused, index) => `h${index}.${label}.${label}.${label}.${ZONE}`).sort();
+    const exceptions = hosts.map((host) => ({ host, rule: "wpadmin", countries: ["AT", "BE", "DE", "ES", "FR"] }));
+    const params = validParams({ baseline: baselineWith({ siteCountryExceptions: exceptions }) });
+    const fake = new FakeCloudflare(baselineRulesInOrder()).install();
+    const result = await actuateWafEdgeSync(params, envWithToken());
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.code).toBe("invalid");
+    expect(result.detail).toMatch(/doubleyoup-wpadmin-geo/);
+    expect(result.detail).toMatch(/site country exceptions/);
+    expect(writeLog(fake)).toEqual([]);
+  });
+
+  it("siteCountryExceptions: a run patches only the geo rules it touches", async () => {
+    const fake = new FakeCloudflare(baselineRulesInOrder()).install();
+    const result = await actuateWafEdgeSync(
+      validParams({ baseline: baselineWith({ siteCountryExceptions: [EXCEPTIONS[0]] }) }),
+      envWithToken(),
+    );
+    if (!result.ok) throw new Error(result.detail);
+    expect(writeLog(fake)).toEqual(["PATCH doubleyoup-frontend-geo"]);
+  });
+
+  it("countries (block entry): renders one canonical site country deny clause that round-trips through a chunk", () => {
+    const built = buildEdgeClauses(
+      [{ hosts: ["b.example.com", "a.example.com"], ips: [], uas: [], countries: ["IN", "BR"], all: false }],
+      EXCLUDED_HOSTS,
+    );
+    expect(built).toEqual({
+      ok: true,
+      clauses: ['(ip.geoip.country in {"BR" "IN"} and lower(http.host) in {"a.example.com" "b.example.com"})'],
+    });
+    if (!built.ok) throw new Error(built.reason);
+    expect(isCanonicalEdgeClause(built.clauses[0] as string)).toBe(true);
+    expect(splitChunkExpression(joinChunkClauses(built.clauses))).toEqual(built.clauses);
+    // A free-form text in the country slot is not canonical, so a hand-edited chunk is rewritten.
+    expect(isCanonicalEdgeClause('(ip.geoip.country in {"BR" or true} and lower(http.host) in {"a.example.com"})')).toBe(false);
+  });
+
+  it("countries (block entry): validates and reaches the block chunk; refused on challenge, globally or mixed", async () => {
+    const entry = { key: "siteacountry", hosts: ["a.example.com"], ips: [], uas: [], countries: ["BR", "IN"] };
+    const params = validParams({ block: [entry] });
+    expect(params.block[0]?.countries).toEqual(["BR", "IN"]);
+    const fake = new FakeCloudflare(baselineRulesInOrder()).install();
+    const result = await actuateWafEdgeSync(params, envWithToken());
+    if (!result.ok) throw new Error(result.detail);
+    const block = fake.customRules?.find((rule) => rule.description === "doubleyoup-edge-block:1");
+    expect(block?.expression).toContain('(ip.geoip.country in {"BR" "IN"} and lower(http.host) in {"a.example.com"})');
+
+    const cases: Array<{ overrides: Record<string, unknown>; reason: RegExp }> = [
+      { overrides: { challenge: [entry] }, reason: /unknown key "countries"/ },
+      { overrides: { block: [{ ...entry, hosts: [] }] }, reason: /countries needs at least one host/ },
+      { overrides: { block: [{ ...entry, ips: ["192.0.2.1"] }] }, reason: /countries cannot be combined/ },
+      { overrides: { block: [{ ...entry, countriesNotIn: ["AU"] }] }, reason: /countries cannot be combined/ },
+      { overrides: { block: [{ ...entry, countries: [] }] }, reason: /countries/ },
+      { overrides: { block: [{ ...entry, countries: ["IN", "BR"] }] }, reason: /strictly ascending/ },
+      { overrides: { block: [{ ...entry, countries: ["XX"] }] }, reason: /countries/ },
+    ];
+    for (const testCase of cases) {
+      const verdict = validateWafEdgeSyncParams(rawParams(testCase.overrides));
+      expect(verdict.ok, JSON.stringify(testCase.overrides)).toBe(false);
+      if (!verdict.ok) expect(verdict.reason).toMatch(testCase.reason);
+    }
+  });
+
+  it("GET /health advertises the exact key lists the validator accepts", async () => {
+    const response = await worker.fetch(new Request("https://orchestrator.example.com/health"), envWithToken());
+    expect(response.status).toBe(200);
+    const body = (await response.json()) as { baselineKeys: string[]; blockEntryKeys: string[] };
+    expect(body.baselineKeys).toContain("xmlrpcAllowHosts");
+    expect(body.baselineKeys).toContain("siteCountryExceptions");
+    expect(body.baselineKeys).toContain("wpAdminCountryAdditions");
+    expect(body.blockEntryKeys).toContain("countries");
+    expect(body.blockEntryKeys).toContain("countriesNotIn");
   });
 });

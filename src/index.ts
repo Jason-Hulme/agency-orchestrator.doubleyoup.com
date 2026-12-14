@@ -84,6 +84,20 @@ import {
   readCellIpRecord,
 } from "./ip-lock.js";
 import { checkCallerRateLimit } from "./caller-rate-limit.js";
+import { WAF_EDGE_SYNC_BASELINE_KEYS, WAF_EDGE_SYNC_BLOCK_ENTRY_KEYS } from "./dispatch-params.js";
+
+/**
+ * What this Worker build accepts (hub planning/57 §9.2, §11.2). The Worker refuses an unknown key, so the
+ * app reads `baselineKeys` and `blockEntryKeys` before it signs a new key: a fork that has not taken the
+ * change lacks the key here, and the app does not send it. The lists are the validator's own constants,
+ * so they cannot drift from what the Worker accepts.
+ */
+function healthCapabilities(): { baselineKeys: string[]; blockEntryKeys: string[] } {
+  return {
+    baselineKeys: [...WAF_EDGE_SYNC_BASELINE_KEYS],
+    blockEntryKeys: [...WAF_EDGE_SYNC_BLOCK_ENTRY_KEYS],
+  };
+}
 
 // Re-exported so wrangler can bind the Durable Object class declared in wrangler.toml. The
 // DO must be an export of the configured `main` worker script.
@@ -467,7 +481,7 @@ export default {
       return handleSetupPage(request, env);
     }
     if (method === "GET" && path === "/health") {
-      return json({ ok: true, service: "agency-orchestrator" });
+      return json({ ok: true, service: "agency-orchestrator", ...healthCapabilities() });
     }
     if (isOnboardingRoute(method, path)) {
       // agency-orchestrator#79: proof and rate limit BEFORE the handler makes any outbound call.

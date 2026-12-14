@@ -134,7 +134,7 @@ import {
   edgeListRuleDescription,
   type EdgeListKind,
   chunkClausesForPlanning,
-  buildXmlrpcRule,
+  buildCheckedXmlrpcRule,
   buildProbePathsRule,
   WAF_PROBE_PATHS_DESCRIPTION,
   classifyWafRuleDescription,
@@ -4050,6 +4050,7 @@ async function syncCustomRules(
     agentHosts: params.baseline.agentHosts,
     frontendGeoExemptions: params.baseline.frontendGeoExemptions,
     wpAdminCountryAdditions: params.baseline.wpAdminCountryAdditions,
+    siteCountryExceptions: params.baseline.siteCountryExceptions,
   };
   // A first, pure build before any call: an input too long already WITHOUT the IP-list clause is
   // refused without spending a subrequest.
@@ -4083,7 +4084,12 @@ async function syncCustomRules(
   }
   // `xmlrpc: "off"` keeps the rule, disabled, so positions and the cap maths never change (A2).
   const xmlrpcEnabled = params.baseline.enabled && params.baseline.xmlrpc === "block";
-  const xmlrpcRule = buildXmlrpcRule(xmlrpcEnabled);
+  // hub planning/57 §9.2: the per-host exception rides in the same rule. Absent => the old text exactly.
+  const builtXmlrpc = buildCheckedXmlrpcRule(xmlrpcEnabled, params.baseline.xmlrpcAllowHosts ?? []);
+  if (!builtXmlrpc.ok) {
+    return wafEdgeSyncRefusal(zoneName, "invalid", builtXmlrpc.reason);
+  }
+  const xmlrpcRule = builtXmlrpc.rule;
   // hub#835 Part B: the probe-path rule is on only when the job carries `probePaths: true` and the
   // baseline is on. Off, it is written only over an existing copy (disabled in place, A2), so a zone
   // that never had the switch on gets no extra rule and its cap maths stay as before.
@@ -4096,13 +4102,15 @@ async function syncCustomRules(
   }
 
   // hub#737: queries and countriesNotIn become more clauses (or longer ones), so the chunk packing and
-  // both cap refusals below count them with no extra step.
+  // both cap refusals below count them with no extra step. hub planning/57 §11.2: so do a site's
+  // country denies (`countries`, block list only).
   const blockEntries: EdgeClauseEntry[] = params.block.map((entry) => ({
     hosts: entry.hosts,
     ips: entry.ips,
     uas: entry.uas,
     queries: entry.queries,
     countriesNotIn: entry.countriesNotIn,
+    countries: entry.countries,
     all: false,
   }));
   const challengeEntries: EdgeClauseEntry[] = params.challenge.map((entry) => ({

@@ -226,6 +226,15 @@ export interface WafFrontendGeoExemption {
   cookie: string;
 }
 
+/** One per-site country exception (hub planning/57 §9.3): on `host`, visitors from `countries` are spared the `rule` geo rule. */
+export interface WafSiteCountryException {
+  /** The zone apex, a host inside the zone, or a customHostnames entry. Never an excludedHosts host. */
+  host: string;
+  rule: "frontend" | "wpadmin";
+  /** 1..5 known upper-case ISO 3166-1 alpha-2 codes, strictly ascending, never RU, CN or KP. */
+  countries: string[];
+}
+
 /** What the builder needs: the validated params minus the Managed Ruleset switch. */
 export interface WafRuleInput {
   /** The agency zone NAME; it lands in the media-host suffix clause. */
@@ -251,6 +260,11 @@ export interface WafRuleInput {
    * exists, so the wp-admin geo rule exempts its IPs. Absent or false => no list clause.
    */
   wpAdminIpListReferenced?: boolean;
+  /**
+   * hub planning/57 §9.3: validated per-site country exceptions, in the signed order. Each lands in the
+   * geo rule its `rule` names. Absent or empty => both rule texts are unchanged.
+   */
+  siteCountryExceptions?: readonly WafSiteCountryException[];
 }
 
 /**
@@ -330,6 +344,28 @@ function wpAdminExemptPathsClause(): string {
   return `not (http.request.uri.path in ${quotedSet(WP_ADMIN_EXEMPT_PATHS)})`;
 }
 
+/**
+ * The site country exception clauses of one geo rule (hub planning/57 §9.3), in the GIVEN order (the
+ * validator demands a sorted list, so sorting here would hide a caller bug): for each exception whose
+ * `rule` is `ruleName`, ` and not (lower(http.host) eq "<host>" and ip.geoip.country in {...})`. An
+ * exception only SPARES visitors; it never blocks anything the rule did not block. "" when none apply,
+ * so the rule text stays byte-identical. `lower()` because http.host keeps the client's case (A10).
+ */
+function siteCountryExceptionClauses(
+  exceptions: readonly WafSiteCountryException[],
+  ruleName: WafSiteCountryException["rule"],
+): string {
+  let clauses = "";
+  for (const exception of exceptions) {
+    if (exception.rule !== ruleName) {
+      continue;
+    }
+    const host = escapeRulesString(exception.host);
+    clauses += ` and not (lower(http.host) eq "${host}" and ${countrySetExpression(exception.countries)})`;
+  }
+  return clauses;
+}
+
 /** The uniform country-BLOCK expression. Null for an empty set (CF rejects `{}`; it means "block nothing"). */
 export function wafCountryBlockExpression(codes: readonly string[]): string | null {
   const normalized = normalizeWafCountryCodes(codes);
@@ -359,7 +395,11 @@ export function wafCountryBlockExpression(codes: readonly string[]): string | nu
  * path-less `--url`, an import rsyncs only `wp-content/` into that docroot, and a multisite dump is
  * refused outright.
  */
-export function wafWpAdminGeoExpression(codes: readonly string[], ipListReferenced = false): string | null {
+export function wafWpAdminGeoExpression(
+  codes: readonly string[],
+  ipListReferenced = false,
+  siteCountryExceptions: readonly WafSiteCountryException[] = [],
+): string | null {
   const normalized = normalizeWafCountryCodes(codes);
   if (normalized.length === 0) {
     return null;
@@ -373,6 +413,7 @@ export function wafWpAdminGeoExpression(codes: readonly string[], ipListReferenc
   if (ipListReferenced) {
     expression += ` and not (ip.src in $${WPADMIN_ALLOW_IP_LIST_NAME})`;
   }
+  expression += siteCountryExceptionClauses(siteCountryExceptions, "wpadmin");
   return expression;
 }
 
@@ -442,6 +483,7 @@ export function wafFrontendGeoExpression(
   excludedHosts: readonly string[],
   zone: string,
   exemptions: readonly WafFrontendGeoExemption[] = [],
+  siteCountryExceptions: readonly WafSiteCountryException[] = [],
 ): string {
   let expression =
     `not (${countrySetExpression(allowCountries)}) ` +
@@ -455,6 +497,7 @@ export function wafFrontendGeoExpression(
     const cookie = escapeRulesString(exemption.cookie);
     expression += ` and not (http.host eq "${host}" and http.cookie contains "${cookie}=")`;
   }
+  expression += siteCountryExceptionClauses(siteCountryExceptions, "frontend");
   return expression;
 }
 
@@ -477,7 +520,12 @@ export function buildEdgeWafRules(input: WafRuleInput): WafRulesVerdict {
   const allowCountries = normalizeWafCountryCodes(WAF_ALLOW_COUNTRIES);
   // The additions and the IP list reach the wp-admin rule ONLY; the front-end rule keeps `allowCountries`.
   const wpAdminCountries = wpAdminAllowCountries(allowCountries, input.wpAdminCountryAdditions ?? []);
-  const wpAdminGeoExpression = wafWpAdminGeoExpression(wpAdminCountries, input.wpAdminIpListReferenced === true);
+  const siteCountryExceptions = input.siteCountryExceptions ?? [];
+  const wpAdminGeoExpression = wafWpAdminGeoExpression(
+    wpAdminCountries,
+    input.wpAdminIpListReferenced === true,
+    siteCountryExceptions,
+  );
   if (wpAdminGeoExpression === null) {
     return { ok: false, reason: "the allow-list resolved to an empty set" };
   }
@@ -513,7 +561,13 @@ export function buildEdgeWafRules(input: WafRuleInput): WafRulesVerdict {
     },
     frontendGeo: {
       description: WAF_FRONTEND_GEO_DESCRIPTION,
-      expression: wafFrontendGeoExpression(allowCountries, input.excludedHosts, input.zone, frontendGeoExemptions),
+      expression: wafFrontendGeoExpression(
+        allowCountries,
+        input.excludedHosts,
+        input.zone,
+        frontendGeoExemptions,
+        siteCountryExceptions,
+      ),
       action: "managed_challenge",
       enabled: input.enabled,
     },
@@ -533,7 +587,7 @@ export function buildEdgeWafRules(input: WafRuleInput): WafRulesVerdict {
         ok: false,
         reason:
           `rule "${rule.description}" would be ${rule.expression.length} characters, over Cloudflare's ` +
-          `${WAF_EXPRESSION_MAX_LENGTH}-character expression limit — shorten the host lists`,
+          `${WAF_EXPRESSION_MAX_LENGTH}-character expression limit — shorten the host lists or the site country exceptions`,
       };
     }
   }
