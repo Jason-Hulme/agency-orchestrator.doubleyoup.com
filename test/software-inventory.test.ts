@@ -473,6 +473,161 @@ describe("closed failures", () => {
   });
 });
 
+// ── agency-orchestrator#182: per-cell relay credential and the request-scoped target bearer ─────────
+
+// Two cells whose data nodes share the same private address (each cell has its own VPC), with tokens of
+// the orchestrator's format (64 hex, cell-bootstrap.ts deriveCellSecrets).
+const CELL_A_WEB_HOST = "agent-a.example.com";
+const CELL_B_WEB_HOST = "agent-b.example.net";
+const CELL_A_WEB_TOKEN = "a".repeat(63) + "1";
+const CELL_B_WEB_TOKEN = "b".repeat(63) + "2";
+const CELL_A_DATA_TOKEN = "c".repeat(63) + "3";
+const CELL_B_DATA_TOKEN = "d".repeat(63) + "4";
+const SHARED_DATA_ADDRESS = "10.20.0.5";
+const EVERY_TOKEN = [CELL_A_WEB_TOKEN, CELL_B_WEB_TOKEN, CELL_A_DATA_TOKEN, CELL_B_DATA_TOKEN, LEGACY_CELL_AGENT_TOKEN];
+
+// infra#135 agent.php: the relay route's own shape checks of its two inputs.
+const INFRA_RELAY_TARGET_RE = /^[0-9]{1,3}(\.[0-9]{1,3}){3}$/;
+const INFRA_RELAY_BEARER_RE = /^[A-Za-z0-9._~+\/=-]{16,512}$/;
+
+function relayedRead(cellHost: string, cellLabel: string): SoftwareInventoryGetParams {
+  return {
+    schemaVersion: 1,
+    cellNodeId: `clxdata${cellLabel}00001`,
+    nodeName: `dy-data-${cellLabel}-1`,
+    role: "data",
+    agentUrl: null,
+    relay: { nodeName: `dy-web-${cellLabel}-1`, agentUrl: `https://${cellHost}` },
+    targetPrivateIp: SHARED_DATA_ADDRESS,
+  };
+}
+
+function twoCellCredentials(): string {
+  return JSON.stringify({
+    agents: { [CELL_A_WEB_HOST]: CELL_A_WEB_TOKEN, [CELL_B_WEB_HOST]: CELL_B_WEB_TOKEN },
+    relayTargets: {
+      [CELL_A_WEB_HOST]: { [SHARED_DATA_ADDRESS]: CELL_A_DATA_TOKEN },
+      [CELL_B_WEB_HOST]: { [SHARED_DATA_ADDRESS]: CELL_B_DATA_TOKEN },
+    },
+  });
+}
+
+function expectNoTokenIn(text: string): void {
+  for (const token of EVERY_TOKEN) {
+    expect(text).not.toContain(token);
+  }
+}
+
+describe("per-cell relay credential (#182)", () => {
+  it("selects each cell's relay and target bearer by the relay host, also when two cells use the same private address", async () => {
+    const calls = mockAgents((call) => json(report(call.url.includes(CELL_A_WEB_HOST) ? "clxdataa00001" : "clxdatab00001")));
+    const env = environment({ SOFTWARE_INVENTORY_CREDENTIALS: twoCellCredentials() });
+    const results = await Promise.all([
+      actuateSoftwareInventoryGet(relayedRead(CELL_A_WEB_HOST, "a"), env),
+      actuateSoftwareInventoryGet(relayedRead(CELL_B_WEB_HOST, "b"), env),
+    ]);
+    expect(results.map((result) => result.ok)).toEqual([true, true]);
+    expect(calls).toHaveLength(2);
+    const cellACall = calls.find((call) => call.url.startsWith(`https://${CELL_A_WEB_HOST}/`));
+    const cellBCall = calls.find((call) => call.url.startsWith(`https://${CELL_B_WEB_HOST}/`));
+    expect(cellACall?.headers.get("authorization")).toBe(`Bearer ${CELL_A_WEB_TOKEN}`);
+    expect(cellACall?.headers.get("x-inventory-target-bearer")).toBe(CELL_A_DATA_TOKEN);
+    expect(cellBCall?.headers.get("authorization")).toBe(`Bearer ${CELL_B_WEB_TOKEN}`);
+    expect(cellBCall?.headers.get("x-inventory-target-bearer")).toBe(CELL_B_DATA_TOKEN);
+  });
+
+  it("sends the relayed request in infra#135's shape: one GET, the target query only, the two bearers and nothing else", async () => {
+    const calls = mockAgents(() => json(report("clxdataa00001")));
+    const env = environment({ SOFTWARE_INVENTORY_CREDENTIALS: twoCellCredentials() });
+    await actuateSoftwareInventoryGet(relayedRead(CELL_A_WEB_HOST, "a"), env);
+    expect(calls).toHaveLength(1);
+    const call = calls[0];
+    const url = new URL(call.url);
+    expect(call.method).toBe("GET");
+    expect(url.protocol).toBe("https:");
+    expect(url.host).toBe(CELL_A_WEB_HOST);
+    expect(url.pathname).toBe("/software-inventory/relay");
+    expect([...url.searchParams.keys()]).toEqual(["target"]);
+    const target = url.searchParams.get("target") ?? "";
+    expect(target).toMatch(INFRA_RELAY_TARGET_RE);
+    // The header names this Worker sends: the relay bearer, the target bearer, accept. No cookie, no body.
+    const headerNames = [...call.headers.keys()].sort();
+    expect(headerNames).toEqual(["accept", "authorization", "x-inventory-target-bearer"]);
+    expect(call.headers.get("x-inventory-target-bearer")).toMatch(INFRA_RELAY_BEARER_RE);
+    // The target bearer is in the header only: never in the URL.
+    expectNoTokenIn(call.url);
+  });
+
+  it.each([
+    ["a bearer shorter than the relay accepts", { agents: { [CELL_A_WEB_HOST]: "short" }, relayTargets: {} }],
+    ["a bearer with a character the relay refuses", { agents: { [CELL_A_WEB_HOST]: `${CELL_A_WEB_TOKEN}\r\nx-other: 1` }, relayTargets: {} }],
+    ["a target bearer that is not a string", { agents: { [CELL_A_WEB_HOST]: CELL_A_WEB_TOKEN }, relayTargets: { [CELL_A_WEB_HOST]: { [SHARED_DATA_ADDRESS]: 42 } } }],
+    ["relayTargets that is not an object", { agents: { [CELL_A_WEB_HOST]: CELL_A_WEB_TOKEN }, relayTargets: "x" }],
+    ["no agents map", { relayTargets: {} }],
+  ])("a missing or unusable credential (%s) is a not-configured failure of that node, never an empty inventory", async (_name, secret) => {
+    const calls = mockAgents(() => json(emptyReport("clxdataa00001")));
+    const env = environment({ SOFTWARE_INVENTORY_CREDENTIALS: JSON.stringify(secret) });
+    const result = await actuateSoftwareInventoryGet(relayedRead(CELL_A_WEB_HOST, "a"), env);
+    expect(result).toMatchObject({ ok: false, reason: "not-configured", cellNodeId: "clxdataa00001", httpStatus: null, relayError: null });
+    expect("report" in result).toBe(false);
+    expect(calls).toHaveLength(0);
+    expectNoTokenIn(JSON.stringify(result));
+    expectNoTokenIn(warnings.join("\n"));
+  });
+
+  it("a refused relay credential (401) is relay-refused with its status, names the entry to fix and echoes no bearer", async () => {
+    mockAgents(() => json({ error: "unauthorized" }, 401));
+    const env = environment({ SOFTWARE_INVENTORY_CREDENTIALS: twoCellCredentials() });
+    const result = await actuateSoftwareInventoryGet(relayedRead(CELL_A_WEB_HOST, "a"), env);
+    expect(result).toMatchObject({ ok: false, reason: "relay-refused", httpStatus: 401, relayError: "unauthorized" });
+    expect("report" in result).toBe(false);
+    if (result.ok) {
+      throw new Error("a refused credential must not be a report");
+    }
+    expect(result.detail).toContain("SOFTWARE_INVENTORY_CREDENTIALS");
+    expectNoTokenIn(JSON.stringify(result));
+    expectNoTokenIn(warnings.join("\n"));
+  });
+
+  it("no bearer reaches a result or a log line on any failure path", async () => {
+    const env = environment({ SOFTWARE_INVENTORY_CREDENTIALS: twoCellCredentials() });
+    const answers: Array<() => Response> = [
+      () => json({ ok: false, error: `bad ${CELL_A_DATA_TOKEN}` }, 400),
+      () => json({ ok: false, error: "target_outside_cell" }, 400),
+      () => new Response(`<html>${CELL_A_WEB_TOKEN}</html>`, { status: 200 }),
+      () => new Response(null, { status: 307, headers: { location: `https://evil.example.org/?t=${CELL_A_DATA_TOKEN}` } }),
+      () => {
+        throw new TypeError(`connect failed, header x-inventory-target-bearer: ${CELL_A_DATA_TOKEN}`);
+      },
+    ];
+    for (const answer of answers) {
+      mockAgents(answer);
+      const result = await actuateSoftwareInventoryGet(relayedRead(CELL_A_WEB_HOST, "a"), env);
+      expect(result.ok).toBe(false);
+      expectNoTokenIn(JSON.stringify(result));
+      vi.mocked(globalThis.fetch).mockRestore();
+    }
+    expectNoTokenIn(warnings.join("\n"));
+  });
+
+  it("one cell's refused relay beside another cell's good read: the good report stands, the failed node has none", async () => {
+    mockAgents((call) => {
+      if (call.url.startsWith(`https://${CELL_B_WEB_HOST}/`)) {
+        return json({ error: "unauthorized" }, 401);
+      }
+      return json(report("clxdataa00001"));
+    });
+    const env = environment({ SOFTWARE_INVENTORY_CREDENTIALS: twoCellCredentials() });
+    const [cellA, cellB] = await Promise.all([
+      actuateSoftwareInventoryGet(relayedRead(CELL_A_WEB_HOST, "a"), env),
+      actuateSoftwareInventoryGet(relayedRead(CELL_B_WEB_HOST, "b"), env),
+    ]);
+    expect(cellA).toMatchObject({ ok: true, cellNodeId: "clxdataa00001", route: "relay", report: { schemaVersion: 1 } });
+    expect(cellB).toMatchObject({ ok: false, cellNodeId: "clxdatab00001", reason: "relay-refused", httpStatus: 401 });
+    expect("report" in cellB).toBe(false);
+  });
+});
+
 // ── cloudrun-service-get: the resolved revision digest ─────────────────────────────────────────
 
 const PROJECT = "agency-example-1";
