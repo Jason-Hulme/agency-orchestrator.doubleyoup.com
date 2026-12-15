@@ -83,6 +83,7 @@ import {
   platformIpList,
   readCellIpRecord,
 } from "./ip-lock.js";
+import { handleSessionMcpRelay, SESSION_MCP_PATH } from "./session-mcp-relay.js";
 import { checkCallerRateLimit } from "./caller-rate-limit.js";
 import { WAF_EDGE_SYNC_BASELINE_KEYS, WAF_EDGE_SYNC_BLOCK_ENTRY_KEYS } from "./dispatch-params.js";
 
@@ -525,6 +526,12 @@ export default {
       if (isAgentCliAction(action)) {
         return handleAgentCliEvent(request, env, action);
       }
+    }
+
+    // agency-orchestrator#203: the session MCP relay. The caller IP is not locked (terminal egress is shared); the session token is the proof and app checks it, and the per-IP and token rate limit above runs first.
+    // nosemgrep: dy-public-route-allowlist -- the relay refuses a request without a well-formed session token and forwards the rest to app, which validates the token; checkCallerRateLimit (class sessionMcp) runs before it.
+    if (method === "POST" && path === SESSION_MCP_PATH) {
+      return handleSessionMcpRelay(request, env);
     }
 
     return json({ ok: false, error: "not found" }, 404);

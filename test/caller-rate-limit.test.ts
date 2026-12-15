@@ -77,6 +77,7 @@ interface Limiters {
   setup: FakeRateLimit;
   actuate: FakeRateLimit;
   site: FakeRateLimit;
+  sessionMcp: FakeRateLimit;
 }
 
 function realLimiters(): Limiters {
@@ -84,6 +85,7 @@ function realLimiters(): Limiters {
     setup: new FakeRateLimit(CALLER_RATE_LIMITS.setup),
     actuate: new FakeRateLimit(CALLER_RATE_LIMITS.actuate),
     site: new FakeRateLimit(CALLER_RATE_LIMITS.site),
+    sessionMcp: new FakeRateLimit(CALLER_RATE_LIMITS.sessionMcp),
   };
 }
 
@@ -102,6 +104,7 @@ function envWith(limiters: Limiters, nonceStore: NonceStoreSpy, overrides: Parti
     CALLER_LIMIT_SETUP: limiters.setup.asBinding(),
     CALLER_LIMIT_ACTUATE: limiters.actuate.asBinding(),
     CALLER_LIMIT_SITE: limiters.site.asBinding(),
+    CALLER_LIMIT_SESSION_MCP: limiters.sessionMcp.asBinding(),
     ...overrides,
   };
 }
@@ -128,13 +131,15 @@ describe("callerRateLimitClassForRoute", () => {
     expect(callerRateLimitClassForRoute("POST", "/media/site-1/upload")).toBe("site");
     expect(callerRateLimitClassForRoute("POST", "/media/backup-actuate")).toBe("site");
     expect(callerRateLimitClassForRoute("POST", "/agent-cli/event")).toBe("site");
+    expect(callerRateLimitClassForRoute("POST", "/mcp")).toBe("sessionMcp");
+    expect(callerRateLimitClassForRoute("GET", "/mcp")).toBeNull();
     expect(callerRateLimitClassForRoute("GET", "/")).toBeNull();
     expect(callerRateLimitClassForRoute("GET", "/health")).toBeNull();
     expect(callerRateLimitClassForRoute("GET", "/enroll-host")).toBeNull();
   });
 
   it("uses the limits of the issue", () => {
-    expect(CALLER_RATE_LIMITS).toEqual({ setup: 10, actuate: 600, site: 1200 });
+    expect(CALLER_RATE_LIMITS).toEqual({ setup: 10, actuate: 600, site: 1200, sessionMcp: 600, sessionMcpIp: 6000 });
   });
 });
 
@@ -249,6 +254,7 @@ describe("per-IP isolation and the missing header", () => {
       CALLER_LIMIT_SETUP: undefined,
       CALLER_LIMIT_ACTUATE: undefined,
       CALLER_LIMIT_SITE: undefined,
+      CALLER_LIMIT_SESSION_MCP: undefined,
     });
     const response = await worker.fetch(requestFrom(PLATFORM_IP, "POST", "/actuate", "not json"), env);
     expect(response.status).not.toBe(429);

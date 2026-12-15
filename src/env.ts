@@ -70,6 +70,10 @@ export interface Env {
   CALLER_LIMIT_ACTUATE?: RateLimit;
   // site: POST /media/* and POST /agent-cli/* (1200 / 60 s per IP).
   CALLER_LIMIT_SITE?: RateLimit;
+  // sessionMcp: POST /mcp (600 / 60 s per IP and session token hash, agency-orchestrator#203).
+  CALLER_LIMIT_SESSION_MCP?: RateLimit;
+  // sessionMcpIp: POST /mcp, counted per IP only (6000 / 60 s). It stops a flood of random tokens from one IP.
+  CALLER_LIMIT_SESSION_MCP_IP?: RateLimit;
 
   // ── Agency service credentials (secrets) ──────────────────────────────────
   // Google Cloud service-account key — the entire downloaded JSON as one string.
