@@ -20,8 +20,9 @@
 import type { Env } from "./env.js";
 import { formatIpNetwork, parseIpAddress, MEDIA_ROUTE_PREFIX, AGENT_CLI_ROUTE_PREFIX } from "./ip-lock.js";
 import { ENROLL_HOST_PATH } from "./enroll-host.js";
+import { readSessionMcpToken, sessionMcpTokenFingerprint, SESSION_MCP_PATH } from "./session-mcp-relay.js";
 
-export type CallerRateLimitClass = "setup" | "actuate" | "site";
+export type CallerRateLimitClass = "setup" | "actuate" | "site" | "sessionMcp";
 
 /** The window of every binding, in seconds. It is also the `Retry-After` of a refusal. */
 export const CALLER_RATE_LIMIT_PERIOD_SECONDS = 60;
@@ -35,6 +36,7 @@ export const CALLER_RATE_LIMITS: Record<CallerRateLimitClass, number> = {
   setup: 10,
   actuate: 600,
   site: 1200,
+  sessionMcp: 600,
 };
 
 /** The key used for a request with no usable `CF-Connecting-IP`. An IP address never has this text. */
@@ -48,6 +50,9 @@ export const MISSING_CALLER_KEY = "missing";
  *   actuate: POST /actuate
  *   site:    POST /media/* (also /media/backup-actuate) and POST /agent-cli/*. One shared counter per IP:
  *            both are called from the same cell egress IPs.
+ *   sessionMcp: POST /mcp, the relay of site-scoped session MCP calls (agency-orchestrator#203). Its own class:
+ *            many sessions of a cell call it from the one gateway address, so it is counted per session token
+ *            (see callerRateLimitKeyForClass) and does not share the "site" counter.
  */
 export function callerRateLimitClassForRoute(method: string, path: string): CallerRateLimitClass | null {
   if (method === "POST" && (path === "/validate" || path === "/complete" || path === ENROLL_HOST_PATH)) {
@@ -65,6 +70,9 @@ export function callerRateLimitClassForRoute(method: string, path: string): Call
   if (method === "POST" && path.startsWith(AGENT_CLI_ROUTE_PREFIX)) {
     return "site";
   }
+  if (method === "POST" && path === SESSION_MCP_PATH) {
+    return "sessionMcp";
+  }
   return null;
 }
 
@@ -74,6 +82,9 @@ function bindingForClass(env: Env, limitClass: CallerRateLimitClass): RateLimit 
   }
   if (limitClass === "actuate") {
     return env.CALLER_LIMIT_ACTUATE;
+  }
+  if (limitClass === "sessionMcp") {
+    return env.CALLER_LIMIT_SESSION_MCP;
   }
   return env.CALLER_LIMIT_SITE;
 }
@@ -92,6 +103,28 @@ export function callerRateLimitKey(request: Request): string {
     return MISSING_CALLER_KEY;
   }
   return formatIpNetwork(address);
+}
+
+/** The key of the session MCP relay: the caller key and the hash of the session token. */
+const SESSION_MCP_NO_TOKEN_SUFFIX = "no-token";
+
+/**
+ * The rate-limit key for a class. Every class but sessionMcp counts per caller IP. The session MCP relay counts per
+ * IP AND token hash: the sessions of one cell all arrive from the cell's gateway address, so a per-IP counter
+ * would let one busy session block the others. The key holds a hash of the token, never the token. A request with
+ * no token of the right shape gets the 401 of the relay with no outbound call, so it shares one key per IP.
+ */
+export async function callerRateLimitKeyForClass(request: Request, limitClass: CallerRateLimitClass): Promise<string> {
+  const callerKey = callerRateLimitKey(request);
+  if (limitClass !== "sessionMcp") {
+    return callerKey;
+  }
+  const token = readSessionMcpToken(request);
+  if (token === null) {
+    return `${callerKey}|${SESSION_MCP_NO_TOKEN_SUFFIX}`;
+  }
+  const tokenFingerprint = await sessionMcpTokenFingerprint(token);
+  return `${callerKey}|${tokenFingerprint}`;
 }
 
 // How many requests this isolate has refused. It is a count for the log line: it says how busy the
@@ -121,7 +154,7 @@ export async function checkCallerRateLimit(request: Request, env: Env, path: str
     return null;
   }
 
-  const outcome = await binding.limit({ key: callerRateLimitKey(request) });
+  const outcome = await binding.limit({ key: await callerRateLimitKeyForClass(request, limitClass) });
   if (outcome.success) {
     return null;
   }
