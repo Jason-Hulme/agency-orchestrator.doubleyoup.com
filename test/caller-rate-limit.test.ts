@@ -139,7 +139,7 @@ describe("callerRateLimitClassForRoute", () => {
   });
 
   it("uses the limits of the issue", () => {
-    expect(CALLER_RATE_LIMITS).toEqual({ setup: 10, actuate: 600, site: 1200, sessionMcp: 600 });
+    expect(CALLER_RATE_LIMITS).toEqual({ setup: 10, actuate: 600, site: 1200, sessionMcp: 600, sessionMcpIp: 6000 });
   });
 });
 

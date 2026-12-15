@@ -301,6 +301,42 @@ describe("POST /mcp: the rate limit key", () => {
   });
 });
 
+describe("POST /mcp: a flood of random tokens from one IP", () => {
+  it("reaches 429 on the IP-only counter before any app call, though every token has a new key", async () => {
+    const captured = captureFetch(() => new Response("{}", { status: 200 }));
+    captureLogs();
+    const ipLimit = 5;
+    const countsByKey = new Map<string, number>();
+    const ipOnlyLimiter = {
+      limit: async (options: { key: string }) => {
+        const count = (countsByKey.get(options.key) ?? 0) + 1;
+        countsByKey.set(options.key, count);
+        return { success: count <= ipLimit };
+      },
+    } as unknown as RateLimit;
+    const perTokenLimiter = new FakeRateLimit();
+    const env = relayEnv({
+      CALLER_LIMIT_SESSION_MCP: perTokenLimiter.asBinding(),
+      CALLER_LIMIT_SESSION_MCP_IP: ipOnlyLimiter,
+    });
+
+    const statuses: number[] = [];
+    for (let attempt = 0; attempt < ipLimit + 3; attempt += 1) {
+      const randomToken = `dys_${String(attempt).padStart(20, "x")}`;
+      const response = await worker.fetch(mcpRequest(JSON_RPC_BODY, `Bearer ${randomToken}`), env);
+      statuses.push(response.status);
+    }
+
+    expect(statuses.slice(0, ipLimit)).toEqual(Array(ipLimit).fill(200));
+    expect(statuses.slice(ipLimit)).toEqual([429, 429, 429]);
+    // Only the requests under the limit reached app (one /oauth/token call is cached, so count the MCP posts).
+    const mcpPosts = captured.filter((request) => request.url.endsWith("/api/agency/agent-cli-mcp"));
+    expect(mcpPosts).toHaveLength(ipLimit);
+    // The IP-only key holds the caller IP and nothing else.
+    expect([...countsByKey.keys()]).toEqual([CALLER_IP]);
+  });
+});
+
 describe("POST /mcp: logs", () => {
   it("never writes the token or the body to a log line, for a relay, an app refusal and every refusal", async () => {
     const logLines = captureLogs();

@@ -210,7 +210,8 @@ are not involved.
   in either case. App decides whether the token is valid.
 - The route has no IP lock: terminal sessions leave from shared addresses. The rate
   limit counts each caller IP and token hash on its own, so one busy session does not
-  block the others behind the same gateway address.
+  block the others behind the same gateway address. A second, coarser counter per IP
+  alone stops a caller that sends a new random token with each request.
 - The Worker never logs the token or the body. A refusal logs its reason, and a
   non-2xx answer from app logs the status only.
 
@@ -272,7 +273,7 @@ Cloudflare location, so the limit is approximate.
 | `POST /validate`, `GET /whoami`, `POST /complete`, `POST /enroll-host` | 10 per 60 s |
 | `POST /actuate` | 600 per 60 s |
 | `POST /media/*` (also `/media/backup-actuate`) and `POST /agent-cli/*` | 1200 per 60 s (one shared counter) |
-| `POST /mcp` | 600 per 60 s for each caller IP and session token hash (agency-orchestrator#203) |
+| `POST /mcp` | two counters (agency-orchestrator#203): 6000 per 60 s for each caller IP, and 600 per 60 s for each caller IP and session token hash |
 
 `GET /` and `GET /health` are not limited. Over the limit, the caller gets a
 `429` with `Retry-After: 60`, and nothing else runs: the Worker reads no body,

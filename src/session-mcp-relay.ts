@@ -12,7 +12,8 @@
 //
 // WHAT THE WORKER DOES NOT DO. It has no IP lock on this route: a terminal session leaves Google on shared
 // addresses, so there is no stable list to check. The token is the proof, and the rate limit in
-// caller-rate-limit.ts (keyed on the token hash and the IP) stops a flood before any body read or outbound call.
+// caller-rate-limit.ts stops a flood before any body read or outbound call. It has two counters: one keyed on the
+// token hash and the IP, and a coarser one on the IP alone, so a flood of random tokens from one IP is stopped too.
 //
 // LOGS. The token and the body are never logged. A refusal logs the reason, and a relayed answer that is not 2xx
 // logs the status only.
