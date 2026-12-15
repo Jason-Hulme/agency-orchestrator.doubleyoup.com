@@ -189,10 +189,31 @@ npm run deploy
 | `POST /actuate` | runs one signed Direction-B job (ed25519 signature and a single-use nonce). Only the platform calls it |
 | `POST /media/sign-put`, `/media/replace`, `/media/delete`, `/media/rename`, `/media/list` | hub#222: the site-facing media API. Only a site's mu-plugin calls it, with its own credential (see [Media soft delete](#media-soft-delete)) |
 | `POST /media/backup-actuate` | agency-orchestrator#122: the cell's backup runner redeems a signed `media-backup-read-credential`, `media-backup-drive-token` or `media-backup-full-archive-read` job (see [Backup runner route](#backup-runner-route)) |
+| `POST /mcp` | agency-orchestrator#203: the relay of site-scoped session MCP calls (see [Session MCP relay](#session-mcp-relay)) |
 
 > `POST /complete` re-validates and calls our app's `onboarding-complete` route
 > (now live). It stays resilient — if that callback is ever unreachable it still
 > validates and reports `callback.ok:false` rather than failing outright.
+
+## Session MCP relay
+
+`POST /mcp` lets the CLI in a terminal or SSH session of one of your sites call the
+doubleyoup MCP, limited to that site. The request carries `Authorization: Bearer dys_...`
+(the session token that app mints when the session opens) and one JSON-RPC request or a
+batch as the body. The Worker forwards the token and the raw body to app's
+`POST /api/agency/agent-cli-mcp` with the Worker's own app login, and returns app's
+status and body with `cache-control: no-store`. App's `/api/mcp` and its Cloudflare rule
+are not involved.
+
+- The Worker checks only the shape of the token and the body size. A missing or
+  malformed token gets `401` and a body over about 1 MiB gets `413`; app is not called
+  in either case. App decides whether the token is valid.
+- The route has no IP lock: terminal sessions leave from shared addresses. The rate
+  limit counts each caller IP and token hash on its own, so one busy session does not
+  block the others behind the same gateway address. A second, coarser counter per IP
+  alone stops a caller that sends a new random token with each request.
+- The Worker never logs the token or the body. A refusal logs its reason, and a
+  non-2xx answer from app logs the status only.
 
 ## IP lock (hub#837)
 
@@ -252,6 +273,7 @@ Cloudflare location, so the limit is approximate.
 | `POST /validate`, `GET /whoami`, `POST /complete`, `POST /enroll-host` | 10 per 60 s |
 | `POST /actuate` | 600 per 60 s |
 | `POST /media/*` (also `/media/backup-actuate`) and `POST /agent-cli/*` | 1200 per 60 s (one shared counter) |
+| `POST /mcp` | two counters (agency-orchestrator#203): 6000 per 60 s for each caller IP, and 600 per 60 s for each caller IP and session token hash |
 
 `GET /` and `GET /health` are not limited. Over the limit, the caller gets a
 `429` with `Retry-After: 60`, and nothing else runs: the Worker reads no body,

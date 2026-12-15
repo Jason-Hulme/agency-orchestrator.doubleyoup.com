@@ -17,7 +17,7 @@
 #     PLATFORM_IPS   (hub#837) the platform's egress IPs, comma separated: /actuate, /health and the onboarding routes accept them
 #     IP_LOCK_MODE   (hub#837) `log` (default) logs a caller outside its route's list; `enforce` answers it with a bare 404
 #
-#   Rate limits (hub#840, [[ratelimits]] below): CALLER_LIMIT_SETUP, CALLER_LIMIT_ACTUATE, CALLER_LIMIT_SITE
+#   Rate limits (hub#840, [[ratelimits]] below): CALLER_LIMIT_SETUP, CALLER_LIMIT_ACTUATE, CALLER_LIMIT_SITE, CALLER_LIMIT_SESSION_MCP, CALLER_LIMIT_SESSION_MCP_IP
 #
 #   KV (auto-provisioned by `wrangler deploy`):
 #     IP_LOCK        (hub#837) the cell egress IPs that /media/* accepts, written by the signed op ip-lock-cell-ips-set
@@ -131,6 +131,20 @@ simple = { limit = 600, period = 60 }
 name = "CALLER_LIMIT_SITE"
 namespace_id = "8403"
 simple = { limit = 1200, period = 60 }
+
+# agency-orchestrator#203: POST /mcp, counted per caller IP and session token hash.
+[[ratelimits]]
+name = "CALLER_LIMIT_SESSION_MCP"
+namespace_id = "8404"
+simple = { limit = 600, period = 60 }
+
+# agency-orchestrator#203: POST /mcp, counted per caller IP only. It is the coarse second counter: a caller that
+# sends a new random token with each request gets a new per-token key every time, so only this one stops it.
+# It must stay above the number of real sessions behind one cell gateway address.
+[[ratelimits]]
+name = "CALLER_LIMIT_SESSION_MCP_IP"
+namespace_id = "8405"
+simple = { limit = 6000, period = 60 }
 
 # ── Direction-B replay protection (Durable Object) ───────────────────────────
 # NONCE_STORE is the single-use nonce store that makes a signed /actuate job
