@@ -191,6 +191,7 @@ import type {
 import type { CfTunnelConnectionsGetResult, CfTunnelTokenGetResult, GcpInstanceMetadataDiffResult } from "./actuate-p47.js";
 import type { EdgeGateDeployResult } from "./actuate-edge-gate.js";
 import type { GcpInstanceStartupScriptPinResult } from "./actuate-startup-script-pin.js";
+import type { GcpDiskQuotaGetResult, GcpDiskResizeResult, GcpInstanceDisksGetResult } from "./actuate-disks.js";
 import type {
   MediaBucketProtectResult,
   MediaBackupDriveTokenResult,
@@ -969,6 +970,10 @@ export type ActuateResult =
   | GcpInstanceStartupScriptPinResult
   | GcpDiskSnapshotCreateResult
   | GcpInstanceRemoveServiceAccountResult
+  // agency-orchestrator#208 (actuate-disks.ts): node disks, the regional disk quota, disk grow.
+  | GcpInstanceDisksGetResult
+  | GcpDiskQuotaGetResult
+  | GcpDiskResizeResult
   // hub#43 (actuate-r2-media.ts): agency-owned media.
   | R2MediaBucketsResult
   | R2MediaStateResult
@@ -6257,12 +6262,17 @@ export async function actuateGcpInstanceCreate(
     `${GCP_COMPUTE_API}/projects/${encodeURIComponent(params.project)}` +
     `/zones/${encodeURIComponent(params.zone)}/instances`;
 
-  // The boot disk: Debian 12, deleted with the VM. Always present.
+  // The boot disk: Debian 12, deleted with the VM. Always present. `bootDiskGb` (agency-orchestrator#208)
+  // sets its size; absent => the image's default size and initializeParams exactly as before.
+  const bootInitializeParams: Record<string, unknown> = { sourceImage: GCP_INSTANCE_BOOT_IMAGE };
+  if (params.bootDiskGb !== undefined) {
+    bootInitializeParams.diskSizeGb = params.bootDiskGb;
+  }
   const disks: Array<Record<string, unknown>> = [
     {
       boot: true,
       autoDelete: true,
-      initializeParams: { sourceImage: GCP_INSTANCE_BOOT_IMAGE },
+      initializeParams: bootInitializeParams,
     },
   ];
   // OPTIONAL second, non-boot data disk (the file node's storage). autoDelete is FALSE on purpose:

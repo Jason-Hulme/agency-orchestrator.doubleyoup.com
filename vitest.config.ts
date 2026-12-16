@@ -68,6 +68,7 @@ export default defineConfig({
             "test/r2-bucket-rules-read.test.ts",
             "test/media-store-identity.test.ts",
             "test/software-inventory.test.ts",
+            "test/disk-ops.test.ts",
           ],
         },
       },
