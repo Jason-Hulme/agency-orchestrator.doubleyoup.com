@@ -100,6 +100,8 @@ interface FakeComputeOptions {
   quotas?: unknown;
   /** The status the disks.resize POST answers; default 200. */
   resizeStatus?: number;
+  /** The status the zone operation wait answers; default "DONE". */
+  waitStatus?: string;
 }
 
 const DEFAULT_QUOTAS = [
@@ -135,7 +137,7 @@ async function fakeCompute(options: FakeComputeOptions) {
       status = options.resizeStatus ?? 200;
       body = { name: "operation-resize-1", status: "RUNNING" };
     } else if (call.url === `${ZONE_PATH}/operations/operation-resize-1/wait` && call.method === "POST") {
-      body = { name: "operation-resize-1", status: "DONE" };
+      body = { name: "operation-resize-1", status: options.waitStatus ?? "DONE" };
     } else {
       status = 500;
     }
@@ -322,6 +324,16 @@ describe("gcp-disk-resize", () => {
     expect(resizes[0]?.url).toBe(`${diskUrl(DATA_DISK)}/resize`);
     expect(JSON.parse(resizes[0]?.body ?? "null")).toEqual({ sizeGb: "200" });
     expect(fake.calls.some((call) => call.url.endsWith("/operations/operation-resize-1/wait"))).toBe(true);
+  });
+
+  it("a resize whose bounded wait does not see DONE answers `unconfirmed`, with one resize and one wait", async () => {
+    const fake = await fakeCompute({ disks: attachedDataDisk, waitStatus: "RUNNING" });
+    const result = await actuateGcpDiskResize({ ...resizeParams, newSizeGb: 200 }, fake.env);
+    expect(result).toMatchObject({ ok: false, unconfirmed: true, currentSizeGb: 100 });
+    expect(result).not.toHaveProperty("refusal");
+    expect(fake.resizeCalls()).toHaveLength(1);
+    const waitCalls = fake.calls.filter((call) => call.url.endsWith("/operations/operation-resize-1/wait"));
+    expect(waitCalls).toHaveLength(1);
   });
 
   it("an equal size is `unchanged` with no quota read and no resize", async () => {
