@@ -4251,6 +4251,140 @@ export function validateProvisionSshKeysParams(raw: unknown): ParamsVerdict<Prov
   return { ok: true, params };
 }
 
+// ── agency-orchestrator#208 (hub#785): node disk reads, the regional disk quota, disk grow ─────────
+// This block sits OUTSIDE every pinned twin block on purpose (hub#43, planning/47, hub#58 and planning/49
+// each pin a sha256 up to the next section marker): the app copies these validators separately, and no
+// pinned block's sha256 may change with them.
+// Three ops (actuate-disks.ts) that let the platform see a cell node's disks and grow one in place:
+//   gcp-instance-disks-get  { project, zone, instance }                     READ-ONLY
+//   gcp-disk-quota-get      { project, region, diskType }                   READ-ONLY
+//   gcp-disk-resize         { project, zone, instance, disk, newSizeGb }    grows ONE attached disk
+// Every string is a grammar-checked Compute name, so a signed value cannot re-path a URL. `diskType` is
+// one of the three persistent-disk types this Worker maps to a quota metric; any other type is refused
+// here, and the actuator maps again, so an unknown type never reads the wrong quota. `newSizeGb` is a
+// whole number in the same [10, 65536] range as dataDiskGb.
+//
+// IDEMPOTENT, all three: the two reads have no side effect, and the resize answers `unchanged` when the
+// disk already has `newSizeGb` GB, so a repeat after a lost answer converges and makes no call.
+
+/** The persistent-disk types whose regional quota metric this Worker knows. */
+export const GCP_DISK_QUOTA_DISK_TYPES = ["pd-balanced", "pd-ssd", "pd-standard"] as const;
+export type GcpDiskQuotaDiskType = (typeof GCP_DISK_QUOTA_DISK_TYPES)[number];
+
+export interface GcpInstanceDisksGetParams {
+  project: string;
+  zone: string;
+  /** The instance whose attached disks are read. */
+  instance: string;
+}
+
+export interface GcpDiskQuotaGetParams {
+  project: string;
+  /** The Compute region whose quotas[] is read, e.g. australia-southeast1. */
+  region: string;
+  diskType: GcpDiskQuotaDiskType;
+}
+
+export interface GcpDiskResizeParams {
+  project: string;
+  zone: string;
+  /** The instance the disk must be attached to. */
+  instance: string;
+  /** The zonal disk to grow. */
+  disk: string;
+  /** The new size in GB. Must be larger than the current size (equal answers `unchanged`). */
+  newSizeGb: number;
+}
+
+const GCP_ZONE_RULE = "zone must be a Compute Engine zone name (e.g. australia-southeast1-a)";
+const GCP_REGION_RULE = "region must be a Compute Engine region name (e.g. australia-southeast2)";
+
+function isGcpZoneName(value: unknown): value is string {
+  return typeof value === "string" && value.length <= GCP_RESOURCE_NAME_MAX_LENGTH && GCP_ZONE_RE.test(value);
+}
+
+function isGcpResourceName(value: unknown): value is string {
+  return typeof value === "string" && GCP_RESOURCE_NAME_RE.test(value);
+}
+
+function isGcpDiskQuotaDiskType(value: unknown): value is GcpDiskQuotaDiskType {
+  return typeof value === "string" && (GCP_DISK_QUOTA_DISK_TYPES as readonly string[]).includes(value);
+}
+
+export function validateGcpInstanceDisksGetParams(raw: unknown): ParamsVerdict<GcpInstanceDisksGetParams> {
+  if (!isPlainObject(raw)) {
+    return { ok: false, reason: "params must be a JSON object" };
+  }
+  const { project, zone, instance } = raw;
+
+  if (typeof project !== "string" || !GCP_PROJECT_ID_RE.test(project)) {
+    return { ok: false, reason: GCP_PROJECT_ID_RULE };
+  }
+  if (!isGcpZoneName(zone)) {
+    return { ok: false, reason: GCP_ZONE_RULE };
+  }
+  if (!isGcpResourceName(instance)) {
+    return { ok: false, reason: `instance ${GCP_RESOURCE_NAME_RULE}` };
+  }
+
+  // A FRESH object of only the known keys — never the caller's object.
+  return { ok: true, params: { project, zone, instance } };
+}
+
+export function validateGcpDiskQuotaGetParams(raw: unknown): ParamsVerdict<GcpDiskQuotaGetParams> {
+  if (!isPlainObject(raw)) {
+    return { ok: false, reason: "params must be a JSON object" };
+  }
+  const { project, region, diskType } = raw;
+
+  if (typeof project !== "string" || !GCP_PROJECT_ID_RE.test(project)) {
+    return { ok: false, reason: GCP_PROJECT_ID_RULE };
+  }
+  if (typeof region !== "string" || region.length > GCP_RESOURCE_NAME_MAX_LENGTH || !GCP_REGION_RE.test(region)) {
+    return { ok: false, reason: GCP_REGION_RULE };
+  }
+  if (!isGcpDiskQuotaDiskType(diskType)) {
+    return { ok: false, reason: `diskType must be one of ${GCP_DISK_QUOTA_DISK_TYPES.join(", ")}` };
+  }
+
+  // A FRESH object of only the known keys — never the caller's object.
+  return { ok: true, params: { project, region, diskType } };
+}
+
+export function validateGcpDiskResizeParams(raw: unknown): ParamsVerdict<GcpDiskResizeParams> {
+  if (!isPlainObject(raw)) {
+    return { ok: false, reason: "params must be a JSON object" };
+  }
+  const { project, zone, instance, disk, newSizeGb } = raw;
+
+  if (typeof project !== "string" || !GCP_PROJECT_ID_RE.test(project)) {
+    return { ok: false, reason: GCP_PROJECT_ID_RULE };
+  }
+  if (!isGcpZoneName(zone)) {
+    return { ok: false, reason: GCP_ZONE_RULE };
+  }
+  if (!isGcpResourceName(instance)) {
+    return { ok: false, reason: `instance ${GCP_RESOURCE_NAME_RULE}` };
+  }
+  if (!isGcpResourceName(disk)) {
+    return { ok: false, reason: `disk ${GCP_RESOURCE_NAME_RULE}` };
+  }
+  if (
+    typeof newSizeGb !== "number" ||
+    !Number.isInteger(newSizeGb) ||
+    newSizeGb < GCP_DATA_DISK_MIN_GB ||
+    newSizeGb > GCP_DATA_DISK_MAX_GB
+  ) {
+    return {
+      ok: false,
+      reason: `newSizeGb must be an integer number of GB in [${GCP_DATA_DISK_MIN_GB}, ${GCP_DATA_DISK_MAX_GB}]`,
+    };
+  }
+
+  // A FRESH object of only the known keys — never the caller's object.
+  return { ok: true, params: { project, zone, instance, disk, newSizeGb } };
+}
+
 // ── hub#43: agency-owned media — r2-media-buckets, r2-media-state, r2-site-key-install, r2-site-key-revoke ──
 // hub#43 moves an agency's sites off the PLATFORM's R2 account and onto the agency's own. The platform
 // must never hold a write key to the agency's account, so the per-site write key is minted by THIS Worker
@@ -4780,139 +4914,6 @@ export function cleanCfTunnelWarpRouting(raw: unknown): { ok: true; value: CfTun
     return { ok: false, reason: CF_TUNNEL_WARP_ROUTING_REASON };
   }
   return { ok: true, value: { enabled: raw.enabled } };
-}
-
-// ── agency-orchestrator#208 (hub#785): node disk reads, the regional disk quota, disk grow ─────────
-// This block sits OUTSIDE the pinned planning/49 twin block below on purpose: the app copies these
-// validators separately, and the pinned block's sha256 must not change with them.
-// Three ops (actuate-disks.ts) that let the platform see a cell node's disks and grow one in place:
-//   gcp-instance-disks-get  { project, zone, instance }                     READ-ONLY
-//   gcp-disk-quota-get      { project, region, diskType }                   READ-ONLY
-//   gcp-disk-resize         { project, zone, instance, disk, newSizeGb }    grows ONE attached disk
-// Every string is a grammar-checked Compute name, so a signed value cannot re-path a URL. `diskType` is
-// one of the three persistent-disk types this Worker maps to a quota metric; any other type is refused
-// here, and the actuator maps again, so an unknown type never reads the wrong quota. `newSizeGb` is a
-// whole number in the same [10, 65536] range as dataDiskGb.
-//
-// IDEMPOTENT, all three: the two reads have no side effect, and the resize answers `unchanged` when the
-// disk already has `newSizeGb` GB, so a repeat after a lost answer converges and makes no call.
-
-/** The persistent-disk types whose regional quota metric this Worker knows. */
-export const GCP_DISK_QUOTA_DISK_TYPES = ["pd-balanced", "pd-ssd", "pd-standard"] as const;
-export type GcpDiskQuotaDiskType = (typeof GCP_DISK_QUOTA_DISK_TYPES)[number];
-
-export interface GcpInstanceDisksGetParams {
-  project: string;
-  zone: string;
-  /** The instance whose attached disks are read. */
-  instance: string;
-}
-
-export interface GcpDiskQuotaGetParams {
-  project: string;
-  /** The Compute region whose quotas[] is read, e.g. australia-southeast1. */
-  region: string;
-  diskType: GcpDiskQuotaDiskType;
-}
-
-export interface GcpDiskResizeParams {
-  project: string;
-  zone: string;
-  /** The instance the disk must be attached to. */
-  instance: string;
-  /** The zonal disk to grow. */
-  disk: string;
-  /** The new size in GB. Must be larger than the current size (equal answers `unchanged`). */
-  newSizeGb: number;
-}
-
-const GCP_ZONE_RULE = "zone must be a Compute Engine zone name (e.g. australia-southeast1-a)";
-const GCP_REGION_RULE = "region must be a Compute Engine region name (e.g. australia-southeast2)";
-
-function isGcpZoneName(value: unknown): value is string {
-  return typeof value === "string" && value.length <= GCP_RESOURCE_NAME_MAX_LENGTH && GCP_ZONE_RE.test(value);
-}
-
-function isGcpResourceName(value: unknown): value is string {
-  return typeof value === "string" && GCP_RESOURCE_NAME_RE.test(value);
-}
-
-function isGcpDiskQuotaDiskType(value: unknown): value is GcpDiskQuotaDiskType {
-  return typeof value === "string" && (GCP_DISK_QUOTA_DISK_TYPES as readonly string[]).includes(value);
-}
-
-export function validateGcpInstanceDisksGetParams(raw: unknown): ParamsVerdict<GcpInstanceDisksGetParams> {
-  if (!isPlainObject(raw)) {
-    return { ok: false, reason: "params must be a JSON object" };
-  }
-  const { project, zone, instance } = raw;
-
-  if (typeof project !== "string" || !GCP_PROJECT_ID_RE.test(project)) {
-    return { ok: false, reason: GCP_PROJECT_ID_RULE };
-  }
-  if (!isGcpZoneName(zone)) {
-    return { ok: false, reason: GCP_ZONE_RULE };
-  }
-  if (!isGcpResourceName(instance)) {
-    return { ok: false, reason: `instance ${GCP_RESOURCE_NAME_RULE}` };
-  }
-
-  // A FRESH object of only the known keys — never the caller's object.
-  return { ok: true, params: { project, zone, instance } };
-}
-
-export function validateGcpDiskQuotaGetParams(raw: unknown): ParamsVerdict<GcpDiskQuotaGetParams> {
-  if (!isPlainObject(raw)) {
-    return { ok: false, reason: "params must be a JSON object" };
-  }
-  const { project, region, diskType } = raw;
-
-  if (typeof project !== "string" || !GCP_PROJECT_ID_RE.test(project)) {
-    return { ok: false, reason: GCP_PROJECT_ID_RULE };
-  }
-  if (typeof region !== "string" || region.length > GCP_RESOURCE_NAME_MAX_LENGTH || !GCP_REGION_RE.test(region)) {
-    return { ok: false, reason: GCP_REGION_RULE };
-  }
-  if (!isGcpDiskQuotaDiskType(diskType)) {
-    return { ok: false, reason: `diskType must be one of ${GCP_DISK_QUOTA_DISK_TYPES.join(", ")}` };
-  }
-
-  // A FRESH object of only the known keys — never the caller's object.
-  return { ok: true, params: { project, region, diskType } };
-}
-
-export function validateGcpDiskResizeParams(raw: unknown): ParamsVerdict<GcpDiskResizeParams> {
-  if (!isPlainObject(raw)) {
-    return { ok: false, reason: "params must be a JSON object" };
-  }
-  const { project, zone, instance, disk, newSizeGb } = raw;
-
-  if (typeof project !== "string" || !GCP_PROJECT_ID_RE.test(project)) {
-    return { ok: false, reason: GCP_PROJECT_ID_RULE };
-  }
-  if (!isGcpZoneName(zone)) {
-    return { ok: false, reason: GCP_ZONE_RULE };
-  }
-  if (!isGcpResourceName(instance)) {
-    return { ok: false, reason: `instance ${GCP_RESOURCE_NAME_RULE}` };
-  }
-  if (!isGcpResourceName(disk)) {
-    return { ok: false, reason: `disk ${GCP_RESOURCE_NAME_RULE}` };
-  }
-  if (
-    typeof newSizeGb !== "number" ||
-    !Number.isInteger(newSizeGb) ||
-    newSizeGb < GCP_DATA_DISK_MIN_GB ||
-    newSizeGb > GCP_DATA_DISK_MAX_GB
-  ) {
-    return {
-      ok: false,
-      reason: `newSizeGb must be an integer number of GB in [${GCP_DATA_DISK_MIN_GB}, ${GCP_DATA_DISK_MAX_GB}]`,
-    };
-  }
-
-  // A FRESH object of only the known keys — never the caller's object.
-  return { ok: true, params: { project, zone, instance, disk, newSizeGb } };
 }
 
 // ── planning/49: the agency-side ephemeral-compute ops ───────────────────────────────
