@@ -88,6 +88,8 @@ import {
   edgeListDescription,
   EDGE_ASN_CHALLENGE_RULE_DESCRIPTION,
   buildEdgeAsnChallengeRule,
+  edgeChunkClauseBudget,
+  withIpListExemption,
   type EdgeClauseEntry,
 } from "../src/edge-waf-sync.js";
 import { PROBE_PATH_PATTERNS } from "../src/edge-probe-paths-patterns.js";
@@ -101,7 +103,9 @@ import {
   WAF_LOGIN_GATE_DESCRIPTION,
   WAF_WPADMIN_GEO_DESCRIPTION,
   buildEdgeWafRules,
+  buildManagedRulesetExecuteRule,
   edgeWafRulesInOrder,
+  managedRulesetExecuteExpression,
 } from "../src/edge-waf-rule.js";
 
 // ── fixtures ──────────────────────────────────────────────────────────────────────────
@@ -5773,7 +5777,17 @@ describe("waf-edge-sync: wp-admin exceptions (agency-orchestrator#176)", () => {
     expect(wpAdminExpressionOf(fake)).toBe(baselineBodies().wpadmin.expression);
   });
 
-  it("a present list (also an empty one) is referenced by ONE patch of the wp-admin rule; its items are never read", async () => {
+  // agency-orchestrator#206: with the list, every rule of ours that tests a visitor exempts the listed
+  // IPs, so the list's arrival patches each of them once. The exec skip rule (a skip) is unchanged.
+  const WRITES_WHEN_THE_LIST_APPEARS = [
+    `PATCH ${WAF_COUNTRY_BLOCK_DESCRIPTION}`,
+    `PATCH ${WAF_WPADMIN_GEO_DESCRIPTION}`,
+    `PATCH ${WAF_XMLRPC_DESCRIPTION}`,
+    `PATCH ${WAF_LOGIN_GATE_DESCRIPTION}`,
+    `PATCH ${WAF_FRONTEND_GEO_DESCRIPTION}`,
+  ];
+
+  it("a present list (also an empty one) is referenced by one patch of each visitor rule; its items are never read", async () => {
     for (const items of [["198.51.100.4"], []]) {
       vi.restoreAllMocks();
       const fake = new FakeCloudflare(baselineRulesInOrder()).install();
@@ -5782,8 +5796,10 @@ describe("waf-edge-sync: wp-admin exceptions (agency-orchestrator#176)", () => {
       expect(result).toMatchObject({ ok: true, created: [], deleted: [] });
       expect((result as { wpAdminIpList: unknown }).wpAdminIpList).toEqual({ name: "doubleyoup_wpadmin_allow_ips", state: "referenced" });
       expect(JSON.stringify(result)).not.toContain("198.51.100.4");
-      expect(fake.writes.map((write) => `${write.method} ${write.description}`)).toEqual([`PATCH ${WAF_WPADMIN_GEO_DESCRIPTION}`]);
+      expect(fake.writes.map((write) => `${write.method} ${write.description}`)).toEqual(WRITES_WHEN_THE_LIST_APPEARS);
       expect(wpAdminExpressionOf(fake)).toBe(`${baselineBodies().wpadmin.expression}${CLAUSE}`);
+      const skipRule = fake.customRules?.find((rule) => rule.description === WAF_EXEC_SKIP_DESCRIPTION);
+      expect(skipRule?.expression).toBe(baselineBodies().skip.expression);
       // The agency's list is untouched and its items endpoint is never called.
       expect(fake.listWrites).toEqual([]);
       expect(fake.lists[0]?.items.map((item) => item.ip)).toEqual(items);
@@ -5794,7 +5810,7 @@ describe("waf-edge-sync: wp-admin exceptions (agency-orchestrator#176)", () => {
     }
   });
 
-  it("additions extend ONLY the wp-admin allow-list, after the baseline countries; every other rule is unchanged", async () => {
+  it("additions extend ONLY the wp-admin allow-list, after the baseline countries; the other rules only gain the exemption", async () => {
     const fake = new FakeCloudflare(baselineRulesInOrder()).install();
     fake.lists = [agencyList()];
     const baseline = rawParams().baseline as Record<string, unknown>;
@@ -5803,16 +5819,27 @@ describe("waf-edge-sync: wp-admin exceptions (agency-orchestrator#176)", () => {
       envWithToken(),
     );
     expect(result).toMatchObject({ ok: true, created: [], deleted: [] });
-    expect(fake.writes.map((write) => `${write.method} ${write.description}`)).toEqual([`PATCH ${WAF_WPADMIN_GEO_DESCRIPTION}`]);
+    expect(fake.writes.map((write) => `${write.method} ${write.description}`)).toEqual(WRITES_WHEN_THE_LIST_APPEARS);
     expect(wpAdminExpressionOf(fake)).toBe(
       '(starts_with(http.request.uri.path, "/wp-admin") or http.request.uri.path eq "/wp-login.php") ' +
         'and not (http.request.uri.path in {"/wp-admin/admin-ajax.php" "/wp-admin/js/password-strength-meter.js" "/wp-admin/js/password-strength-meter.min.js"}) ' +
         'and not (ip.geoip.country in {"AU" "US" "GB" "NZ" "FR" "IE" "TH" "ID" "VN" "PH" "IN" "DE" "SG"}) ' +
         "and not (ip.src in $doubleyoup_wpadmin_allow_ips)",
     );
-    const untouched = baselineRulesInOrder().filter((rule) => rule.description !== WAF_WPADMIN_GEO_DESCRIPTION);
-    for (const rule of untouched) {
-      expect(fake.customRules?.find((candidate) => candidate.id === rule.id)).toEqual(rule);
+    // The other rules keep their text and only gain the exemption (the skip rule not even that).
+    const others = baselineRulesInOrder().filter((rule) => rule.description !== WAF_WPADMIN_GEO_DESCRIPTION);
+    for (const rule of others) {
+      const live = fake.customRules?.find((candidate) => candidate.id === rule.id);
+      if (rule.description === WAF_EXEC_SKIP_DESCRIPTION) {
+        expect(live).toEqual(rule);
+        continue;
+      }
+      // The login gate's surface is an `or`, so it is grouped before the exemption is added.
+      let expectedExpression = `${rule.expression}${CLAUSE}`;
+      if (rule.description === WAF_LOGIN_GATE_DESCRIPTION) {
+        expectedExpression = `(${rule.expression})${CLAUSE}`;
+      }
+      expect(live).toEqual({ ...rule, expression: expectedExpression });
     }
   });
 
@@ -6097,5 +6124,285 @@ describe("waf-edge-sync: Worker-built per-site exceptions (hub planning/57 §9.2
     expect(body.baselineKeys).toContain("wpAdminCountryAdditions");
     expect(body.blockEntryKeys).toContain("countries");
     expect(body.blockEntryKeys).toContain("countriesNotIn");
+  });
+});
+
+// ── the agency IP list exempts every rule (agency-orchestrator#206) ───────────────────
+
+describe("waf-edge-sync: the agency IP list exempts every rule (agency-orchestrator#206)", () => {
+  const EXEMPTION = " and not (ip.src in $doubleyoup_wpadmin_allow_ips)";
+  const THRESHOLDS = { requests: 600, periodSeconds: 60, mitigationSeconds: 600 };
+  const RATE_LIMIT_ON = { enabled: true, origin: THRESHOLDS, expensive: THRESHOLDS };
+  const MANAGED_ON = { ...(rawParams().baseline as object), includeManagedRuleset: true };
+  const hosts = ["shop.example.org"];
+  const ban = (ip: string) => ({ key: `b${ip.replace(/[^0-9]/g, "")}`, hosts, ips: [ip], uas: [] });
+
+  function agencyIpList(): FakeList {
+    return { id: "agency-wpadmin-list", name: "doubleyoup_wpadmin_allow_ips", kind: "ip", description: "agency office IPs", items: [] };
+  }
+
+  function ruleOf(rules: FakeRule[] | null, description: string): FakeRule | undefined {
+    return (rules ?? []).find((rule) => rule.description === description);
+  }
+
+  it("every builder: the list missing gives the old text exactly; the list referenced adds the exemption once, at the end", () => {
+    const pairs: Array<[string, string]> = [
+      [buildEdgeListRule("block").expression, buildEdgeListRule("block", true).expression],
+      [buildEdgeListRule("challenge").expression, buildEdgeListRule("challenge", true).expression],
+      [buildEdgeAsnChallengeRule([64500, 64501]).expression, buildEdgeAsnChallengeRule([64500, 64501], true).expression],
+      [buildXmlrpcRule(true).expression, buildXmlrpcRule(true, [], true).expression],
+      [buildXmlrpcRule(true, ["shop.example.org"]).expression, buildXmlrpcRule(true, ["shop.example.org"], true).expression],
+      [
+        buildEdgeChunkRule("block", 1, [siteIpClause("192.0.2.1", hosts)]).expression,
+        buildEdgeChunkRule("block", 1, [siteIpClause("192.0.2.1", hosts)], true).expression,
+      ],
+      [managedRulesetExecuteExpression(), managedRulesetExecuteExpression(true)],
+      [buildManagedRulesetExecuteRule().expression as string, buildManagedRulesetExecuteRule(true).expression as string],
+    ];
+    for (const [missing, referenced] of pairs) {
+      expect(missing).not.toContain("doubleyoup_wpadmin_allow_ips");
+      expect(referenced).toBe(`${missing}${EXEMPTION}`);
+    }
+    // The pinned old texts are unchanged.
+    expect(managedRulesetExecuteExpression()).toBe("true");
+    expect(managedRulesetExecuteExpression(true)).toBe("true and not (ip.src in $doubleyoup_wpadmin_allow_ips)");
+    expect(buildEdgeListRule("block").expression).toBe("(ip.src in $doubleyoup_ban_block) and not cf.client.bot");
+    // The chunk carries the exemption AFTER the bot guard, and the parser reads its clauses either way.
+    const clauses = [siteIpClause("192.0.2.1", hosts), siteIpClause("192.0.2.2", hosts)].sort();
+    const exempted = buildEdgeChunkRule("block", 1, clauses, true).expression;
+    expect(exempted).toBe(`${withBotGuard(joinChunkClauses(clauses))}${EXEMPTION}`);
+    expect(splitChunkExpression(exempted)).toEqual(clauses);
+    expect(splitChunkExpression(buildEdgeChunkRule("block", 1, clauses).expression)).toEqual(clauses);
+    expect(withIpListExemption("x", false)).toBe("x");
+    expect(withIpListExemption("x", true)).toBe(`x${EXEMPTION}`);
+    // Probe paths: the same, and the rule is otherwise identical.
+    const probeMissing = buildProbePathsRule(EXCLUDED_HOSTS, true);
+    const probeReferenced = buildProbePathsRule(EXCLUDED_HOSTS, true, PROBE_PATH_PATTERNS, true);
+    if (!probeMissing.ok || !probeReferenced.ok) throw new Error("probe-path rule did not build");
+    expect(probeReferenced.rule).toEqual({ ...probeMissing.rule, expression: `${probeMissing.rule.expression}${EXEMPTION}` });
+    // The baseline: four visitor rules gain the exemption (the login gate's `or` grouped first); the skip does not.
+    const baseline = { zone: ZONE, enabled: true, excludedHosts: EXCLUDED_HOSTS, agentHosts: AGENT_HOSTS };
+    const without = buildEdgeWafRules(baseline);
+    const withList = buildEdgeWafRules({ ...baseline, wpAdminIpListReferenced: true });
+    if (!without.ok || !withList.ok) throw new Error("baseline did not build");
+    expect(withList.rules.countryBlock.expression).toBe(`${without.rules.countryBlock.expression}${EXEMPTION}`);
+    expect(withList.rules.wpAdminGeo.expression).toBe(`${without.rules.wpAdminGeo.expression}${EXEMPTION}`);
+    expect(withList.rules.loginGate.expression).toBe(`(${without.rules.loginGate.expression})${EXEMPTION}`);
+    expect(withList.rules.frontendGeo.expression).toBe(`${without.rules.frontendGeo.expression}${EXEMPTION}`);
+    expect(withList.rules.execSkip).toEqual(without.rules.execSkip);
+  });
+
+  it("the chunk budget counts the exemption: a clause that fits without the list is refused with it, before any write", async () => {
+    expect(edgeChunkClauseBudget(false)).toBe(EDGE_CHUNK_CLAUSE_BUDGET);
+    expect(edgeChunkClauseBudget(true)).toBe(EDGE_CHUNK_CLAUSE_BUDGET - EXEMPTION.length);
+    // A full chunk at the list's budget, with the exemption, stays under Cloudflare's limit.
+    expect(EDGE_CHUNK_MAX_LENGTH + EXEMPTION.length).toBeLessThan(WAF_EXPRESSION_MAX_LENGTH);
+
+    // Find a global IP entry (full-length IPv6 addresses, about 40 characters each, so one step is
+    // narrower than the 50-character gap) whose one clause lies between the two budgets.
+    let entry: EdgeClauseEntry | null = null;
+    for (let count = 1; count <= 100 && entry === null; count += 1) {
+      const ips = Array.from({ length: count }, (_, index) => `2001:db8:aaaa:bbbb:cccc:dddd:eeee:${(0x1000 + index).toString(16)}`);
+      const candidate: EdgeClauseEntry = { hosts: [], ips, uas: [], all: false };
+      const built = buildEdgeClauses([candidate], EXCLUDED_HOSTS, [], 100_000);
+      if (!built.ok || built.clauses.length !== 1) continue;
+      const clauseLength = (built.clauses[0] as string).length;
+      if (clauseLength > edgeChunkClauseBudget(true) && clauseLength <= edgeChunkClauseBudget(false)) entry = candidate;
+    }
+    if (entry === null) throw new Error("no fixture clause between the two budgets");
+    expect(buildEdgeClauses([entry], EXCLUDED_HOSTS, [], edgeChunkClauseBudget(false)).ok).toBe(true);
+    expect(buildEdgeClauses([entry], EXCLUDED_HOSTS, [], edgeChunkClauseBudget(true)).ok).toBe(false);
+
+    const blockEntry = { key: "longips", hosts: [], ips: [...entry.ips], uas: [] };
+    const missing = new FakeCloudflare(baselineRulesInOrder()).install();
+    const accepted = await actuateWafEdgeSync(validParams({ block: [blockEntry] }), envWithToken());
+    expect(accepted.ok).toBe(true);
+    expect(writeLog(missing)).toEqual(["POST doubleyoup-edge-block:1"]);
+    vi.restoreAllMocks();
+
+    const referenced = new FakeCloudflare(baselineRulesInOrder()).install();
+    referenced.lists = [agencyIpList()];
+    const refused = await actuateWafEdgeSync(validParams({ block: [blockEntry] }), envWithToken());
+    expect(refused).toMatchObject({ ok: false, code: "invalid" });
+    expect(referenced.writes).toEqual([]);
+  });
+
+  it("packs chunks to the smaller budget when the list exists, and every packed chunk stays under the expression limit", () => {
+    const clauses = Array.from({ length: 60 }, (_, index) => siteIpClause(`198.51.100.${index}`, longHosts("pack", 1, 200))).sort();
+    const plansMissing = planStickyChunks([], clauses, edgeChunkClauseBudget(false));
+    const plansReferenced = planStickyChunks([], clauses, edgeChunkClauseBudget(true));
+    for (const plan of plansReferenced) {
+      const expression = buildEdgeChunkRule("block", plan.chunkNumber, plan.finalClauses, true).expression;
+      expect(expression.length).toBeLessThanOrEqual(EDGE_CHUNK_MAX_LENGTH);
+    }
+    for (const plan of plansMissing) {
+      expect(buildEdgeChunkRule("block", plan.chunkNumber, plan.finalClauses).expression.length).toBeLessThanOrEqual(EDGE_CHUNK_MAX_LENGTH);
+    }
+    expect(plansReferenced.length).toBeGreaterThanOrEqual(plansMissing.length);
+  });
+
+  it("a list that appears rewrites every existing rule of ours once; the next run writes nothing; a list that goes rewrites them back", async () => {
+    const params = validParams({ block: [ban("192.0.2.1")], lists: { block: ["192.0.2.5"], challenge: [] }, asnChallenge: [64500] });
+    const fake = new FakeCloudflare(baselineRulesInOrder()).install();
+    const before = await actuateWafEdgeSync(params, envWithToken());
+    if (!before.ok) throw new Error(before.detail);
+    const chunkBefore = ruleOf(fake.customRules, "doubleyoup-edge-block:1")?.expression ?? "";
+    const listRuleBefore = ruleOf(fake.customRules, EDGE_BLOCK_LIST_RULE_DESCRIPTION)?.expression ?? "";
+    const asnBefore = ruleOf(fake.customRules, EDGE_ASN_CHALLENGE_RULE_DESCRIPTION)?.expression ?? "";
+    expect(chunkBefore).not.toContain("doubleyoup_wpadmin_allow_ips");
+
+    fake.lists.push(agencyIpList());
+    fake.writes = [];
+    const appeared = await actuateWafEdgeSync(params, envWithToken());
+    if (!appeared.ok) throw new Error(appeared.detail);
+    const patchedNow = fake.writes.filter((write) => write.phase === "custom" && write.method === "PATCH").map((write) => write.description);
+    for (const description of [
+      WAF_COUNTRY_BLOCK_DESCRIPTION,
+      WAF_WPADMIN_GEO_DESCRIPTION,
+      WAF_XMLRPC_DESCRIPTION,
+      WAF_LOGIN_GATE_DESCRIPTION,
+      WAF_FRONTEND_GEO_DESCRIPTION,
+      "doubleyoup-edge-block:1",
+      EDGE_BLOCK_LIST_RULE_DESCRIPTION,
+      EDGE_ASN_CHALLENGE_RULE_DESCRIPTION,
+    ]) {
+      expect(patchedNow).toContain(description);
+    }
+    expect(patchedNow).not.toContain(WAF_EXEC_SKIP_DESCRIPTION);
+    expect(fake.writes.some((write) => write.method === "DELETE" || (write.phase === "custom" && write.method === "POST"))).toBe(false);
+    expect(ruleOf(fake.customRules, "doubleyoup-edge-block:1")?.expression).toBe(`${chunkBefore}${EXEMPTION}`);
+    expect(ruleOf(fake.customRules, EDGE_BLOCK_LIST_RULE_DESCRIPTION)?.expression).toBe(`${listRuleBefore}${EXEMPTION}`);
+    expect(ruleOf(fake.customRules, EDGE_ASN_CHALLENGE_RULE_DESCRIPTION)?.expression).toBe(`${asnBefore}${EXEMPTION}`);
+
+    fake.writes = [];
+    const steady = await actuateWafEdgeSync(params, envWithToken());
+    expect(steady.ok).toBe(true);
+    expect(fake.writes).toEqual([]);
+
+    fake.lists = fake.lists.filter((list) => list.name !== "doubleyoup_wpadmin_allow_ips");
+    const gone = await actuateWafEdgeSync(params, envWithToken());
+    expect(gone.ok).toBe(true);
+    expect(ruleOf(fake.customRules, "doubleyoup-edge-block:1")?.expression).toBe(chunkBefore);
+    expect(ruleOf(fake.customRules, EDGE_BLOCK_LIST_RULE_DESCRIPTION)?.expression).toBe(listRuleBefore);
+    expect(fake.customRules?.some((rule) => (rule.expression ?? "").includes("doubleyoup_wpadmin_allow_ips"))).toBe(false);
+  });
+
+  it("our managed execute rule gains the exemption and keeps the agency's overrides; another owner's execute rule is never written", async () => {
+    const overrides = { id: CLOUDFLARE_MANAGED_RULESET_ID, overrides: { rules: [{ id: "rule-x", action: "log" }] } };
+    const fake = new FakeCloudflare(baselineRulesInOrder());
+    fake.plan = "business";
+    fake.lists = [agencyIpList()];
+    fake.managedRules = [
+      { id: "m1", description: MANAGED_RULESET_RULE_DESCRIPTION, expression: "true", action: "execute", action_parameters: overrides, enabled: true },
+    ];
+    fake.install();
+    const result = await actuateWafEdgeSync(validParams({ baseline: MANAGED_ON }), envWithToken());
+    if (!result.ok) throw new Error(result.detail);
+    expect(result.managedRuleset).toBe("already-deployed");
+    expect(fake.writes.filter((write) => write.phase === "managed").map((write) => `${write.method} ${write.description}`)).toEqual([
+      `PATCH ${MANAGED_RULESET_RULE_DESCRIPTION}`,
+    ]);
+    expect(fake.managedRules?.[0]).toMatchObject({
+      expression: "true and not (ip.src in $doubleyoup_wpadmin_allow_ips)",
+      action: "execute",
+      action_parameters: overrides,
+      enabled: true,
+    });
+    fake.writes = [];
+    await actuateWafEdgeSync(validParams({ baseline: MANAGED_ON }), envWithToken());
+    expect(fake.writes).toEqual([]);
+    // The list goes: back to `true`, overrides still kept.
+    fake.lists = [];
+    await actuateWafEdgeSync(validParams({ baseline: MANAGED_ON }), envWithToken());
+    expect(fake.managedRules?.[0]).toMatchObject({ expression: "true", action_parameters: overrides, enabled: true });
+    vi.restoreAllMocks();
+
+    // A new rule is created with the exemption.
+    const fresh = new FakeCloudflare(baselineRulesInOrder());
+    fresh.plan = "business";
+    fresh.lists = [agencyIpList()];
+    fresh.managedRules = [];
+    fresh.install();
+    const created = await actuateWafEdgeSync(validParams({ baseline: MANAGED_ON }), envWithToken());
+    expect(created).toMatchObject({ ok: true, managedRuleset: "deployed" });
+    expect(fresh.managedRules?.[0]?.expression).toBe("true and not (ip.src in $doubleyoup_wpadmin_allow_ips)");
+    vi.restoreAllMocks();
+
+    // Another owner's execute rule (Jason-Hulme/doubleyoup#1119) stays exactly as it is.
+    const foreign: FakeRule = {
+      id: "m9",
+      description: "hand managed",
+      expression: "true",
+      action: "execute",
+      action_parameters: { id: CLOUDFLARE_MANAGED_RULESET_ID },
+      enabled: true,
+    };
+    const theirs = new FakeCloudflare(baselineRulesInOrder());
+    theirs.plan = "business";
+    theirs.lists = [agencyIpList()];
+    theirs.managedRules = [{ ...foreign }];
+    theirs.install();
+    await actuateWafEdgeSync(validParams({ baseline: MANAGED_ON }), envWithToken());
+    expect(theirs.writes.filter((write) => write.phase === "managed")).toEqual([]);
+    expect(theirs.managedRules).toEqual([foreign]);
+  });
+
+  it("rate limiting: Business and up exclude the list as the last clause; Free and Pro omit it and name it agencyIpList", async () => {
+    const input = { zone: ZONE, excludedHosts: EXCLUDED_HOSTS, ...RATE_LIMIT_ON };
+    for (const plan of ["business", "enterprise"]) {
+      const without = buildRateLimitRules({ ...input, planLegacyId: plan });
+      const withList = buildRateLimitRules({ ...input, planLegacyId: plan, ipListReferenced: true });
+      if (!without.ok || !withList.ok) throw new Error(`${plan} did not build`);
+      expect(withList.omittedClauses).toEqual(without.omittedClauses);
+      expect(withList.origin.expression).toBe(`${without.origin.expression} and not (ip.src in $doubleyoup_wpadmin_allow_ips)`);
+      expect(withList.expensive.expression).toBe(`${without.expensive.expression} and not (ip.src in $doubleyoup_wpadmin_allow_ips)`);
+    }
+    const proWithout = buildRateLimitRules({ ...input, planLegacyId: "pro" });
+    const proWithList = buildRateLimitRules({ ...input, planLegacyId: "pro", ipListReferenced: true });
+    if (!proWithout.ok || !proWithList.ok) throw new Error("pro did not build");
+    expect(proWithList).toEqual({ ...proWithout, omittedClauses: [...proWithout.omittedClauses, "agencyIpList"] });
+    expect(proWithList.origin.expression).not.toContain("ip.src");
+
+    // Through the op: Business writes the clause; Pro reports it left out.
+    const business = new FakeCloudflare(baselineRulesInOrder());
+    business.plan = "business";
+    business.lists = [agencyIpList()];
+    business.install();
+    const businessResult = await actuateWafEdgeSync(validParams({ rateLimit: RATE_LIMIT_ON }), envWithToken());
+    if (!businessResult.ok) throw new Error(businessResult.detail);
+    expect(businessResult.rateLimit).toMatchObject({ ok: true, omittedClauses: [] });
+    for (const rule of business.rateLimitRules ?? []) {
+      expect(rule.expression?.endsWith(" and not (ip.src in $doubleyoup_wpadmin_allow_ips)")).toBe(true);
+    }
+    // The list goes: both rate-limit rules are rewritten without it.
+    business.lists = [];
+    business.writes = [];
+    await actuateWafEdgeSync(validParams({ rateLimit: RATE_LIMIT_ON }), envWithToken());
+    expect(business.writes.filter((write) => write.phase === "ratelimit").map((write) => write.method)).toEqual(["PATCH", "PATCH"]);
+    expect((business.rateLimitRules ?? []).some((rule) => (rule.expression ?? "").includes("doubleyoup_wpadmin_allow_ips"))).toBe(false);
+    vi.restoreAllMocks();
+
+    const pro = new FakeCloudflare(baselineRulesInOrder());
+    pro.lists = [agencyIpList()];
+    pro.install();
+    const proResult = await actuateWafEdgeSync(validParams({ rateLimit: RATE_LIMIT_ON }), envWithToken());
+    if (!proResult.ok) throw new Error(proResult.detail);
+    expect(proResult.rateLimit).toMatchObject({ ok: true, omittedClauses: ["agencyIpList"] });
+    expect((pro.rateLimitRules ?? []).some((rule) => (rule.expression ?? "").includes("doubleyoup_wpadmin_allow_ips"))).toBe(false);
+  });
+
+  it("the probe-path length check counts the exemption: a rule that fits without the list is refused with it", () => {
+    // Grow the excluded hosts until the rule fits without the exemption but not with it.
+    let excluded: string[] | null = null;
+    for (let count = 1; count <= 400 && excluded === null; count += 1) {
+      const candidate = [...EXCLUDED_HOSTS, ...longHosts("probe", count, 30)];
+      const missing = buildProbePathsRule(candidate, true);
+      const referenced = buildProbePathsRule(candidate, true, PROBE_PATH_PATTERNS, true);
+      if (missing.ok && !referenced.ok) excluded = candidate;
+      if (!missing.ok) break;
+    }
+    if (excluded === null) throw new Error("no fixture between the two lengths");
+    const refused = buildProbePathsRule(excluded, true, PROBE_PATH_PATTERNS, true);
+    expect(refused.ok).toBe(false);
   });
 });

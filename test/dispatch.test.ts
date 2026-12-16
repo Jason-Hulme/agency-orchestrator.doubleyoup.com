@@ -2053,7 +2053,7 @@ describe("per-op params validation (Worker side — twin of the app's rules)", (
     });
   });
 
-  it("waf-rule-upsert: wp-admin additions and the IP list change ONLY the wp-admin rule — pinned texts for the orchestrator twin (agency-orchestrator#176)", () => {
+  it("waf-rule-upsert: wp-admin additions change ONLY the wp-admin rule; the IP list exempts every visitor rule — pinned texts for the orchestrator twin (agency-orchestrator#176, #206)", () => {
     const baseline = builtWafRules();
     // No additions and no list: byte-identical to the text before #176.
     expect(builtWafRules({ ...WAF_BUILD_INPUT, wpAdminCountryAdditions: [], wpAdminIpListReferenced: false })).toEqual(baseline);
@@ -2080,12 +2080,24 @@ describe("per-op params validation (Worker side — twin of the app's rules)", (
         "and not (ip.src in $doubleyoup_wpadmin_allow_ips)",
     );
 
-    // Every other rule, the action and the enabled flag stay exactly as the baseline builds them.
-    for (const changed of [withAdditions, withList, withBoth]) {
-      expect(changed.countryBlock).toEqual(baseline.countryBlock);
-      expect(changed.loginGate).toEqual(baseline.loginGate);
-      expect(changed.frontendGeo).toEqual(baseline.frontendGeo);
+    // Additions alone leave every other rule exactly as the baseline builds it.
+    expect(withAdditions.countryBlock).toEqual(baseline.countryBlock);
+    expect(withAdditions.loginGate).toEqual(baseline.loginGate);
+    expect(withAdditions.frontendGeo).toEqual(baseline.frontendGeo);
+    expect(withAdditions.execSkip).toEqual(baseline.execSkip);
+
+    // agency-orchestrator#206: the referenced list also exempts the other visitor rules (the login
+    // gate's `or` is wrapped first). The exec skip is not a protective rule and stays unchanged.
+    const exemption = " and not (ip.src in $doubleyoup_wpadmin_allow_ips)";
+    for (const changed of [withList, withBoth]) {
+      expect(changed.countryBlock).toEqual({ ...baseline.countryBlock, expression: `${EXPECTED_COUNTRY_BLOCK_EXPRESSION}${exemption}` });
+      expect(changed.loginGate).toEqual({ ...baseline.loginGate, expression: `(${EXPECTED_LOGIN_GATE_EXPRESSION})${exemption}` });
+      expect(changed.frontendGeo).toEqual({ ...baseline.frontendGeo, expression: `${EXPECTED_FRONTEND_GEO_EXPRESSION}${exemption}` });
       expect(changed.execSkip).toEqual(baseline.execSkip);
+    }
+
+    // The action and the enabled flag of the wp-admin rule stay as the baseline builds them.
+    for (const changed of [withAdditions, withList, withBoth]) {
       expect(changed.wpAdminGeo.action).toBe("block");
       expect(changed.wpAdminGeo.enabled).toBe(true);
       expect(changed.wpAdminGeo.description).toBe(WAF_WPADMIN_GEO_DESCRIPTION);
@@ -7330,7 +7342,7 @@ describe("POST /actuate route", () => {
     expect(calls.every((call) => call.method === "GET")).toBe(true);
   });
 
-  it("waf-rule-upsert: the agency's wp-admin IP list — present (even empty) is referenced, absent is missing, never its items (agency-orchestrator#176)", async () => {
+  it("waf-rule-upsert: the agency's wp-admin IP list — present (even empty) is referenced and exempts every visitor rule, absent is missing, never its items (agency-orchestrator#176, #206)", async () => {
     vi.setSystemTime(new Date(FREEZE_MS));
     const [countryBlock, wpAdminGeo, loginGate, frontendGeo, execSkip] = expectedWafRules();
     const existing = [
@@ -7344,9 +7356,15 @@ describe("POST /actuate route", () => {
     // The list's own metadata says it is EMPTY: an empty-but-present list is still referenced.
     const agencyList = { id: "list-agency", name: "doubleyoup_wpadmin_allow_ips", kind: "ip", num_items: 0 };
     const cases = [
-      { lists: [foreignList, agencyList], state: "referenced", clause: true },
-      { lists: [foreignList], state: "missing", clause: false },
-      { lists: [], state: "missing", clause: false },
+      {
+        lists: [foreignList, agencyList],
+        state: "referenced",
+        clause: true,
+        // agency-orchestrator#206: every visitor rule gains the exemption; the exec skip stays.
+        patched: ["rule-country", "rule-wpadmin", "rule-login", "rule-frontend"],
+      },
+      { lists: [foreignList], state: "missing", clause: false, patched: ["rule-wpadmin"] },
+      { lists: [], state: "missing", clause: false, patched: ["rule-wpadmin"] },
     ] as const;
     for (const testCase of cases) {
       vi.restoreAllMocks();
@@ -7367,11 +7385,20 @@ describe("POST /actuate route", () => {
       // The result never carries the list's items or a count.
       expect(JSON.stringify(body)).not.toMatch(/num_items|items/);
       const writes = calls.filter((call) => call.method !== "GET");
-      // Only the wp-admin rule changes.
-      expect(writes.map((call) => `${call.method} ${call.path}`)).toEqual(["PATCH /client/v4/zones/zone-1/rulesets/rs-1/rules/rule-wpadmin"]);
+      // Without the list only the wp-admin rule changes (the additions); with it every visitor rule does.
+      const expectedWrites = testCase.patched.map((ruleId) => `PATCH /client/v4/zones/zone-1/rulesets/rs-1/rules/${ruleId}`);
+      expect(writes.map((call) => `${call.method} ${call.path}`)).toEqual(expectedWrites);
       let expectedExpression = EXPECTED_WPADMIN_GEO_EXPRESSION.replace('"PH" "IN"})', '"PH" "IN" "DE"})');
       if (testCase.clause) expectedExpression += " and not (ip.src in $doubleyoup_wpadmin_allow_ips)";
-      expect(writes[0]?.body?.expression).toBe(expectedExpression);
+      const wpAdminWrite = writes.find((call) => call.path.endsWith("/rules/rule-wpadmin"));
+      expect(wpAdminWrite?.body?.expression).toBe(expectedExpression);
+      if (testCase.clause) {
+        const exemption = " and not (ip.src in $doubleyoup_wpadmin_allow_ips)";
+        const writtenExpression = (ruleId: string) => writes.find((call) => call.path.endsWith(`/rules/${ruleId}`))?.body?.expression;
+        expect(writtenExpression("rule-country")).toBe(`${countryBlock.expression}${exemption}`);
+        expect(writtenExpression("rule-login")).toBe(`(${loginGate.expression})${exemption}`);
+        expect(writtenExpression("rule-frontend")).toBe(`${frontendGeo.expression}${exemption}`);
+      }
       // ONE metadata read of the zone's account lists; never an items endpoint.
       expect(calls.filter((call) => call.path.includes("/rules/lists"))).toEqual([
         { method: "GET", path: "/client/v4/accounts/acct-1/rules/lists", body: undefined },

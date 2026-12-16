@@ -115,6 +115,7 @@ import {
   buildEdgeWafRules,
   buildManagedRulesetExecuteRule,
   edgeWafRulesInOrder,
+  managedRulesetExecuteExpression,
   planSupportsManagedRuleset,
   wafCustomRuleCapForPlan,
   wafRuleDrifted,
@@ -138,6 +139,7 @@ import {
   buildProbePathsRule,
   WAF_PROBE_PATHS_DESCRIPTION,
   classifyWafRuleDescription,
+  edgeChunkClauseBudget,
   edgeChunkDescription,
   planStickyChunks,
   splitChunkExpression,
@@ -146,6 +148,7 @@ import {
   type EdgeClauseEntry,
   type ExistingEdgeChunk,
 } from "./edge-waf-sync.js";
+import { PROBE_PATH_PATTERNS } from "./edge-probe-paths-patterns.js";
 import {
   RATE_LIMIT_DESCRIPTIONS,
   RATE_LIMIT_EXPENSIVE_DESCRIPTION,
@@ -2921,15 +2924,43 @@ function executesCloudflareManagedRuleset(rule: CloudflareRulesetRule): boolean 
 }
 
 /**
- * The PATCH body that switches OUR execute rule on or off while keeping everything else it carries —
- * expression, action and parameters, including any overrides the agency added to it since. A field
- * Cloudflare did not return falls back to the value this op would have created it with.
+ * The expression OUR execute rule should carry (agency-orchestrator#206). Our two forms are `true`
+ * (no agency IP list) and `true and not (ip.src in $doubleyoup_wpadmin_allow_ips)` (the list exists):
+ * a live rule in either form gets the form for the list's state now, so a list that appears or goes
+ * rewrites the rule. Any other live expression was set by the agency by hand; it is kept as it is and
+ * logged (an edge case: the listed IPs then still meet the Managed Ruleset on that zone).
  */
-function ourManagedRuleBody(existing: CloudflareRulesetRule, enabled: boolean): Record<string, unknown> {
-  const created = buildManagedRulesetExecuteRule();
+function ourManagedRuleExpression(existing: CloudflareRulesetRule, ipListReferenced: boolean): string {
+  const desiredExpression = managedRulesetExecuteExpression(ipListReferenced);
+  const liveExpression = existing.expression;
+  if (liveExpression === undefined) {
+    return desiredExpression;
+  }
+  const isOurForm =
+    liveExpression === managedRulesetExecuteExpression(false) || liveExpression === managedRulesetExecuteExpression(true);
+  if (isOurForm) {
+    return desiredExpression;
+  }
+  if (liveExpression !== desiredExpression) {
+    console.warn(
+      `managed ruleset: our execute rule carries a hand-set expression (${JSON.stringify(liveExpression)}); ` +
+        "kept as it is, so the agency IP-list exemption is not applied to it",
+    );
+  }
+  return liveExpression;
+}
+
+/**
+ * The PATCH body for OUR execute rule: the run's on/off state and the expression for the agency IP
+ * list's state (ourManagedRuleExpression), keeping its action and parameters, including any overrides
+ * the agency added to it since. A field Cloudflare did not return falls back to the value this op
+ * would have created it with.
+ */
+function ourManagedRuleBody(existing: CloudflareRulesetRule, enabled: boolean, ipListReferenced: boolean): Record<string, unknown> {
+  const created = buildManagedRulesetExecuteRule(ipListReferenced);
   return {
     description: MANAGED_RULESET_RULE_DESCRIPTION,
-    expression: existing.expression ?? created.expression,
+    expression: ourManagedRuleExpression(existing, ipListReferenced),
     action: existing.action ?? created.action,
     action_parameters: existing.action_parameters ?? created.action_parameters,
     enabled,
@@ -2948,12 +2979,18 @@ function ourManagedRuleBody(existing: CloudflareRulesetRule, enabled: boolean): 
  * `budget` (waf-edge-sync only) is asked before each Cloudflare call: it gives the call a timeout
  * signal, or a reason to stop, which comes back as `{ error }` with nothing more sent; it also settles
  * each failed write (UNKNOWN on a timeout). Without it (waf-rule-upsert) the calls go exactly as before.
+ *
+ * `ipListReferenced` (agency-orchestrator#206): with the agency's IP list, our execute rule exempts the
+ * listed IPs. An enabled rule of ours whose expression is for the other list state is patched to the
+ * right one even when its on/off state already matches; the status then stays `already-deployed`
+ * (the rule was already on). An execute rule of another owner is never written.
  */
 async function reconcileManagedRuleset(
   token: string,
   zoneId: string,
   zonePath: string,
   enabled: boolean,
+  ipListReferenced: boolean,
   budget?: EdgeSyncRunBudget,
 ): Promise<{ status: ManagedRulesetStatus } | { error: string }> {
   const readSignal = nextCallSignal(budget);
@@ -2981,7 +3018,11 @@ async function reconcileManagedRuleset(
   const ourRule = ours[0];
   if (ourRule !== undefined) {
     const ourRuleIsOn = ourRule.enabled !== false;
-    if (ourRuleIsOn === enabled) {
+    // A rule that stays on needs a write when its expression is for the other IP-list state. A rule
+    // that stays off is left alone: a rollback writes nothing more, and a later enable sets both.
+    const expressionDrifted = ourRule.expression !== ourManagedRuleExpression(ourRule, ipListReferenced);
+    const onlyExpressionChanges = ourRuleIsOn === enabled && enabled && expressionDrifted;
+    if (ourRuleIsOn === enabled && !onlyExpressionChanges) {
       if (enabled) {
         return { status: "already-deployed" };
       }
@@ -2999,11 +3040,14 @@ async function reconcileManagedRuleset(
       token,
       "PATCH",
       `${rulesetPath}/rules/${encodeURIComponent(ourRule.id)}`,
-      ourManagedRuleBody(ourRule, enabled),
+      ourManagedRuleBody(ourRule, enabled, ipListReferenced),
       patchSignal,
     );
     if ("error" in patched) {
       return settleBudgetedWrite(budget, patched, patchSignal);
+    }
+    if (onlyExpressionChanges) {
+      return { status: "already-deployed" };
     }
     if (enabled) {
       return { status: "re-enabled" };
@@ -3025,7 +3069,7 @@ async function reconcileManagedRuleset(
     return { status: "present-disabled" };
   }
 
-  const executeRule = buildManagedRulesetExecuteRule();
+  const executeRule = buildManagedRulesetExecuteRule(ipListReferenced);
   const createSignal = nextCallSignal(budget);
   if (typeof createSignal === "string") {
     return { error: createSignal };
@@ -3182,7 +3226,13 @@ export async function actuateWafRuleUpsert(params: WafRuleUpsertParams, env: Env
     if (enableBlockedByPlan) {
       managedRuleset = "unavailable-on-plan";
     } else {
-      const managed = await reconcileManagedRuleset(token, zone.id, zonePath, params.enabled);
+      const managed = await reconcileManagedRuleset(
+        token,
+        zone.id,
+        zonePath,
+        params.enabled,
+        wpAdminIpList.report.state === "referenced",
+      );
       if ("error" in managed) {
         return wafFailure(
           zoneName,
@@ -3854,9 +3904,13 @@ function ownInfraSkipRuleFor(
  * Field absent (an older job) => the zone's rule, if any, exactly as it is, so it is neither written
  * nor dropped from the rule count.
  */
-function desiredAsnChallengeRule(asns: readonly number[] | undefined, existing: CloudflareRulesetRule | undefined): WafRule | null {
+function desiredAsnChallengeRule(
+  asns: readonly number[] | undefined,
+  existing: CloudflareRulesetRule | undefined,
+  ipListReferenced: boolean,
+): WafRule | null {
   if (asns !== undefined && asns.length > 0) {
-    return buildEdgeAsnChallengeRule(asns);
+    return buildEdgeAsnChallengeRule(asns, ipListReferenced);
   }
   if (asns !== undefined) {
     return null;
@@ -3995,13 +4049,32 @@ async function syncEdgeZone(params: WafEdgeSyncParams, token: string, budget: Ed
 
   // The custom part may not spend the rate-limit part's reserve, so the off switch can still run.
   budget.hold(EDGE_SYNC_RATE_LIMIT_RESERVE);
-  const custom = await syncCustomRules(params, token, zone.id, zone.planLegacyId, zone.accountId, zonePath, budget);
+  const wpAdminIpListSeen: WpAdminIpListSeen = { referenced: null };
+  const custom = await syncCustomRules(
+    params,
+    token,
+    zone.id,
+    zone.planLegacyId,
+    zone.accountId,
+    zonePath,
+    budget,
+    wpAdminIpListSeen,
+  );
   budget.releaseHold(EDGE_SYNC_RATE_LIMIT_RESERVE);
   let customOutcome = "The custom rules were applied.";
   if (!custom.ok && custom.code === "writeFailed") {
     customOutcome = "The custom part stopped part-way (writeFailed): see the result's landed lists.";
   } else if (!custom.ok) {
     customOutcome = `The custom part refused (${custom.code}) and wrote nothing.`;
+  }
+  // agency-orchestrator#206: the rate-limit rules exempt the agency IP list as the custom rules do. When
+  // the custom part stopped before it read the list (a refusal, the budget), the state is unknown: the
+  // rules are then built without the clause, as before #206, and the next full run puts it back.
+  let rateLimitIpListReferenced = false;
+  if (wpAdminIpListSeen.referenced === null) {
+    console.warn(`waf-edge-sync ${zoneName}: the agency IP list was not read, so the rate-limit rules are built without its exemption`);
+  } else {
+    rateLimitIpListReferenced = wpAdminIpListSeen.referenced;
   }
 
   // The rate-limit rules (Amendments A7 and A10), after the custom part, WHATEVER it did: their own
@@ -4017,6 +4090,7 @@ async function syncEdgeZone(params: WafEdgeSyncParams, token: string, budget: Ed
     rateLimit: params.rateLimit,
     customOutcome,
     budget,
+    ipListReferenced: rateLimitIpListReferenced,
   });
   return { ...custom, rateLimit, zoneId: zone.id };
 }
@@ -4030,6 +4104,14 @@ function edgeSyncStopped(zone: string, reason: string, nextStep: string, landed:
   return { ok: false, op: "waf-edge-sync", zone, code: "writeFailed", detail: `${reason}. Stopped before: ${nextStep}.`, landed };
 }
 
+/**
+ * What the custom part learned of the agency IP list (agency-orchestrator#206), for the rate-limit part
+ * after it. `null` until the list was read: the custom part can stop before that.
+ */
+interface WpAdminIpListSeen {
+  referenced: boolean | null;
+}
+
 /** The custom-phase part of the run (see the op's header in edge-waf-sync.ts and the spec). */
 async function syncCustomRules(
   params: WafEdgeSyncParams,
@@ -4039,6 +4121,7 @@ async function syncCustomRules(
   accountId: string | null,
   zonePath: string,
   budget: EdgeSyncRunBudget,
+  wpAdminIpListSeen: WpAdminIpListSeen,
 ): Promise<WafEdgeSyncCustomOutcome> {
   const zoneName = params.zone;
 
@@ -4078,14 +4161,17 @@ async function syncCustomRules(
     }
     return wafEdgeSyncRefusal(zoneName, refusalCode, `refusing to change anything: ${wpAdminIpList.detail}`);
   }
-  const builtBaseline = buildEdgeWafRules({ ...baselineInput, wpAdminIpListReferenced: wpAdminIpList.report.state === "referenced" });
+  // agency-orchestrator#206: with the list, EVERY rule this run writes exempts the listed IPs.
+  const ipListReferenced = wpAdminIpList.report.state === "referenced";
+  wpAdminIpListSeen.referenced = ipListReferenced;
+  const builtBaseline = buildEdgeWafRules({ ...baselineInput, wpAdminIpListReferenced: ipListReferenced });
   if (!builtBaseline.ok) {
     return wafEdgeSyncRefusal(zoneName, "invalid", builtBaseline.reason);
   }
   // `xmlrpc: "off"` keeps the rule, disabled, so positions and the cap maths never change (A2).
   const xmlrpcEnabled = params.baseline.enabled && params.baseline.xmlrpc === "block";
   // hub planning/57 §9.2: the per-host exception rides in the same rule. Absent => the old text exactly.
-  const builtXmlrpc = buildCheckedXmlrpcRule(xmlrpcEnabled, params.baseline.xmlrpcAllowHosts ?? []);
+  const builtXmlrpc = buildCheckedXmlrpcRule(xmlrpcEnabled, params.baseline.xmlrpcAllowHosts ?? [], ipListReferenced);
   if (!builtXmlrpc.ok) {
     return wafEdgeSyncRefusal(zoneName, "invalid", builtXmlrpc.reason);
   }
@@ -4094,7 +4180,12 @@ async function syncCustomRules(
   // baseline is on. Off, it is written only over an existing copy (disabled in place, A2), so a zone
   // that never had the switch on gets no extra rule and its cap maths stay as before.
   const probePathsEnabled = params.baseline.enabled && params.baseline.probePaths === true;
-  const builtProbePaths = buildProbePathsRule(rateLimitAndProbeExcludedHosts(params.baseline), probePathsEnabled);
+  const builtProbePaths = buildProbePathsRule(
+    rateLimitAndProbeExcludedHosts(params.baseline),
+    probePathsEnabled,
+    PROBE_PATH_PATTERNS,
+    ipListReferenced,
+  );
   // Switched on, an over-long rule is refused here, before any read. Switched off, it matters only when
   // the zone holds a copy to disable; that is checked once the rules are read (still before any write).
   if (!builtProbePaths.ok && probePathsEnabled) {
@@ -4123,11 +4214,13 @@ async function syncCustomRules(
   }));
   // hub#709: absent => [] => the `all` clauses render exactly as before the key existed.
   const platformCheckIps = params.platformCheckIps ?? [];
-  const blockClauses = buildEdgeClauses(blockEntries, params.baseline.excludedHosts, platformCheckIps);
+  // agency-orchestrator#206: with the list, a chunk also carries the exemption, so its clauses get less room.
+  const chunkClauseBudget = edgeChunkClauseBudget(ipListReferenced);
+  const blockClauses = buildEdgeClauses(blockEntries, params.baseline.excludedHosts, platformCheckIps, chunkClauseBudget);
   if (!blockClauses.ok) {
     return wafEdgeSyncRefusal(zoneName, "invalid", `block: ${blockClauses.reason}`);
   }
-  const challengeClauses = buildEdgeClauses(challengeEntries, params.baseline.excludedHosts, platformCheckIps);
+  const challengeClauses = buildEdgeClauses(challengeEntries, params.baseline.excludedHosts, platformCheckIps, chunkClauseBudget);
   if (!challengeClauses.ok) {
     return wafEdgeSyncRefusal(zoneName, "invalid", `challenge: ${challengeClauses.reason}`);
   }
@@ -4203,8 +4296,12 @@ async function syncCustomRules(
 
   // 4. Plan the chunks, list our rules in their documented order.
   const chunkPlans: Record<EdgeChunkKind, EdgeChunkPlan[]> = {
-    block: planStickyChunks(existingChunkInputs(existingChunks.block, wantedClauses.block), wantedClauses.block),
-    challenge: planStickyChunks(existingChunkInputs(existingChunks.challenge, wantedClauses.challenge), wantedClauses.challenge),
+    block: planStickyChunks(existingChunkInputs(existingChunks.block, wantedClauses.block), wantedClauses.block, chunkClauseBudget),
+    challenge: planStickyChunks(
+      existingChunkInputs(existingChunks.challenge, wantedClauses.challenge),
+      wantedClauses.challenge,
+      chunkClauseBudget,
+    ),
   };
 
   const desiredRules: DesiredSyncRule[] = [];
@@ -4213,7 +4310,7 @@ async function syncCustomRules(
       if (chunkPlan.finalClauses.length === 0) {
         continue;
       }
-      const definition = buildEdgeChunkRule(kind, chunkPlan.chunkNumber, chunkPlan.finalClauses);
+      const definition = buildEdgeChunkRule(kind, chunkPlan.chunkNumber, chunkPlan.finalClauses, ipListReferenced);
       const existing = existingChunks[kind].get(chunkPlan.chunkNumber);
       desiredRules.push({ description: definition.description, definition, ruleId: existing?.id ?? null });
     }
@@ -4229,12 +4326,16 @@ async function syncCustomRules(
     const jobNamesList = params.lists?.[kind] !== undefined;
     const ruleExists = existingBaseline.has(edgeListRuleDescription(kind));
     if (jobNamesList || ruleExists) {
-      listRules.push(buildEdgeListRule(kind));
+      listRules.push(buildEdgeListRule(kind, ipListReferenced));
     }
   }
   // doubleyoup#903: the ASN challenge rule, placed with the list rules (after them). Its definition
   // comes from the job, so a job without the field keeps the zone's rule exactly as it is.
-  const asnChallengeRule = desiredAsnChallengeRule(params.asnChallenge, existingBaseline.get(EDGE_ASN_CHALLENGE_RULE_DESCRIPTION));
+  const asnChallengeRule = desiredAsnChallengeRule(
+    params.asnChallenge,
+    existingBaseline.get(EDGE_ASN_CHALLENGE_RULE_DESCRIPTION),
+    ipListReferenced,
+  );
   if (asnChallengeRule !== null) {
     listRules.push(asnChallengeRule);
   }
@@ -4624,7 +4725,7 @@ async function syncCustomRules(
         }
         const existing = existingChunks[kind].get(chunkPlan.chunkNumber) as CloudflareRulesetRule;
         const ruleId = existing.id as string;
-        const definition = buildEdgeChunkRule(kind, chunkPlan.chunkNumber, chunkPlan.gainClauses);
+        const definition = buildEdgeChunkRule(kind, chunkPlan.chunkNumber, chunkPlan.gainClauses, ipListReferenced);
         const reply = await gatedWrite("PATCH", `${rulesetPath}/rules/${encodeURIComponent(ruleId)}`, { ...definition });
         if ("stopped" in reply) {
           return stopBefore(reply.stopped, `add clauses to rule "${definition.description}"`);
@@ -4734,7 +4835,7 @@ async function syncCustomRules(
   if (params.baseline.includeManagedRuleset && managedEnableBlockedByPlan) {
     managedRuleset = "unavailable-on-plan";
   } else if (params.baseline.includeManagedRuleset) {
-    const managed = await reconcileManagedRuleset(token, zoneId, zonePath, params.baseline.enabled, budget);
+    const managed = await reconcileManagedRuleset(token, zoneId, zonePath, params.baseline.enabled, ipListReferenced, budget);
     if ("error" in managed && budget.stopReason !== null) {
       return stopBefore(budget.stopReason, "the Cloudflare Managed Ruleset step");
     }
@@ -4868,6 +4969,8 @@ interface EdgeRateLimitInput {
   customOutcome: string;
   /** The run's budget: asked before every Cloudflare call (edge-sync-budget.ts). */
   budget: EdgeSyncRunBudget;
+  /** agency-orchestrator#206: the agency IP list exists, so our rules exempt it (Business and up). */
+  ipListReferenced: boolean;
 }
 
 /**
@@ -4936,6 +5039,7 @@ async function reconcileEdgeRateLimit(input: EdgeRateLimitInput): Promise<WafEdg
       enabled: rateLimit.enabled,
       origin: rateLimit.origin,
       expensive: rateLimit.expensive,
+      ipListReferenced: input.ipListReferenced,
     });
     if (built.ok) {
       omittedClauses = built.omittedClauses;
