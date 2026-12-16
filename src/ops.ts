@@ -92,6 +92,8 @@
 // are the review's two reads, `gcp-instance-metadata-diff` (it writes nothing) and `cf-tunnel-connections-get`.
 // hub#340 (actuate-startup-script-pin.ts): `gcp-instance-startup-script-pin` is idempotent: it reads and compares on
 // every run, writes at most once, and answers `unchanged` once the new script is in place.
+// agency-orchestrator#208 (actuate-disks.ts): `gcp-instance-disks-get` and `gcp-disk-quota-get` are reads.
+// `gcp-disk-resize` is idempotent: it reads the disk first and answers `unchanged` once it has the asked size.
 // The three hub#46 custom-hostname ops (actuate-custom-hostname.ts) are idempotent too: the upsert creates
 // only an ABSENT (or dead, `deleted`) hostname and otherwise reports the one there is, so a re-run after a
 // lost answer finds the hostname it created; `custom-hostname-get` is a read; `custom-hostname-delete`
@@ -334,7 +336,14 @@ import {
   validateGcpInstanceRemoveServiceAccountParams,
   type GcpInstanceStartupScriptPinParams,
   validateGcpInstanceStartupScriptPinParams,
+  type GcpInstanceDisksGetParams,
+  type GcpDiskQuotaGetParams,
+  type GcpDiskResizeParams,
+  validateGcpInstanceDisksGetParams,
+  validateGcpDiskQuotaGetParams,
+  validateGcpDiskResizeParams,
 } from "./dispatch-params.js";
+import { actuateGcpDiskResize, readGcpDiskQuota, readGcpInstanceDisks } from "./actuate-disks.js";
 import { actuateCfTunnelGet, actuateGcpDiskSnapshotCreate, actuateGcpInstanceRemoveServiceAccount } from "./actuate-hub58.js";
 import { actuateR2SiteKeyInstall, actuateR2SiteKeyRevoke, readR2MediaBuckets, readR2MediaState } from "./actuate-r2-media.js";
 import {
@@ -770,6 +779,18 @@ export const DISPATCH_OP_REGISTRY: Record<DispatchOp, RegisteredOp> = {
   "gcp-instance-startup-script-pin": defineOp<GcpInstanceStartupScriptPinParams>({
     validateParams: validateGcpInstanceStartupScriptPinParams,
     actuate: (params, env) => actuateGcpInstanceStartupScriptPin(params, env),
+  }),
+  "gcp-instance-disks-get": defineOp<GcpInstanceDisksGetParams>({
+    validateParams: validateGcpInstanceDisksGetParams,
+    actuate: (params, env) => readGcpInstanceDisks(params, env),
+  }),
+  "gcp-disk-quota-get": defineOp<GcpDiskQuotaGetParams>({
+    validateParams: validateGcpDiskQuotaGetParams,
+    actuate: (params, env) => readGcpDiskQuota(params, env),
+  }),
+  "gcp-disk-resize": defineOp<GcpDiskResizeParams>({
+    validateParams: validateGcpDiskResizeParams,
+    actuate: (params, env) => actuateGcpDiskResize(params, env),
   }),
   "media-bucket-protect": defineOp<MediaBucketProtectParams>({
     validateParams: validateMediaBucketProtectParams,
