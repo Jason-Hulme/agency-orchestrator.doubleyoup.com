@@ -4584,7 +4584,7 @@ export function validateCfTunnelGetParams(raw: unknown): ParamsVerdict<CfTunnelG
 // Four REQUIRED strings:
 //   1. `project`  — the project id (the Worker pins it to the SA key's own project);
 //   2. `zone`     — the zone of the VM (a URL path segment);
-//   3. `instance` — the VM, PINNED to the cell-node name shape dy-<web|file|data|gw|gateway>-<cell>-<n>.
+//   3. `instance` — the VM, PINNED to the cell-node name shape dy-<web|file|data|gw|gateway|backup>-<cell>-<n>.
 //                   syd shares its project with the control plane, so the project pin alone does not
 //                   keep this op away from the control-plane VM. The name pin does (dy-cp-1 does not
 //                   match), and app signs the op only for a CellNode of one of the account's own cells;
@@ -4612,9 +4612,10 @@ export interface GcpDiskSnapshotCreateParams {
 /**
  * A cell node's VM name: `dy-` + a node role + `-` + the cell part + `-` + an index. The role list
  * covers both naming schemes in use: the saga's `dy-gateway-<region>-1` and syd's `dy-gw-syd-1`. The
- * control-plane VM (`dy-cp-1`) does not match, by design.
+ * `backup` role is the per-cell media backup VM (hub#882). The control-plane VM (`dy-cp-1`) does not
+ * match, by design.
  */
-const CELL_NODE_INSTANCE_NAME_RE = /^dy-(?:web|file|data|gw|gateway)-[a-z0-9](?:[a-z0-9-]{0,48}[a-z0-9])?-[0-9]{1,3}$/;
+const CELL_NODE_INSTANCE_NAME_RE = /^dy-(?:web|file|data|gw|gateway|backup)-[a-z0-9](?:[a-z0-9-]{0,48}[a-z0-9])?-[0-9]{1,3}$/;
 const DISK_SNAPSHOT_LABEL_RE = /^[a-z0-9]{1,16}$/;
 
 /** The ONE snapshot name this op may create for `instance` and `label` (the caller validates both). */
@@ -4637,7 +4638,7 @@ export function validateGcpDiskSnapshotCreateParams(raw: unknown): ParamsVerdict
   if (typeof instance !== "string" || !GCP_RESOURCE_NAME_RE.test(instance) || !CELL_NODE_INSTANCE_NAME_RE.test(instance)) {
     return {
       ok: false,
-      reason: "instance must be a cell node VM name: dy-<web|file|data|gw|gateway>-<cell>-<n> (e.g. dy-data-syd-1)",
+      reason: "instance must be a cell node VM name: dy-<web|file|data|gw|gateway|backup>-<cell>-<n> (e.g. dy-data-syd-1)",
     };
   }
   if (typeof label !== "string" || !DISK_SNAPSHOT_LABEL_RE.test(label)) {
@@ -4698,7 +4699,7 @@ export function validateGcpInstanceRemoveServiceAccountParams(raw: unknown): Par
   if (typeof name !== "string" || !GCP_RESOURCE_NAME_RE.test(name) || !CELL_NODE_INSTANCE_NAME_RE.test(name)) {
     return {
       ok: false,
-      reason: "name must be a cell node VM name: dy-<web|file|data|gw|gateway>-<cell>-<n> (e.g. dy-data-syd-1)",
+      reason: "name must be a cell node VM name: dy-<web|file|data|gw|gateway|backup>-<cell>-<n> (e.g. dy-data-syd-1)",
     };
   }
 

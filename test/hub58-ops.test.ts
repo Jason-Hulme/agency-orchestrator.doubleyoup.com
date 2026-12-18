@@ -47,8 +47,10 @@ const dispatchParamsSource: string = rawDispatchParamsSource as string;
 
 const TWIN_BLOCK_START_MARKER = "// ── hub#58: syd through its Worker";
 const TWIN_BLOCK_END_MARKER = "\n// ── planning/49: the agency-side ephemeral-compute ops";
-// The app's src/server/services/agency-dispatch-params-hub58.test.ts pins the SAME value.
-const TWIN_BLOCK_SHA256 = "9e9c0b9873876c81166b82b6af192316c282a9583b2479a2b70510ad34ee4dcd";
+// The app's src/server/services/agency-dispatch-params-hub58.test.ts pins the SAME value: this
+// block IS byte-identical with the app copy (issue #1177 restored that after the Worker copy
+// missed the hub#882 `backup` role).
+const TWIN_BLOCK_SHA256 = "4400ad429bb273edbcd1be1c930736a12fa59358b8371b2b7dd63573d6e56ec7";
 
 const TUNNEL_ID = "025cb230-c588-43f3-ad76-cce2869aefdd";
 const CF_ACCOUNT_ID = "acct-cf-1";
@@ -118,6 +120,9 @@ describe("gcp-disk-snapshot-create params (twin of the app's rules)", () => {
       "dy-gw-syd-1",
       "dy-web-australia-southeast2-1",
       "dy-gateway-australia-southeast2-1",
+      // hub#882: the per-cell media backup VM is a cell node too.
+      "dy-backup-syd-1",
+      "dy-backup-australia-southeast2-1",
     ]) {
       expect(validateGcpDiskSnapshotCreateParams({ ...good, instance, extra: "dropped" })).toEqual({
         ok: true,
@@ -694,7 +699,7 @@ describe("gcp-instance-remove-service-account params (twin of the app's rules)",
       ok: true,
       params: good,
     });
-    for (const name of ["dy-web-syd-1", "dy-file-syd-1", "dy-gw-syd-1", "dy-web-australia-southeast2-1"]) {
+    for (const name of ["dy-web-syd-1", "dy-file-syd-1", "dy-gw-syd-1", "dy-web-australia-southeast2-1", "dy-backup-syd-1"]) {
       expect(validateGcpInstanceRemoveServiceAccountParams({ ...good, name }).ok).toBe(true);
     }
   });
