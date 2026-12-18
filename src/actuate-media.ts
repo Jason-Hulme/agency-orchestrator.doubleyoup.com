@@ -179,10 +179,12 @@ function lockRuleMatches(rule: Record<string, unknown>): boolean {
   return condition?.type === "Age" && condition.maxAgeSeconds === MEDIA_TRASH_LOCK_SECONDS;
 }
 
-type RuleMerge = { rules: Record<string, unknown>[]; change: "created" | "updated" | "unchanged"; others: number };
+export type RuleMerge = { rules: Record<string, unknown>[]; change: "created" | "updated" | "unchanged"; others: number };
 
+// mergeOwnedRule, readRules and writeRules are exported for backup-bucket-lock (actuate-backup-lock.ts,
+// agency-orchestrator#181), which owns one lock rule on the Tier-2 backup bucket with the same read-modify-write.
 /** Keep every rule with another id; put ours in (or leave it when it already matches). */
-function mergeOwnedRule(
+export function mergeOwnedRule(
   current: Record<string, unknown>[],
   ownedId: string,
   wanted: Record<string, unknown>,
@@ -200,7 +202,7 @@ function mergeOwnedRule(
   return { rules: [...others, wanted], change, others: others.length };
 }
 
-async function readRules(
+export async function readRules(
   identity: MediaStoreIdentity,
   bucket: string,
   sub: "lifecycle" | "lock",
@@ -229,7 +231,7 @@ async function readRules(
   return rules;
 }
 
-async function writeRules(
+export async function writeRules(
   identity: MediaStoreIdentity,
   bucket: string,
   sub: "lifecycle" | "lock",

@@ -807,6 +807,64 @@ Success:
   (for example an unknown lock condition type) is a failure. It is never
   reported as an empty rule list.
 
+## Backup bucket lock (`backup-bucket-lock`)
+
+agency-orchestrator#181 (hub#987): a signed `/actuate` op that creates the
+Worker's Tier-2 backup bucket (`S3_BUCKET`) when it is missing and sets one
+owned bucket-lock (WORM) rule on it. It uses `R2_PROVISION_API_TOKEN` and the
+same account check as the media ops. It never touches Tier-1: restic must
+delete its own lock objects and prune, so a lock breaks it (hub#64).
+
+Params: exactly `{ "bucket": "<name>" }` (`validateBackupBucketLockParams` in
+`src/dispatch-params-backup-lock.ts`). The op refuses, with no Cloudflare call:
+
+- a `bucket` that is not `S3_BUCKET`;
+- a `bucket` that is the Tier-1 bucket: `S3_BACKUP_BUCKET`, or `S3_BUCKET`
+  itself when `S3_BACKUP_BUCKET` is not set (Tier-1 then shares the bucket).
+
+It answers `code: "not-r2"`, with no Cloudflare call, when `S3_ENDPOINT` is
+unset or is not `https://<account>.r2.cloudflarestorage.com`. It refuses when
+the endpoint's account is not the token's account.
+
+The owned rule is `doubleyoup-backup-lock`, with the values of
+`BACKUP_BUCKET_LOCK_DEFAULT` in `src/actuate-backup-lock.ts`: enabled, prefix
+`""` (the whole bucket), `{ "type": "Age", "maxAgeSeconds": 2592000 }` (30
+days). The lock write is a read-modify-write: every rule with another id is
+kept, and nothing is written when the owned rule is already right. It never
+removes a rule and never shortens a retention: an owned rule with a longer
+retention is left as it is (`unchanged`), and an enabled owned rule that it
+cannot compare (a `Date` condition, or a longer retention on another prefix)
+is a failure with no write.
+
+Cloudflare calls, in order: `GET /accounts?per_page=1` and
+`GET /accounts/{account}/tokens/verify` (cached), then
+`POST /accounts/{account}/r2/buckets`, `GET .../r2/buckets/{bucket}/lock`
+and, only on a change, `PUT .../r2/buckets/{bucket}/lock`.
+
+Success:
+
+```json
+{
+  "ok": true,
+  "op": "backup-bucket-lock",
+  "bucket": "agency-backups-01",
+  "bucketCreated": false,
+  "ruleId": "doubleyoup-backup-lock",
+  "change": "created",
+  "others": 1
+}
+```
+
+- `bucketCreated`: true when this run created the bucket.
+- `change`: `created` (no owned rule before), `updated` (the owned rule was
+  wrong and was replaced), `unchanged` (no lock write).
+- `others`: the number of lock rules with another id, kept as they were.
+- Not R2: `{ "ok": false, "op": "backup-bucket-lock", "bucket", "code": "not-r2", "detail" }`.
+- Failure: `{ "ok": false, "op": "backup-bucket-lock", "bucket", "detail" }`.
+  A refusal, a missing or refused token, an account mismatch, or a Cloudflare
+  error on the create, the lock read or the lock write is a failure. The
+  detail says whether the bucket was created before the failure.
+
 ## Software inventory (`software-inventory-get`)
 
 app#236 (Zero Wire): a read-only signed `/actuate` op. It fetches the software
