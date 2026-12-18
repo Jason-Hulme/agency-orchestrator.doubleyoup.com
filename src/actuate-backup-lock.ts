@@ -231,6 +231,8 @@ export async function actuateBackupBucketLock(params: BackupBucketLockParams, en
     for (const ownedRule of ownedRules) {
       const refusal = shorteningRefusal(ownedRule, bucket);
       if (refusal !== null) {
+        // An edge case with no full handling (hub#987 asks for none): refuse, and log it so a person can find it.
+        console.warn(`${OP}: ${refusal} (${bucketNote})`);
         return failure(`${refusal} (${bucketNote})`);
       }
     }

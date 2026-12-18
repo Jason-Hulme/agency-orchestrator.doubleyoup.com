@@ -14,6 +14,7 @@ import { DISPATCH_OP_REGISTRY } from "../src/ops.js";
 import { validateBackupBucketLockParams } from "../src/dispatch-params-backup-lock.js";
 import { actuateBackupBucketLock, BACKUP_BUCKET_LOCK_DEFAULT } from "../src/actuate-backup-lock.js";
 import { resetMediaStoreIdentityCache } from "../src/media-store.js";
+import { readRules } from "../src/actuate-media.js";
 
 const ACCOUNT_ID = "043e3bdaf4a6849a2d745269084c0e5f";
 const OTHER_ACCOUNT_ID = "0123456789abcdef0123456789abcdef";
@@ -322,12 +323,18 @@ describe("backup-bucket-lock actuation", () => {
       resetMediaStoreIdentityCache();
       const fake = new FakeCloudflare().install();
       fake.lockReply = envelope({ rules: [unclear] });
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
       const result = await actuateBackupBucketLock({ bucket: TIER2_BUCKET }, env());
       expect(result.ok).toBe(false);
       if (!result.ok) {
         expect(result.detail).toMatch(/shorten a lock/);
       }
       expect(fake.lockWrites()).toEqual([]);
+      // The refusal is an edge-case fallback: it must leave a log line, with no secret in it.
+      expect(warn).toHaveBeenCalledTimes(1);
+      const logLine = String(warn.mock.calls[0]?.[0]);
+      expect(logLine).toMatch(/backup-bucket-lock: .*shorten a lock/);
+      expect(logLine).not.toContain(R2_TOKEN);
     }
   });
 });
@@ -361,6 +368,37 @@ describe("backup-bucket-lock Cloudflare failures", () => {
       }
       expect(fake.lockWrites()).toEqual([]);
     }
+  });
+
+  it("an HTTP 200 lock read with no result object is ok:false, logged, with no lock write (never read as no rules)", async () => {
+    for (const reply of [envelope(null), envelope(undefined), envelope([]), envelope("rules")]) {
+      vi.restoreAllMocks();
+      resetMediaStoreIdentityCache();
+      const fake = new FakeCloudflare().install();
+      fake.lockReply = reply;
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      const result = await actuateBackupBucketLock({ bucket: TIER2_BUCKET }, env());
+      expect(result.ok).toBe(false);
+      if (!result.ok) {
+        expect(result.detail).toMatch(/no result object/);
+        expect(result.detail).toMatch(/no lock rule was written/);
+      }
+      expect(fake.lockWrites()).toEqual([]);
+      expect(warn).toHaveBeenCalled();
+    }
+  });
+
+  it("the shared readRules (also used by media-bucket-protect) refuses a missing result, and reads an absent rules key as empty", async () => {
+    const identity = { accountId: ACCOUNT_ID, apiToken: R2_TOKEN } as Parameters<typeof readRules>[0];
+    const missingResult = new FakeCloudflare().install();
+    missingResult.lockReply = envelope(null);
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    expect(await readRules(identity, TIER2_BUCKET, "lock")).toHaveProperty("error");
+
+    vi.restoreAllMocks();
+    const absentRules = new FakeCloudflare().install();
+    absentRules.lockReply = envelope({});
+    expect(await readRules(identity, TIER2_BUCKET, "lock")).toEqual([]);
   });
 
   it("a failed lock write is ok:false and says the lock is not set", async () => {

@@ -214,7 +214,16 @@ export async function readRules(
   if (reply.status !== 200 || !reply.envelope?.success) {
     return { error: deniedOrFailed(`reading the ${sub} rules of ${bucket}`, reply) };
   }
-  const result = (reply.envelope.result ?? {}) as { rules?: unknown };
+  // A missing or non-object result is NOT an empty rule list: reading it as empty would make the caller PUT only its
+  // own rule and erase every existing lock (agency-orchestrator#181 review). Only an absent or null `rules` key inside
+  // a result object means "no rules" (Cloudflare omits it when a bucket has none).
+  const rawResult = reply.envelope.result;
+  if (typeof rawResult !== "object" || rawResult === null || Array.isArray(rawResult)) {
+    const reason = `reading the ${sub} rules of ${bucket} returned no result object (HTTP 200): refusing to write over them.`;
+    console.warn(`readRules: ${reason}`);
+    return { error: reason };
+  }
+  const result = rawResult as { rules?: unknown };
   if (result.rules === undefined || result.rules === null) {
     return [];
   }
