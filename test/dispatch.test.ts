@@ -616,10 +616,15 @@ const CLOUD_RUN_PROBE_PARAMS = {
 };
 const CLOUD_RUN_PROBE_REF_PARAMS = { project: "dy-agency-proof", region: "australia-southeast1", serviceName: "dy-run-probe" };
 
-// hub#93: the planning/49 twin block of src/dispatch-params.ts must stay BYTE-IDENTICAL with the app's
-// src/server/services/agency-dispatch-params.ts block. Both repos pin the SAME sha256 of the block (from
-// this marker up to, not including, the next section rule after it). Changing the block means changing
-// BOTH twins and BOTH pins in one go.
+// hub#93 / issue #1177: the planning/49 twin block of src/dispatch-params.ts is pinned PER REPO.
+// The app's src/server/services/agency-dispatch-params.ts block is a deliberate near-twin: the
+// Worker keeps the reserved-slug gate (isReservedSlotSlug / derivedSlotNameFor) inside the block,
+// while the app enforces the same gate at its binding layer (src/server/naming.ts and
+// agency-dispatch-site-binding.ts) and builds the slot names inline. So the bytes — and the
+// sha256 pins — DIFFER between the repos on purpose; each repo pins its OWN block (from this
+// marker up to, not including, the next section rule after it). What must not drift is the
+// ACCEPTED PARAMS SHAPES: test/twin-parity.test.ts runs both blocks over the same inputs and
+// asserts parity for shared shapes and explicitly covers the reserved-slug gate's different layer.
 const TWIN_BLOCK_START_MARKER = "// ── planning/49: the agency-side ephemeral-compute ops";
 const TWIN_BLOCK_SHA256 = "e6d8c709c7bcb8398101c221d4fb5405f5bdd8df31a496e6649606034b72df07";
 
@@ -4863,7 +4868,7 @@ describe("per-op params validation (Worker side — twin of the app's rules)", (
     expect(validateGcpFirewallCreateParams({ ...sessionsRule, ruleName: "dy-cell-australia-southeast2-run-to-nodes", sourceRanges: ["10.20.4.0/24"] }).ok).toBe(true);
   });
 
-  it("the planning/49 twin block is byte-identical with the app copy (pinned sha256 — change BOTH twins and BOTH pins together)", async () => {
+  it("the planning/49 twin block matches this repo's pin (per-repo pin — the app copy is a near-twin; shapes are checked in twin-parity.test.ts)", async () => {
     const start = dispatchParamsSource.indexOf(TWIN_BLOCK_START_MARKER);
     const end = dispatchParamsSource.indexOf("\n// ── shared", start);
     expect(start).toBeGreaterThan(-1);

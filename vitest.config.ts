@@ -42,6 +42,7 @@ export default defineConfig({
             "test/index.test.ts",
             "test/onboarding-auth.test.ts",
             "test/dispatch.test.ts",
+            "test/twin-parity.test.ts",
             "test/sigv4-presign.test.ts",
             "test/hub58-ops.test.ts",
             "test/hub43-r2-media.test.ts",
