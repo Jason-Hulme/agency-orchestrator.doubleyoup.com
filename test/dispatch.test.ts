@@ -1121,7 +1121,10 @@ describe("per-op params validation (Worker side — twin of the app's rules)", (
     // ingress bounds.
     expect(validateCfTunnelConfigParams({ tunnelId: okId, ingress: [] }).ok).toBe(false);
     expect(validateCfTunnelConfigParams({ tunnelId: okId, ingress: "x" }).ok).toBe(false);
-    expect(validateCfTunnelConfigParams({ tunnelId: okId, ingress: Array(21).fill(rule) }).ok).toBe(false);
+    // doubleyoup#451: no 20-rule budget any more (app#253); 1000 is only an input-size bound.
+    expect(validateCfTunnelConfigParams({ tunnelId: okId, ingress: Array(21).fill(rule) }).ok).toBe(true);
+    expect(validateCfTunnelConfigParams({ tunnelId: okId, ingress: Array(1000).fill(rule) }).ok).toBe(true);
+    expect(validateCfTunnelConfigParams({ tunnelId: okId, ingress: Array(1001).fill(rule) }).ok).toBe(false);
     // rule shape.
     expect(validateCfTunnelConfigParams({ tunnelId: okId, ingress: [{ hostname: "a.example.com" }] }).ok).toBe(false);
     expect(validateCfTunnelConfigParams({ tunnelId: okId, ingress: [{ hostname: "localhost", service: "http://x:9440" }] }).ok).toBe(false); // single-label host
