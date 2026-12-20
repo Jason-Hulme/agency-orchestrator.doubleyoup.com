@@ -5,11 +5,11 @@ main = "src/index.ts"
 # ok: dy-no-wrangler-bundle-config
 [[ratelimits]]
 
-# A comment line that names Cache Rules and a build is not a setting.
+# A comment that holds the Cloudflare permission name "Cache Rules" is not a setting.
 # ok: dy-no-wrangler-bundle-config
 #       Zone:Cache Rules:Edit (cache-rule-upsert)
-# ok: dy-no-wrangler-bundle-config
-  # Cache Rules and build settings in an indented comment are not settings.
+# ruleid: dy-no-wrangler-bundle-config
+  # an indented comment that names build is refused: a comment gets no exemption.
 
 # ruleid: dy-no-wrangler-bundle-config
 [alias]
@@ -33,3 +33,6 @@ base_dir = "."
 find_additional_modules = true
 # ruleid: dy-no-wrangler-bundle-config
 no_bundle = true
+vars = { SELFTEST_MARKER = """
+# ruleid: dy-no-wrangler-bundle-config
+# """, tsconfig = "config/paths.conf" }

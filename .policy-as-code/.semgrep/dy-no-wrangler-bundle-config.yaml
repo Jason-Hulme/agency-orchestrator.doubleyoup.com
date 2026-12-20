@@ -4,8 +4,11 @@
 # option can map, copy or add a module without naming that folder: an [alias] table, a "tsconfig" whose
 # file no rule reads, a [build] command with a shell glob, [[rules]] / find_additional_modules / base_dir
 # that add modules by pattern, or no_bundle. The repo sets none of them, so each is refused outright.
-# Only comment-only "#" lines are exempt, so the "Cache Rules" comment in wrangler.toml is not hit.
-# A "#" inside a quoted value or table name must not hide later settings in TOML, JSON or JSONC.
+# The name counts anywhere in the file, also in a comment or a value. A line or comment exemption can
+# be defeated by a "#" in a value, a bare carriage return, a JSONC block comment or a TOML multi-line
+# string, so the rule has none. The match is case-sensitive on purpose: wrangler reads these names in
+# lower case, and the "Cache Rules" permission name in the wrangler.toml header must pass. An escaped
+# key (for example "\u0074sconfig") holds a backslash, which dy-no-policy-fixture-module-alias refuses.
 #
 # The rule sits in its own file because `semgrep test` runs every rule of a file against that file's
 # fixture, whatever the rule's paths.include says; the JSON fixture of the alias rules would hit it.
@@ -16,6 +19,8 @@ rules:
       This repo sets no wrangler bundle or module-resolution option (alias, tsconfig, build, rules,
       base_dir, find_additional_modules, no_bundle). Each one can pull a file from .policy-as-code/, which
       the policy scan skips, into the Worker bundle. Remove it, or add a nosemgrep comment with a reason.
+      The name is refused anywhere in a wrangler file, also in a comment; reword the comment or add a
+      nosemgrep comment with a reason.
     severity: ERROR
     languages: [generic]
     paths:
@@ -23,5 +28,5 @@ rules:
         - "*.toml"
         - "wrangler.*"
     patterns:
-      # Exempt only comment-only "#" lines; a "#" inside a value must not hide later settings.
-      - pattern-regex: (?im)^(?![ \t]*#)[^\r\n]*\b(alias|tsconfig|build|rules|base_dir|find_additional_modules|no_bundle)\b
+      # No line anchor, no comment exemption and no case folding: see the header.
+      - pattern-regex: \b(alias|tsconfig|build|rules|base_dir|find_additional_modules|no_bundle)\b
