@@ -113,6 +113,23 @@ printf 'src/selftest-violation.ts\n' >> "$TARGET/.gitignore"
 add_semgrep_violation
 run_case fail "a semgrep violation still fails when the target's .gitignore names the file"
 
+# Jason-Hulme/doubleyoup#772: the scan skips the fixtures that .semgrepignore names, so a violation put into
+# one of them and pulled into the bundle from src/ must still fail the gate.
+new_target
+cat > "$TARGET/.policy-as-code/.semgrep/dy-derived-slot-name.ts" <<'EOF'
+export function selftestSlotPath(slug: string): string {
+  return `/srv/dy-storage/platform/${slug}-staging`;
+}
+EOF
+printf 'export { selftestSlotPath } from "../.policy-as-code/.semgrep/dy-derived-slot-name";\n' > "$TARGET/src/selftest-fixture-import.ts"
+run_case fail "a violation hidden in a skipped fixture still fails when src/ imports the fixture"
+
+new_target
+printf 'export { selftestSlotPath } from "#selftest-fixture";\n' > "$TARGET/src/selftest-fixture-import.ts"
+sed 's|^  "main": "src/index.ts",$|  "main": "src/index.ts",\n  "imports": { "#selftest-fixture": "./.policy-as-code/.semgrep/dy-derived-slot-name.ts" },|' \
+  "$WORK_DIR/gate/package.json" > "$TARGET/package.json"
+run_case fail "a violation hidden in a skipped fixture still fails when package.json aliases the fixture"
+
 new_target
 add_semgrep_violation
 add_conftest_violation

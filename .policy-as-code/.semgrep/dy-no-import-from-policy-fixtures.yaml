@@ -1,22 +1,28 @@
 # Security review of agency-orchestrator#80, finding: Worker code that imports from .policy-as-code/
 # pulls in fixture files that the policy scan skips.
 #
-# THE HAZARD. .semgrepignore skips .policy-as-code/ on purpose, because the rule fixtures there are
+# THE HAZARD. .semgrepignore names each semgrep fixture under .policy-as-code/, because the fixtures are
 # deliberately broken. Code imported from those files reaches the Worker bundle without any scan.
 #
-# WHAT IT MATCHES. An ES import or a require() whose module path contains .policy-as-code/, in src/ and
-# in the fixture file of this rule.
+# WHAT IT MATCHES (Jason-Hulme/doubleyoup#772 closed the ways around the first version):
+#  - dy-no-import-from-policy-fixtures: an ES import, re-export, dynamic import() or require() whose
+#    module path names policy-as-code in any letter case, holds a backslash escape (esbuild decodes
+#    "\x2e" to "." before it resolves the path), or ends in .mts/.cts (semgrep does not scan those
+#    extensions, so the file behind the import is never read). It runs on every scanned file, not only
+#    src/: a file in test/ or lib/ that src/ imports is in the bundle too. The fixtures themselves are
+#    in .semgrepignore, so their deliberate imports are not reported by the scan.
+#  - dy-no-computed-module-path: a dynamic import() or require() whose path is not one string literal.
+#    esbuild bundles `import("../.policy" + "-as-code/x")`, and no regex can read a computed path. The
+#    repo had no such call on the day the rule landed.
 rules:
   - id: dy-no-import-from-policy-fixtures
     message: >-
-      Worker code imports from .policy-as-code/. The files there are semgrep fixtures that the policy scan
-      skips on purpose, so code imported from them reaches the bundle without a scan. Move the code into src/.
+      This imports a path that names .policy-as-code/, holds an escape sequence, or ends in .mts/.cts.
+      The files under .policy-as-code/ are semgrep fixtures that the policy scan skips on purpose, and
+      semgrep does not scan .mts/.cts files, so code imported this way reaches the bundle without a scan.
+      Move the code into src/ as a .ts file and import it by a plain path.
     severity: ERROR
     languages: [typescript, javascript]
-    paths:
-      include:
-        - "/src/"
-        - "dy-no-import-from-policy-fixtures.ts"
     patterns:
       - pattern-either:
           - pattern: import $NAME from "$SOURCE";
@@ -25,9 +31,24 @@ rules:
           - pattern: import "$SOURCE";
           - pattern: export {$...NAMES} from "$SOURCE";
           - pattern: export * from "$SOURCE";
-          - pattern: import("$SOURCE")
-          - pattern: require("$SOURCE")
+          - pattern: import("$SOURCE", ...)
+          - pattern: require("$SOURCE", ...)
       - metavariable-regex:
           metavariable: $SOURCE
           # semgrep anchors the regex to the whole value, so the .* parts let it match anywhere in the path.
-          regex: .*\.policy-as-code/.*
+          # semgrep keeps a string's escapes as written, so a backslash here is an escape in the source.
+          regex: (?is).*(policy-as-code|\\|\.[cm]ts$).*
+
+  - id: dy-no-computed-module-path
+    message: >-
+      This dynamic import() or require() builds its module path at run time or from pieces. The bundler
+      still resolves such a path, and the policy scan cannot read it, so it can pull a skipped fixture from
+      .policy-as-code/ into the bundle. Import the module by one plain string literal.
+    severity: ERROR
+    languages: [typescript, javascript]
+    patterns:
+      - pattern-either:
+          - pattern: import($PATH, ...)
+          - pattern: require($PATH, ...)
+      - pattern-not: import("...", ...)
+      - pattern-not: require("...", ...)

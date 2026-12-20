@@ -1,0 +1,34 @@
+# Jason-Hulme/doubleyoup#772: a module alias that points at .policy-as-code/.
+#
+# THE HAZARD. .semgrepignore names each semgrep fixture under .policy-as-code/, so the scan skips them.
+# dy-no-import-from-policy-fixtures stops a source file from importing one by path. A config file can
+# still map a plain name to a fixture: tsconfig "paths", the wrangler [alias] table, or package.json
+# "imports"/"browser"/"main". Then `import x from "#fixture"` in src/ looks clean, and the bundler pulls
+# the unscanned file into the Worker.
+#
+# WHAT IT MATCHES. Any line that names policy-as-code (any letter case) or holds a backslash escape in
+# package.json, a tsconfig/jsconfig file or a wrangler config. The one exception is a package.json script
+# line that runs the policy tools (semgrep, sh scripts/..., node scripts/...); those lines name the rule
+# folder on purpose and map no module.
+rules:
+  - id: dy-no-policy-fixture-module-alias
+    message: >-
+      This config line names .policy-as-code/ (or holds an escape). A module alias, path mapping or entry
+      point that resolves into .policy-as-code/ pulls semgrep fixtures, which the policy scan skips on
+      purpose, into the bundle without a scan. Point it at a file under src/.
+    severity: ERROR
+    languages: [generic]
+    paths:
+      include:
+        - "/package.json"
+        - "/tsconfig*.json"
+        - "/jsconfig*.json"
+        - "/wrangler.toml"
+        - "/wrangler.json"
+        - "/wrangler.jsonc"
+        - "dy-no-policy-fixture-module-alias.json"
+    patterns:
+      - pattern-regex: (?i)[^\n]*(policy-as-code|\\)[^\n]*
+      # A whole line of the form `"name": "semgrep ...",` and nothing else. The [^"{}]* stops a second
+      # key or an object on the same line from hiding behind an allowed script.
+      - pattern-not-regex: '(?m)^\s*"[A-Za-z0-9:_-]+"\s*:\s*"(semgrep|sh scripts/|node scripts/)[^"{}\\]*",?\s*$'

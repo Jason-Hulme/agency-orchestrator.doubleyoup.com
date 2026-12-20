@@ -1,0 +1,26 @@
+{
+  "scripts": {
+    // ok: dy-no-policy-fixture-module-alias
+    "semgrep:test": "semgrep test .policy-as-code/.semgrep",
+    // ok: dy-no-policy-fixture-module-alias
+    "md-policies": "node scripts/md-policies.mjs .policy-as-code/.md-policies",
+    // ruleid: dy-no-policy-fixture-module-alias
+    "semgrep:x": "semgrep", "imports": { "#f": "./.policy-as-code/.semgrep/x.ts" },
+    // ruleid: dy-no-policy-fixture-module-alias
+    "build": "esbuild .policy-as-code/.semgrep/x.ts --outfile=src/x.js"
+  },
+  "imports": {
+    // ruleid: dy-no-policy-fixture-module-alias
+    "#fixture/*": "./.policy-as-code/.semgrep/*"
+  },
+  // ruleid: dy-no-policy-fixture-module-alias
+  "main": ".POLICY-AS-CODE/.semgrep/x.ts",
+  "compilerOptions": {
+    "paths": {
+      // ruleid: dy-no-policy-fixture-module-alias
+      "@f/*": ["\u002epolicy-as-code/.semgrep/*"],
+      // ok: dy-no-policy-fixture-module-alias
+      "@src/*": ["src/*"]
+    }
+  }
+}
