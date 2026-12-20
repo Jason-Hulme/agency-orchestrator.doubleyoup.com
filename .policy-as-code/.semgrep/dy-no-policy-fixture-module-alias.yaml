@@ -16,10 +16,20 @@
 #    backslash escape. The one exception is a package.json policy-tool script line: its key is a
 #    "semgrep:<name>" script name and its value runs `semgrep test` or `semgrep scan`. Those lines name
 #    the rule folder on purpose and map no module. See the comment on the exception for why it is narrow.
-#  - dy-tsconfig-extends-not-json-file: an "extends" whose value is not one plain string ending in .json
-#    on the same line. esbuild also tries a name with no extension, so "extends": "./config/paths" can load an
-#    extensionless file that the rule above never reads. An array or a multi-line value is refused too,
-#    because a line rule cannot read it.
+#  - dy-no-module-mapping-config: any quoted JSON key that maps or resolves module names (paths, baseUrl,
+#    extends, imports, exports, browser, workspaces), in any letter case. The rule above looks for the text
+#    policy-as-code, and a mapping can build that text from pieces: "@f/*": ["./.p*"] plus an import of
+#    "@f/olicy-as-code/..." names it nowhere. The repo uses none of these keys, so they are refused outright.
+#  - dy-no-wrangler-bundle-config (in its own file, dy-no-wrangler-bundle-config.yaml): the wrangler options
+#    that can map, copy or add a module.
+#  scripts/policy-gate.sh also fails on a symlink or a Yarn PnP manifest (.pnp.*) in the target, which can
+#  map a scanned path or a package name to a skipped fixture.
+#
+# WHAT IT DOES NOT COVER (accepted, Jason-Hulme/doubleyoup#772). A nosemgrep comment, an npm dependency
+# (node_modules/ is not scanned), a package.json script or a scripts/ file that builds or copies code at
+# deploy time, and a file type that no rule reads. Each of these shows in the diff, and each works without
+# any fixture, so the fixtures add no new way around the scan. Jason-Hulme/doubleyoup#1213 tracks a gate step
+# that checks the bundle itself.
 rules:
   - id: dy-no-policy-fixture-module-alias
     message: >-
@@ -49,11 +59,12 @@ rules:
       #  - The whole line must be that one key and value, so a second key cannot hide behind it.
       - pattern-not-regex: '(?m)^[ \t]*"semgrep:[A-Za-z0-9_-]+"[ \t]*:[ \t]*"semgrep (test|scan) (?![^"\n]*\.\.)[^"{}\\&;|<>$`\n]*",?[ \t]*$'
 
-  - id: dy-tsconfig-extends-not-json-file
+  - id: dy-no-module-mapping-config
     message: >-
-      This "extends" is not one plain path that ends in .json on this line. The bundler loads the config
-      it names, and that config can map module names into .policy-as-code/. The policy scan reads config
-      files line by line and only by their .json/.jsonc/.json5/.toml name. Write one string that ends in .json.
+      This repo maps no module names. A tsconfig or package.json key that maps or resolves modules (paths,
+      baseUrl, extends, imports, exports, browser, workspaces) can build a path into .policy-as-code/ from
+      pieces, for example with a "*" wildcard, so the policy scan cannot check where it points. Import by a
+      plain relative path instead, or add a nosemgrep comment with a reason.
     severity: ERROR
     languages: [generic]
     paths:
@@ -62,5 +73,5 @@ rules:
         - "*.jsonc"
         - "*.json5"
     patterns:
-      - pattern-regex: (?i)"extends"\s*:[^\n]*
-      - pattern-not-regex: (?i)"extends"[ \t]*:[ \t]*"[^"\\\n]*\.json"
+      # No colon is required after the key: a comment can sit between the key and the colon in JSONC.
+      - pattern-regex: (?i)["'](paths|baseUrl|extends|imports|exports|browser|workspaces)["']

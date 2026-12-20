@@ -1,0 +1,26 @@
+# Jason-Hulme/doubleyoup#772: wrangler options that can pull a skipped fixture into the Worker bundle.
+#
+# .semgrepignore names each semgrep fixture under .policy-as-code/, so the scan skips them. A wrangler
+# option can map, copy or add a module without naming that folder: an [alias] table, a "tsconfig" whose
+# file no rule reads, a [build] command with a shell glob, [[rules]] / find_additional_modules / base_dir
+# that add modules by pattern, or no_bundle. The repo sets none of them, so each is refused outright.
+# Only the text before a "#" counts, so a comment line in wrangler.toml (one lists "Cache Rules") is not hit.
+#
+# The rule sits in its own file because `semgrep test` runs every rule of a file against that file's
+# fixture, whatever the rule's paths.include says; the JSON fixture of the alias rules would hit it.
+# See dy-no-policy-fixture-module-alias.yaml for the JSON side and for what the gate accepts as not covered.
+rules:
+  - id: dy-no-wrangler-bundle-config
+    message: >-
+      This repo sets no wrangler bundle or module-resolution option (alias, tsconfig, build, rules,
+      base_dir, find_additional_modules, no_bundle). Each one can pull a file from .policy-as-code/, which
+      the policy scan skips, into the Worker bundle. Remove it, or add a nosemgrep comment with a reason.
+    severity: ERROR
+    languages: [generic]
+    paths:
+      include:
+        - "*.toml"
+        - "wrangler.*"
+    patterns:
+      # Only the text before a "#" counts, so a comment line such as one that lists "Cache Rules" is not hit.
+      - pattern-regex: (?im)^[^#\n]*\b(alias|tsconfig|build|rules|base_dir|find_additional_modules|no_bundle)\b

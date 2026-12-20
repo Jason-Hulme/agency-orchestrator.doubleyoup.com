@@ -22,6 +22,7 @@ coverage/
 .policy-as-code/.semgrep/dy-derived-slot-name.ts
 .policy-as-code/.semgrep/dy-no-import-from-policy-fixtures.ts
 .policy-as-code/.semgrep/dy-no-policy-fixture-module-alias.json
+.policy-as-code/.semgrep/dy-no-wrangler-bundle-config.toml
 .policy-as-code/.semgrep/dy-github-actions.test.yaml
 .policy-as-code/.semgrep/dy-public-route-allowlist.ts
 .policy-as-code/.semgrep/dy-ssh-hostkey-check-off.sh

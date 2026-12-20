@@ -10,7 +10,7 @@
     "semgrep:up": "semgrep scan ../.policy-as-code/.semgrep",
     // ruleid: dy-no-policy-fixture-module-alias
     "semgrep:bare": "semgrep/../.policy-as-code/.semgrep",
-    // ruleid: dy-no-policy-fixture-module-alias
+    // ruleid: dy-no-policy-fixture-module-alias, dy-no-module-mapping-config
     "semgrep:x": "semgrep", "imports": { "#f": "./.policy-as-code/.semgrep/x.ts" },
     // ruleid: dy-no-policy-fixture-module-alias
     "build": "esbuild .policy-as-code/.semgrep/x.ts --outfile=src/x.js",
@@ -21,30 +21,50 @@
     // ruleid: dy-no-policy-fixture-module-alias
     "module": "node scripts/.policy-as-code/.semgrep/x.ts"
   },
+  // ruleid: dy-no-module-mapping-config
   "imports": {
     // ruleid: dy-no-policy-fixture-module-alias
     "#fixture/*": "./.policy-as-code/.semgrep/*"
   },
   // ruleid: dy-no-policy-fixture-module-alias
   "main": ".POLICY-AS-CODE/.semgrep/x.ts",
-  // ok: dy-tsconfig-extends-not-json-file
+  // ruleid: dy-no-module-mapping-config
   "extends": "./tsconfig.base.json",
-  // ok: dy-tsconfig-extends-not-json-file
+  // ruleid: dy-no-module-mapping-config
   "extends": "./tsconfig.base.json", "compilerOptions": {},
-  // ruleid: dy-tsconfig-extends-not-json-file
+  // ruleid: dy-no-module-mapping-config
   "extends": "./config/paths",
-  // ruleid: dy-tsconfig-extends-not-json-file
+  // ruleid: dy-no-module-mapping-config
   "extends": ["./a.json", "./b.json"],
-  // ruleid: dy-tsconfig-extends-not-json-file
+  // ruleid: dy-no-module-mapping-config
   "extends":
     "./config/split-line.json",
-  // ruleid: dy-tsconfig-extends-not-json-file, dy-no-policy-fixture-module-alias
+  // ruleid: dy-no-module-mapping-config, dy-no-policy-fixture-module-alias
   "extends": "./\u0063onfig/escaped.json",
+  // ruleid: dy-no-module-mapping-config
+  "workspaces": ["./.p*"],
+  // ruleid: dy-no-module-mapping-config
+  "exports": { "./x": "./.p*" },
+  // ruleid: dy-no-module-mapping-config
+  "browser": { "./src/x.ts": "./.p*" },
+  // ruleid: dy-no-module-mapping-config
+  "imports": { "#f/*": "./.p*" },
+  // ruleid: dy-no-module-mapping-config
+  "PATHS": { "@f/*": ["./.p*"] },
+  // ruleid: dy-no-module-mapping-config
+  'paths' /* a comment before the colon */ : { "@f/*": ["./.p*"] },
   "compilerOptions": {
-    // ruleid: dy-no-policy-fixture-module-alias
+    // ok: dy-no-module-mapping-config
+    "module": "es2022",
+    // ruleid: dy-no-module-mapping-config
+    "baseUrl": ".",
+    // ruleid: dy-no-module-mapping-config
+    "paths": { "@f/*": ["./.p*"] },
+    // ruleid: dy-no-policy-fixture-module-alias, dy-no-module-mapping-config
     "baseUrl": "semgrep/../.policy-as-code/.semgrep",
-    // ruleid: dy-no-policy-fixture-module-alias
+    // ruleid: dy-no-policy-fixture-module-alias, dy-no-module-mapping-config
     "baseUrl": "semgrep test /../../.policy-as-code/.semgrep",
+    // ruleid: dy-no-module-mapping-config
     "paths": {
       // ruleid: dy-no-policy-fixture-module-alias
       "semgrep:x": ["semgrep scan /../.policy-as-code/.semgrep/*"],
