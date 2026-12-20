@@ -147,6 +147,14 @@ sed 's|^  "compilerOptions": {$|  "extends": "./config/paths.json",\n  "compiler
   "$WORK_DIR/gate/tsconfig.json" > "$TARGET/tsconfig.json"
 run_case fail "a violation hidden in a skipped fixture still fails when a tsconfig extends a file that aliases the fixture"
 
+# A compiler setting whose value starts like a policy-tool script ("semgrep...") is not a script line:
+# baseUrl resolves the bare import below into the fixture folder.
+new_target
+printf 'export { selftestSlotPath } from "dy-derived-slot-name";\n' > "$TARGET/src/selftest-fixture-import.ts"
+sed 's|^  "compilerOptions": {$|  "compilerOptions": {\n    "baseUrl": "semgrep/../.policy-as-code/.semgrep",|' \
+  "$WORK_DIR/gate/tsconfig.json" > "$TARGET/tsconfig.json"
+run_case fail "a violation hidden in a skipped fixture still fails when a tsconfig baseUrl that starts with semgrep points at the fixture"
+
 new_target
 add_semgrep_violation
 add_conftest_violation

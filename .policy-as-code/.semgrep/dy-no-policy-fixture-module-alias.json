@@ -3,7 +3,13 @@
     // ok: dy-no-policy-fixture-module-alias
     "semgrep:test": "semgrep test .policy-as-code/.semgrep",
     // ok: dy-no-policy-fixture-module-alias
+    "semgrep:policy": "semgrep scan --config .policy-as-code/.semgrep --error --metrics=off",
+    // ruleid: dy-no-policy-fixture-module-alias
     "md-policies": "node scripts/md-policies.mjs .policy-as-code/.md-policies",
+    // ruleid: dy-no-policy-fixture-module-alias
+    "semgrep:up": "semgrep scan ../.policy-as-code/.semgrep",
+    // ruleid: dy-no-policy-fixture-module-alias
+    "semgrep:bare": "semgrep/../.policy-as-code/.semgrep",
     // ruleid: dy-no-policy-fixture-module-alias
     "semgrep:x": "semgrep", "imports": { "#f": "./.policy-as-code/.semgrep/x.ts" },
     // ruleid: dy-no-policy-fixture-module-alias
@@ -35,7 +41,13 @@
   // ruleid: dy-tsconfig-extends-not-json-file, dy-no-policy-fixture-module-alias
   "extends": "./\u0063onfig/escaped.json",
   "compilerOptions": {
+    // ruleid: dy-no-policy-fixture-module-alias
+    "baseUrl": "semgrep/../.policy-as-code/.semgrep",
+    // ruleid: dy-no-policy-fixture-module-alias
+    "baseUrl": "semgrep test /../../.policy-as-code/.semgrep",
     "paths": {
+      // ruleid: dy-no-policy-fixture-module-alias
+      "semgrep:x": ["semgrep scan /../.policy-as-code/.semgrep/*"],
       // ruleid: dy-no-policy-fixture-module-alias
       "@f/*": ["\u002epolicy-as-code/.semgrep/*"],
       // ok: dy-no-policy-fixture-module-alias
