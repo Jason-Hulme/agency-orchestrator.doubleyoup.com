@@ -4,7 +4,8 @@
 # option can map, copy or add a module without naming that folder: an [alias] table, a "tsconfig" whose
 # file no rule reads, a [build] command with a shell glob, [[rules]] / find_additional_modules / base_dir
 # that add modules by pattern, or no_bundle. The repo sets none of them, so each is refused outright.
-# Only the text before a "#" counts, so a comment line in wrangler.toml (one lists "Cache Rules") is not hit.
+# Only comment-only "#" lines are exempt, so the "Cache Rules" comment in wrangler.toml is not hit.
+# A "#" inside a quoted value or table name must not hide later settings in TOML, JSON or JSONC.
 #
 # The rule sits in its own file because `semgrep test` runs every rule of a file against that file's
 # fixture, whatever the rule's paths.include says; the JSON fixture of the alias rules would hit it.
@@ -22,5 +23,5 @@ rules:
         - "*.toml"
         - "wrangler.*"
     patterns:
-      # Only the text before a "#" counts, so a comment line such as one that lists "Cache Rules" is not hit.
-      - pattern-regex: (?im)^[^#\n]*\b(alias|tsconfig|build|rules|base_dir|find_additional_modules|no_bundle)\b
+      # Exempt only comment-only "#" lines; a "#" inside a value must not hide later settings.
+      - pattern-regex: (?im)^(?![ \t]*#)[^\r\n]*\b(alias|tsconfig|build|rules|base_dir|find_additional_modules|no_bundle)\b

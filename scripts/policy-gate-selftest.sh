@@ -173,6 +173,28 @@ sed 's|^  "compilerOptions": {$|  "compilerOptions": {\n    "paths": { "@selftes
   "$WORK_DIR/gate/tsconfig.json" > "$TARGET/tsconfig.json"
 run_case fail "a violation hidden in a skipped fixture still fails when a wildcard tsconfig path builds the fixture folder name"
 
+# A "#" in a JSON or JSONC value is not a comment. It must not hide a later tsconfig setting that
+# loads module mappings from a file whose extension the config rules do not read.
+new_target
+write_fixture_violation
+printf '{ "compilerOptions": { "baseUrl": ".", "paths": { "@selftest/*": ["./.p*"] } } }\n' \
+  > "$TARGET/selftest-paths.conf"
+printf 'export { selftestSlotPath } from "@selftest/olicy-as-code/.semgrep/dy-derived-slot-name";\n' > "$TARGET/src/selftest-fixture-import.ts"
+printf '\nimport "./selftest-fixture-import";\n' >> "$TARGET/src/index.ts"
+printf '{ "name": "selftest-worker", "main": "src/index.ts", "compatibility_date": "2026-12-01", "vars": { "SELFTEST_MARKER": "#" }, "tsconfig": "selftest-paths.conf" }\n' \
+  > "$TARGET/wrangler.json"
+run_case fail "a hash in a wrangler.json value does not hide a tsconfig that aliases a skipped fixture"
+
+new_target
+write_fixture_violation
+printf '{ "compilerOptions": { "baseUrl": ".", "paths": { "@selftest/*": ["./.p*"] } } }\n' \
+  > "$TARGET/selftest-paths.conf"
+printf 'export { selftestSlotPath } from "@selftest/olicy-as-code/.semgrep/dy-derived-slot-name";\n' > "$TARGET/src/selftest-fixture-import.ts"
+printf '\nimport "./selftest-fixture-import";\n' >> "$TARGET/src/index.ts"
+printf '{ "name": "selftest-worker", "main": "src/index.ts", "compatibility_date": "2026-12-01", "vars": { "SELFTEST_MARKER": "#" }, "tsconfig": "selftest-paths.conf" }\n' \
+  > "$TARGET/wrangler.jsonc"
+run_case fail "a hash in a wrangler.jsonc value does not hide a tsconfig that aliases a skipped fixture"
+
 # A directory symlink in src/ reaches the fixture folder by a path that never names it.
 new_target
 write_fixture_violation

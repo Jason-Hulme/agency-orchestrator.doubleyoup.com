@@ -8,6 +8,8 @@ main = "src/index.ts"
 # A comment line that names Cache Rules and a build is not a setting.
 # ok: dy-no-wrangler-bundle-config
 #       Zone:Cache Rules:Edit (cache-rule-upsert)
+# ok: dy-no-wrangler-bundle-config
+  # Cache Rules and build settings in an indented comment are not settings.
 
 # ruleid: dy-no-wrangler-bundle-config
 [alias]
@@ -15,6 +17,8 @@ main = "src/index.ts"
 alias = { "x" = "./y" }
 # ruleid: dy-no-wrangler-bundle-config
 [env.prod.alias]
+# ruleid: dy-no-wrangler-bundle-config
+[env."preview#".alias]
 # ruleid: dy-no-wrangler-bundle-config
 tsconfig = "config/paths.conf"
 # ruleid: dy-no-wrangler-bundle-config
