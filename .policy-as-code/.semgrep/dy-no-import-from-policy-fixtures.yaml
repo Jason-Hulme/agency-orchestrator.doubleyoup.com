@@ -11,6 +11,8 @@
 #    extensions, so the file behind the import is never read). It runs on every scanned file, not only
 #    src/: a file in test/ or lib/ that src/ imports is in the bundle too. The fixtures themselves are
 #    in .semgrepignore, so their deliberate imports are not reported by the scan.
+#  - dy-no-policy-fixture-path-in-source: the same paths, read from the raw text, for statements that
+#    semgrep's parser cannot read (see the rule).
 #  - dy-no-computed-module-path: a dynamic import() or require() whose path is not one string literal.
 #    esbuild bundles `import("../.policy" + "-as-code/x")`, and no regex can read a computed path. The
 #    repo had no such call on the day the rule landed.
@@ -52,3 +54,30 @@ rules:
           - pattern: require($PATH, ...)
       - pattern-not: import("...", ...)
       - pattern-not: require("...", ...)
+
+  # A backstop on the raw text. semgrep 1.183 cannot parse some valid forms, for example
+  # `export * from "..." with { type: "json" }`: it reports a partial parse, skips the statement, and the
+  # scan still exits 0, while esbuild bundles the file. This rule reads the text after `from`, `import`
+  # or `require`, so a statement the parser skipped is still caught. Each form the AST rule matches is
+  # matched here too, so the fixture names both rules on those lines.
+  - id: dy-no-policy-fixture-path-in-source
+    message: >-
+      This module path names .policy-as-code/, holds an escape sequence, or ends in .mts/.cts. The files
+      under .policy-as-code/ are semgrep fixtures that the policy scan skips on purpose, and semgrep does
+      not scan .mts/.cts files, so code imported this way reaches the bundle without a scan. Move the code
+      into src/ as a .ts file and import it by a plain path.
+    severity: ERROR
+    languages: [generic]
+    paths:
+      include:
+        - "*.ts"
+        - "*.tsx"
+        - "*.js"
+        - "*.jsx"
+        - "*.mjs"
+        - "*.cjs"
+        - "*.mts"
+        - "*.cts"
+    # `from` takes the string directly (so Buffer.from("...") is not a module path); import and require
+    # may take a parenthesis. A member call such as x.require(...) is not a module load.
+    pattern-regex: (?i)(?<![\w$.])(from\s*|(import|require)\s*\(?\s*)["'`][^"'`\n]*(policy-as-code|\\|\.[cm]ts["'`])

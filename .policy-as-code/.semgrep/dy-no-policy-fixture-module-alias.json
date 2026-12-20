@@ -7,7 +7,13 @@
     // ruleid: dy-no-policy-fixture-module-alias
     "semgrep:x": "semgrep", "imports": { "#f": "./.policy-as-code/.semgrep/x.ts" },
     // ruleid: dy-no-policy-fixture-module-alias
-    "build": "esbuild .policy-as-code/.semgrep/x.ts --outfile=src/x.js"
+    "build": "esbuild .policy-as-code/.semgrep/x.ts --outfile=src/x.js",
+    // ruleid: dy-no-policy-fixture-module-alias
+    "semgrep:chain": "semgrep && esbuild .policy-as-code/.semgrep/x.ts --outfile=src/x.js",
+    // ruleid: dy-no-policy-fixture-module-alias
+    "semgrep:pipe": "semgrep test .policy-as-code/.semgrep | sh",
+    // ruleid: dy-no-policy-fixture-module-alias
+    "module": "node scripts/.policy-as-code/.semgrep/x.ts"
   },
   "imports": {
     // ruleid: dy-no-policy-fixture-module-alias
@@ -15,6 +21,19 @@
   },
   // ruleid: dy-no-policy-fixture-module-alias
   "main": ".POLICY-AS-CODE/.semgrep/x.ts",
+  // ok: dy-tsconfig-extends-not-json-file
+  "extends": "./tsconfig.base.json",
+  // ok: dy-tsconfig-extends-not-json-file
+  "extends": "./tsconfig.base.json", "compilerOptions": {},
+  // ruleid: dy-tsconfig-extends-not-json-file
+  "extends": "./config/paths",
+  // ruleid: dy-tsconfig-extends-not-json-file
+  "extends": ["./a.json", "./b.json"],
+  // ruleid: dy-tsconfig-extends-not-json-file
+  "extends":
+    "./config/split-line.json",
+  // ruleid: dy-tsconfig-extends-not-json-file, dy-no-policy-fixture-module-alias
+  "extends": "./\u0063onfig/escaped.json",
   "compilerOptions": {
     "paths": {
       // ruleid: dy-no-policy-fixture-module-alias

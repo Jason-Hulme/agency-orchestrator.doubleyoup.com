@@ -130,6 +130,23 @@ sed 's|^  "main": "src/index.ts",$|  "main": "src/index.ts",\n  "imports": { "#s
   "$WORK_DIR/gate/package.json" > "$TARGET/package.json"
 run_case fail "a violation hidden in a skipped fixture still fails when package.json aliases the fixture"
 
+# esbuild reads the nearest tsconfig.json of each importing file, so a nested one maps modules too.
+new_target
+printf 'export { selftestSlotPath } from "@selftest-fixture/dy-derived-slot-name";\n' > "$TARGET/src/selftest-fixture-import.ts"
+printf '{ "extends": "../tsconfig.json", "compilerOptions": { "paths": { "@selftest-fixture/*": ["../.policy-as-code/.semgrep/*"] } } }\n' \
+  > "$TARGET/src/tsconfig.json"
+run_case fail "a violation hidden in a skipped fixture still fails when a nested tsconfig.json aliases the fixture"
+
+# A tsconfig "extends" can name a JSON file anywhere in the tree, which holds the mapping.
+new_target
+printf 'export { selftestSlotPath } from "@selftest-fixture/dy-derived-slot-name";\n' > "$TARGET/src/selftest-fixture-import.ts"
+mkdir -p "$TARGET/config"
+printf '{ "compilerOptions": { "paths": { "@selftest-fixture/*": ["../.policy-as-code/.semgrep/*"] } } }\n' \
+  > "$TARGET/config/paths.json"
+sed 's|^  "compilerOptions": {$|  "extends": "./config/paths.json",\n  "compilerOptions": {|' \
+  "$WORK_DIR/gate/tsconfig.json" > "$TARGET/tsconfig.json"
+run_case fail "a violation hidden in a skipped fixture still fails when a tsconfig extends a file that aliases the fixture"
+
 new_target
 add_semgrep_violation
 add_conftest_violation

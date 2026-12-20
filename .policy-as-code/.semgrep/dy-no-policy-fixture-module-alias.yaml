@@ -6,10 +6,20 @@
 # "imports"/"browser"/"main". Then `import x from "#fixture"` in src/ looks clean, and the bundler pulls
 # the unscanned file into the Worker.
 #
-# WHAT IT MATCHES. Any line that names policy-as-code (any letter case) or holds a backslash escape in
-# package.json, a tsconfig/jsconfig file or a wrangler config. The one exception is a package.json script
-# line that runs the policy tools (semgrep, sh scripts/..., node scripts/...); those lines name the rule
-# folder on purpose and map no module.
+# WHERE IT LOOKS. Every JSON, JSONC, JSON5 and TOML file at any depth, plus wrangler.* configs. esbuild
+# (which wrangler uses) reads the NEAREST tsconfig.json and package.json of each importing file, so a
+# src/tsconfig.json or src/lib/package.json maps modules as well as the root one does. A tsconfig
+# "extends" can name any JSON file, so the mapping can also live in a file such as config/paths.json.
+#
+# WHAT IT MATCHES.
+#  - dy-no-policy-fixture-module-alias: any line that names policy-as-code (any letter case) or holds a
+#    backslash escape. The one exception is a package.json script line that runs the policy tools
+#    (semgrep, sh scripts/..., node scripts/...) with no shell operator; those lines name the rule folder
+#    on purpose and map no module.
+#  - dy-tsconfig-extends-not-json-file: an "extends" whose value is not one plain string ending in .json
+#    on the same line. esbuild also tries a name with no extension, so "extends": "./config/paths" can load an
+#    extensionless file that the rule above never reads. An array or a multi-line value is refused too,
+#    because a line rule cannot read it.
 rules:
   - id: dy-no-policy-fixture-module-alias
     message: >-
@@ -20,15 +30,32 @@ rules:
     languages: [generic]
     paths:
       include:
-        - "/package.json"
-        - "/tsconfig*.json"
-        - "/jsconfig*.json"
-        - "/wrangler.toml"
-        - "/wrangler.json"
-        - "/wrangler.jsonc"
-        - "dy-no-policy-fixture-module-alias.json"
+        - "*.json"
+        - "*.jsonc"
+        - "*.json5"
+        - "*.toml"
+        - "wrangler.*"
     patterns:
       - pattern-regex: (?i)[^\n]*(policy-as-code|\\)[^\n]*
-      # A whole line of the form `"name": "semgrep ...",` and nothing else. The [^"{}]* stops a second
-      # key or an object on the same line from hiding behind an allowed script.
-      - pattern-not-regex: '(?m)^\s*"[A-Za-z0-9:_-]+"\s*:\s*"(semgrep|sh scripts/|node scripts/)[^"{}\\]*",?\s*$'
+      # A whole line of the form `"name": "semgrep ...",` and nothing else. The [^"{}]* part stops a second
+      # key or an object on the same line from hiding behind an allowed script. A shell operator
+      # (& ; | < > $ `) is refused, so "semgrep && esbuild .policy-as-code/x.ts --outfile=..." is not a
+      # policy-tool line. A module key (main, module, browser, exports, imports, types, extends) is never
+      # a script line, whatever its value.
+      - pattern-not-regex: '(?m)^\s*"(?!(main|module|browser|exports|imports|types|typings|extends)")[A-Za-z0-9:_-]+"\s*:\s*"(semgrep|sh scripts/|node scripts/)[^"{}\\&;|<>$`]*",?\s*$'
+
+  - id: dy-tsconfig-extends-not-json-file
+    message: >-
+      This "extends" is not one plain path that ends in .json on this line. The bundler loads the config
+      it names, and that config can map module names into .policy-as-code/. The policy scan reads config
+      files line by line and only by their .json/.jsonc/.json5/.toml name. Write one string that ends in .json.
+    severity: ERROR
+    languages: [generic]
+    paths:
+      include:
+        - "*.json"
+        - "*.jsonc"
+        - "*.json5"
+    patterns:
+      - pattern-regex: (?i)"extends"\s*:[^\n]*
+      - pattern-not-regex: (?i)"extends"[ \t]*:[ \t]*"[^"\\\n]*\.json"
