@@ -45,9 +45,8 @@ rules:
       Google runs as root on every boot — a decision, not a one-line edit (planning/47 §1).
       Change the Worker's METADATA_PLACEHOLDER_NAMES and the orchestrator's
       GCP_METADATA_PLACEHOLDERS together, and say why.
-    # WARNING, not ERROR, per the planning/45 rollout convention: a new rule lands reporting,
-    # not gating, so CI is not red on day one. The CI gate is on the rule TESTS passing; the
-    # full scan is reported under continue-on-error.
+    # Severity is a label only: scripts/policy-gate.sh runs semgrep scan --error, which exits 1
+    # on a WARNING finding too, so a WARNING blocks the policy gate like an ERROR does.
     severity: WARNING
     languages: [typescript]
     paths:
