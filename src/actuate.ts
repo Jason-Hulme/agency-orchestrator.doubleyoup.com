@@ -610,8 +610,18 @@ export type GcpInstanceRestartResult =
 // confirm the whole desired set landed without the Worker re-reading the file.
 // agency-orchestrator#22: `generation` = the gateway wrote THIS push (its echo, checked against the job);
 // `superseded: true` = a newer set was in place and nothing was written. Exactly one of the two is set.
+// doubleyoup#726: an applied push (`generation`) also carries `transportRevocationsEnforced: true`, the
+// gateway's evidence that SSH transports opened with a removed key are closed. A superseded result never does.
 export type ProvisionSshKeysResult =
-  | { ok: true; op: "provision-ssh-keys"; slug: string; count: number; generation?: number; superseded?: true }
+  | {
+      ok: true;
+      op: "provision-ssh-keys";
+      slug: string;
+      count: number;
+      generation?: number;
+      transportRevocationsEnforced?: true;
+      superseded?: true;
+    }
   | { ok: false; op: "provision-ssh-keys"; slug: string; detail: string };
 
 // planning/49 Phase 1 — READ one VM's in-VPC PRIVATE IPv4 (and, planning/47, the non-secret facts of
@@ -5555,6 +5565,13 @@ export async function actuateWpCli(params: WpCliParams, env: Env): Promise<WpCli
 // echo equal to this push's number and a count equal to the set it sent, or for `superseded`, which
 // app reads as "not confirmed". A reply without an echo (a gateway older than the fence), a different
 // echo, or an answer that has both is ok:false: it never reads as a confirmed revocation.
+//
+// TRANSPORT ENFORCEMENT (doubleyoup#726). Deleting a key from the file does not end an SSH connection
+// that is already open with it. The gateway closes those transports before it answers, and it says so
+// with `transportRevocationsEnforced: true`. An applied answer is confirmed only with that literal
+// `true`: an exact generation echo alone is publication, not enforcement. A gateway that predates
+// the field therefore cannot confirm a revocation. A `superseded` answer carries no such field, and one
+// that has it is contradictory, so it is ok:false.
 
 // A small reply is expected (a status object); cap the buffered body so a misconfigured endpoint
 // can never make the Worker OOM (same reasoning as WP_CLI_RESPONSE_MAX_BYTES).
@@ -5574,6 +5591,7 @@ interface GatewaySshKeysReply {
   slug?: unknown;
   count?: unknown;
   generation?: unknown;
+  transportRevocationsEnforced?: unknown;
   superseded?: unknown;
   error?: unknown;
 }
@@ -5602,6 +5620,10 @@ function provisionSshKeysOutcome(params: ProvisionSshKeysParams, reply: GatewayS
       // The gateway never sends both: an answer that does is not one this actuator understands.
       return provisionSshKeysFailure(slug, "the gateway answered both superseded and a generation, which is not a valid confirmation.");
     }
+    if (reply.transportRevocationsEnforced !== undefined) {
+      // Nothing was written, so there is nothing for the gateway to have enforced.
+      return provisionSshKeysFailure(slug, "the gateway answered both superseded and a transport enforcement field, which is not a valid confirmation.");
+    }
     // A newer set is already in place and nothing was written. Passed through as it is: app counts it
     // as NOT confirmed, because the newer write may have failed half-way.
     return { ok: true, op: "provision-ssh-keys", slug, count, superseded: true };
@@ -5625,7 +5647,26 @@ function provisionSshKeysOutcome(params: ProvisionSshKeysParams, reply: GatewayS
       `the gateway confirmed push ${params.generation} with ${count} key lines, but the declared set has ${params.authorizedKeys.length}.`,
     );
   }
-  return { ok: true, op: "provision-ssh-keys", slug, count, generation: params.generation };
+  if (reply.transportRevocationsEnforced === undefined) {
+    return provisionSshKeysFailure(
+      slug,
+      `the gateway wrote push ${params.generation} but did not confirm that open SSH transports of removed keys are closed (no transportRevocationsEnforced; its cell-agent may predate transport enforcement), so push ${params.generation} is not confirmed.`,
+    );
+  }
+  if (reply.transportRevocationsEnforced === false) {
+    return provisionSshKeysFailure(
+      slug,
+      `the gateway wrote push ${params.generation} but reported that open SSH transports of removed keys are not confirmed closed (transportRevocationsEnforced is false), so push ${params.generation} is not confirmed.`,
+    );
+  }
+  if (reply.transportRevocationsEnforced !== true) {
+    // The value is not echoed: it comes from the network and could be any size.
+    return provisionSshKeysFailure(
+      slug,
+      `the gateway answered an invalid transportRevocationsEnforced value (not a boolean), so push ${params.generation} is not confirmed.`,
+    );
+  }
+  return { ok: true, op: "provision-ssh-keys", slug, count, generation: params.generation, transportRevocationsEnforced: true };
 }
 
 /**
@@ -5650,8 +5691,8 @@ export async function actuateProvisionSshKeys(
 
   // The exact request shape the gateway cell-agent's /provision-ssh-keys endpoint accepts
   // (infra/cell-agent/agent.php): POST, Authorization: Bearer <token>, JSON body { slug,
-  // authorizedKeys, generation[, uid] }. It answers HTTP 200 { ok, slug, count, generation |
-  // superseded } on success and a non-2xx on failure.
+  // authorizedKeys, generation[, uid] }. It answers HTTP 200 { ok, slug, count, generation +
+  // transportRevocationsEnforced | superseded } on success and a non-2xx on failure.
   const requestBody: { slug: string; authorizedKeys: string[]; generation: number; uid?: number } = {
     slug: params.slug,
     authorizedKeys: params.authorizedKeys,
