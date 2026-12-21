@@ -48,7 +48,7 @@ const dispatchParamsSource: string = rawDispatchParamsSource as string;
 const TWIN_BLOCK_START_MARKER = "// ── hub#58: syd through its Worker";
 const TWIN_BLOCK_END_MARKER = "\n// ── planning/49: the agency-side ephemeral-compute ops";
 // The app's src/server/services/agency-dispatch-params-hub58.test.ts pins the SAME value.
-const TWIN_BLOCK_SHA256 = "9e9c0b9873876c81166b82b6af192316c282a9583b2479a2b70510ad34ee4dcd";
+const TWIN_BLOCK_SHA256 = "cbd941b473f2e2df0702c47c2c9355112b2538313787019be58a79d0a6da240f";
 
 const TUNNEL_ID = "025cb230-c588-43f3-ad76-cce2869aefdd";
 const CF_ACCOUNT_ID = "acct-cf-1";
@@ -126,8 +126,10 @@ describe("gcp-disk-snapshot-create params (twin of the app's rules)", () => {
     }
   });
 
-  it("refuses the control-plane VM and any VM that is not a cell node", () => {
-    for (const instance of ["dy-cp-1", "dy-cp-syd-1", "gke-node-1", "dy-web", "dy-web-syd", "dy-web-syd-1-extra-", "DY-WEB-SYD-1", "dy-db-syd-1"]) {
+  it("refuses the platform control-plane VM and any VM that is not a cell node", () => {
+    // "dy-cp-1" is the legacy platform VM name: kept as a negative case until move-plan Part D (the old VM's
+    // deletion). "aireply-platform-1" is its replacement after the hub#1218 move; neither is a cell node.
+    for (const instance of ["aireply-platform-1", "dy-cp-1", "dy-cp-syd-1", "gke-node-1", "dy-web", "dy-web-syd", "dy-web-syd-1-extra-", "DY-WEB-SYD-1", "dy-db-syd-1"]) {
       expect(errorText(validateGcpDiskSnapshotCreateParams({ ...good, instance }))).toMatch(/^instance must be a cell node VM name/);
     }
   });
@@ -699,8 +701,10 @@ describe("gcp-instance-remove-service-account params (twin of the app's rules)",
     }
   });
 
-  it("refuses the control-plane VM, any non-node name, and malformed fields", () => {
-    for (const name of ["dy-cp-1", "gitea", "dy-web-syd", "DY-WEB-SYD-1", ""]) {
+  it("refuses the platform control-plane VM, any non-node name, and malformed fields", () => {
+    // "dy-cp-1" is the legacy platform VM name: kept as a negative case until move-plan Part D (the old VM's
+    // deletion). "aireply-platform-1" is its replacement after the hub#1218 move; neither is a cell node.
+    for (const name of ["aireply-platform-1", "dy-cp-1", "gitea", "dy-web-syd", "DY-WEB-SYD-1", ""]) {
       expect(errorText(validateGcpInstanceRemoveServiceAccountParams({ ...good, name }))).toMatch(/^name must be a cell node VM name/);
     }
     expect(validateGcpInstanceRemoveServiceAccountParams({ ...good, project: "Bad" }).ok).toBe(false);
