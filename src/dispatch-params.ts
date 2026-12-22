@@ -2489,7 +2489,7 @@ export function validateCfTunnelCreateParams(raw: unknown): ParamsVerdict<CfTunn
 // node's cell-agent at http://<web-internal-dns>:9440. Actuated with the same CF_DNS_API_TOKEN /
 // tunnel scope. Two params, plus one optional:
 //   1. `tunnelId` — the cfd_tunnel id from cf-tunnel-create (a 32-char hex id; a URL path segment).
-//   2. `ingress` — 1..20 { hostname, service } rules. The tunnel is per-cell (dedicated), so the
+//   2. `ingress` — 1 or more { hostname, service } rules, see CF_TUNNEL_INGRESS_SANITY_MAX. The tunnel is per-cell (dedicated), so the
 //      actuator writes the FULL config (a PUT) and appends the mandatory catch-all rule itself, so a
 //      caller can neither omit it nor smuggle a second catch-all.
 //   3. `catchAllService` (OPTIONAL) — what the appended catch-all points at: an http(s) origin URL
@@ -2534,7 +2534,11 @@ const CF_TUNNEL_SERVICE_RE = /^https?:\/\/[a-z0-9](?:[a-z0-9.-]{0,253})(?::([0-9
 const CF_TUNNEL_HTTP_STATUS_SERVICE_RE = /^http_status:[0-9]{3}$/;
 const CF_TUNNEL_CATCH_ALL_REASON =
   "catchAllService, when present, must be http_status:<3 digits> or an http(s) origin URL (scheme + host + optional port, no path)";
-const CF_TUNNEL_INGRESS_MAX = 20;
+// app#253 / doubleyoup#451: NOT a rule budget. Site traffic goes through the cell's site router on the
+// gateway (app#232), so the tunnel carries only the node agent rules and the catch-all. This is only an
+// input-size bound against a runaway request, the same bound as cf-tunnel-get's reader
+// (TUNNEL_RULES_MAX in actuate-hub58.ts). TWIN of app's validateCfTunnelConfigParams: keep it identical.
+const CF_TUNNEL_INGRESS_SANITY_MAX = 1000;
 const TCP_PORT_MAX = 65_535;
 
 export function validateCfTunnelConfigParams(raw: unknown): ParamsVerdict<CfTunnelConfigParams> {
@@ -2546,8 +2550,8 @@ export function validateCfTunnelConfigParams(raw: unknown): ParamsVerdict<CfTunn
   if (typeof tunnelId !== "string" || !CF_TUNNEL_ID_RE.test(tunnelId)) {
     return { ok: false, reason: "tunnelId must be a lowercase-hex Cloudflare tunnel id (a 36-char UUID, or 32 hex chars)" };
   }
-  if (!Array.isArray(ingress) || ingress.length < 1 || ingress.length > CF_TUNNEL_INGRESS_MAX) {
-    return { ok: false, reason: `ingress must be an array of 1-${CF_TUNNEL_INGRESS_MAX} { hostname, service } rules` };
+  if (!Array.isArray(ingress) || ingress.length < 1 || ingress.length > CF_TUNNEL_INGRESS_SANITY_MAX) {
+    return { ok: false, reason: `ingress must be an array of 1-${CF_TUNNEL_INGRESS_SANITY_MAX} { hostname, service } rules` };
   }
   // Build a FRESH array of only the validated { hostname, service } — never the caller's objects — so
   // an extra key on a rule can never ride along into the tunnel config the actuator writes.
