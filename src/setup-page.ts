@@ -282,8 +282,12 @@ export function renderSetupPage(env: Env, visitorIp: string | null = null): stri
 
     <h2>Lock this Worker to your admin IPs</h2>
     <p class="lead">
-      This Worker answers only the AiReply Hosting platform, your cell servers and the
-      IPs on your admin list. Setup cannot complete until the
+      This Worker checks each caller against the AiReply Hosting platform, your cell
+      servers and the IPs on your admin list. With <code>IP_LOCK_MODE</code> set to
+      <code>log</code> (the default), a caller outside that list is only logged and
+      still gets through. With <code>IP_LOCK_MODE</code> set to <code>enforce</code>,
+      a caller outside that list is refused. <code>/validate</code> requires the
+      admin list in both modes. Setup cannot complete until the
       <code>ALLOWED_ADMIN_IPS</code> Worker secret is set. Your IP right now is
       filled in below; add more IPs or CIDR ranges with commas between them. To
       change the list later, edit the secret in your Cloudflare dashboard.
