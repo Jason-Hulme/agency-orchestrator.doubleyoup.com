@@ -391,8 +391,15 @@ export type MediaSiteCredentialInstallResult =
       workerUrl: string;
       /** The constants the file node wrote. Names only: the token value never leaves the agency side. */
       constants: readonly string[];
+      /**
+       * sha256 of the wp-config-real.php the file node wrote (infra#35), 64 lowercase hex. The orchestrator passes it as
+       * expectSha256 to the web node's /revalidate-platform. Absent when an older file node does not report it.
+       */
+      configSha256?: string;
     }
   | { ok: false; op: "media-site-credential-install"; slug: string; bucket: string; detail: string };
+
+const CONFIG_SHA256_PATTERN = /^[a-f0-9]{64}$/;
 
 /** The wp-config constants of Worker mode (agreed with infra: update-r2-config.sh, 43b21b6). */
 export const MEDIA_WORKER_MODE_CONSTANTS = ["DOUBLEYOUP_MEDIA_WORKER_URL", "DOUBLEYOUP_MEDIA_SITE_TOKEN"] as const;
@@ -472,7 +479,7 @@ export async function actuateMediaSiteCredentialInstall(
   if (!read.ok) {
     return failure(read.detail);
   }
-  let body: { ok?: unknown; error?: unknown; stderr?: unknown } | null = null;
+  let body: { ok?: unknown; error?: unknown; stderr?: unknown; configSha256?: unknown } | null = null;
   try {
     body = JSON.parse(read.text);
   } catch {
@@ -490,7 +497,7 @@ export async function actuateMediaSiteCredentialInstall(
     }
     return failure(`the file-node cell-agent refused /update-r2-config (HTTP ${response.status})${reason}${stderr}`);
   }
-  return {
+  const result: MediaSiteCredentialInstallResult = {
     ok: true,
     op: "media-site-credential-install",
     slug: params.slug,
@@ -498,6 +505,16 @@ export async function actuateMediaSiteCredentialInstall(
     workerUrl: params.workerUrl,
     constants: MEDIA_WORKER_MODE_CONSTANTS,
   };
+  // An older file node sends no configSha256: that stays a success without the field.
+  if (body.configSha256 === undefined) {
+    return result;
+  }
+  // A present but malformed hash is a failure, not a success the caller cannot check. The detail never echoes the value.
+  if (typeof body.configSha256 !== "string" || !CONFIG_SHA256_PATTERN.test(body.configSha256)) {
+    return failure("the file-node cell-agent answered /update-r2-config with a configSha256 that is not 64 lowercase hex characters.");
+  }
+  result.configSha256 = body.configSha256;
+  return result;
 }
 
 // ── media-site-key-revoke ─────────────────────────────────────────────────────────────────────────────
