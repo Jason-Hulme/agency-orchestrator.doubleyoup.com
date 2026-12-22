@@ -41,9 +41,8 @@ rules:
       Direction-B says the platform never holds. Change the Worker's
       PLACEHOLDER_VALUES_SAFE_TO_ECHO and the orchestrator's GCP_PLACEHOLDER_VALUES_SAFE_TO_ECHO
       together, and say why (hub#64).
-    # WARNING, not ERROR, per the planning/45 rollout convention: a new rule lands reporting,
-    # not gating, so CI is not red on day one. The CI gate is on the rule TESTS passing; the
-    # full scan is reported under continue-on-error.
+    # Severity is a label only: scripts/policy-gate.sh runs semgrep scan --error, which exits 1
+    # on a WARNING finding too, so a WARNING blocks the policy gate like an ERROR does.
     severity: WARNING
     languages: [typescript]
     paths:
