@@ -1275,6 +1275,7 @@ describe("per-op params validation (Worker side — twin of the app's rules)", (
     expect(Object.keys(DISPATCH_OP_REGISTRY).sort()).toEqual([
       "agent-cli-event-key-install",
       "agent-cli-remove",
+      "backup-bucket-lock",
       "cache-purge",
       "cache-rule-upsert",
       "cf-graphql-read",
