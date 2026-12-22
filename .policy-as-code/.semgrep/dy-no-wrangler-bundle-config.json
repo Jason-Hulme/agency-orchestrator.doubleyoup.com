@@ -1,0 +1,23 @@
+// Fixture for dy-no-wrangler-bundle-config (Jason-Hulme/doubleyoup#772).
+// A hash inside a value is data in JSON and JSONC, not a comment delimiter.
+// ruleid: dy-no-wrangler-bundle-config
+{ "vars": { "SELFTEST_MARKER": "#" }, "alias": { "example": "./src/example.ts" } }
+// ruleid: dy-no-wrangler-bundle-config
+{ "vars": { "SELFTEST_MARKER": "#" }, "tsconfig": "config/paths.conf" }
+// ruleid: dy-no-wrangler-bundle-config
+{ "vars": { "SELFTEST_MARKER": "#" }, "build": { "command": "npm run compile" } }
+// ruleid: dy-no-wrangler-bundle-config
+{ "vars": { "SELFTEST_MARKER": "#" }, "rules": [{ "type": "Text", "globs": ["**/*.txt"] }] }
+// ruleid: dy-no-wrangler-bundle-config
+{ "vars": { "SELFTEST_MARKER": "#" }, "base_dir": "." }
+// ruleid: dy-no-wrangler-bundle-config
+{ "vars": { "SELFTEST_MARKER": "#" }, "find_additional_modules": true }
+// ruleid: dy-no-wrangler-bundle-config
+{ "vars": { "SELFTEST_MARKER": "#" }, "no_bundle": true }
+// ok: dy-no-wrangler-bundle-config
+{ "vars": { "SELFTEST_MARKER": "#" }, "main": "src/index.ts" }
+{ "vars": { "SELFTEST_MARKER": "#" }, /*
+// ruleid: dy-no-wrangler-bundle-config
+# */ "tsconfig": "config/paths.conf" }
+// ok: dy-no-wrangler-bundle-config
+{ "vars": { "SELFTEST_NOTE": "Zone:Cache Rules:Edit" }, "main": "src/index.ts" }

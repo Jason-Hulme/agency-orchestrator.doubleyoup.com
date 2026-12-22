@@ -44,6 +44,15 @@ export function selftestSlotPath(slug: string): string {
 EOF
 }
 
+# The same violation, put into a fixture that .semgrepignore skips (Jason-Hulme/doubleyoup#772).
+write_fixture_violation() {
+  cat > "$TARGET/.policy-as-code/.semgrep/dy-derived-slot-name.ts" <<'EOF'
+export function selftestSlotPath(slug: string): string {
+  return `/srv/dy-storage/platform/${slug}-staging`;
+}
+EOF
+}
+
 # A workflow job that can mint a cloud credential and runs an action by a movable tag: conftest denies it.
 add_conftest_violation() {
   cat > "$TARGET/.github/workflows/selftest-violation.yml" <<'EOF'
@@ -112,6 +121,87 @@ printf 'src/selftest-violation.ts\n' >> "$TARGET/.gitignore"
 # Written after the commit: an untracked file that the target's .gitignore names.
 add_semgrep_violation
 run_case fail "a semgrep violation still fails when the target's .gitignore names the file"
+
+# Jason-Hulme/doubleyoup#772: the scan skips the fixtures that .semgrepignore names, so a violation put into
+# one of them and pulled into the bundle from src/ must still fail the gate.
+new_target
+write_fixture_violation
+printf 'export { selftestSlotPath } from "../.policy-as-code/.semgrep/dy-derived-slot-name";\n' > "$TARGET/src/selftest-fixture-import.ts"
+run_case fail "a violation hidden in a skipped fixture still fails when src/ imports the fixture"
+
+new_target
+write_fixture_violation
+printf 'export { selftestSlotPath } from "#selftest-fixture";\n' > "$TARGET/src/selftest-fixture-import.ts"
+sed 's|^  "main": "src/index.ts",$|  "main": "src/index.ts",\n  "imports": { "#selftest-fixture": "./.policy-as-code/.semgrep/dy-derived-slot-name.ts" },|' \
+  "$WORK_DIR/gate/package.json" > "$TARGET/package.json"
+run_case fail "a violation hidden in a skipped fixture still fails when package.json aliases the fixture"
+
+# esbuild reads the nearest tsconfig.json of each importing file, so a nested one maps modules too.
+new_target
+write_fixture_violation
+printf 'export { selftestSlotPath } from "@selftest-fixture/dy-derived-slot-name";\n' > "$TARGET/src/selftest-fixture-import.ts"
+printf '{ "extends": "../tsconfig.json", "compilerOptions": { "paths": { "@selftest-fixture/*": ["../.policy-as-code/.semgrep/*"] } } }\n' \
+  > "$TARGET/src/tsconfig.json"
+run_case fail "a violation hidden in a skipped fixture still fails when a nested tsconfig.json aliases the fixture"
+
+# A tsconfig "extends" can name a JSON file anywhere in the tree, which holds the mapping.
+new_target
+write_fixture_violation
+printf 'export { selftestSlotPath } from "@selftest-fixture/dy-derived-slot-name";\n' > "$TARGET/src/selftest-fixture-import.ts"
+mkdir -p "$TARGET/config"
+printf '{ "compilerOptions": { "paths": { "@selftest-fixture/*": ["../.policy-as-code/.semgrep/*"] } } }\n' \
+  > "$TARGET/config/paths.json"
+sed 's|^  "compilerOptions": {$|  "extends": "./config/paths.json",\n  "compilerOptions": {|' \
+  "$WORK_DIR/gate/tsconfig.json" > "$TARGET/tsconfig.json"
+run_case fail "a violation hidden in a skipped fixture still fails when a tsconfig extends a file that aliases the fixture"
+
+# A compiler setting whose value starts like a policy-tool script ("semgrep...") is not a script line:
+# baseUrl resolves the bare import below into the fixture folder.
+new_target
+write_fixture_violation
+printf 'export { selftestSlotPath } from "dy-derived-slot-name";\n' > "$TARGET/src/selftest-fixture-import.ts"
+sed 's|^  "compilerOptions": {$|  "compilerOptions": {\n    "baseUrl": "semgrep/../.policy-as-code/.semgrep",|' \
+  "$WORK_DIR/gate/tsconfig.json" > "$TARGET/tsconfig.json"
+run_case fail "a violation hidden in a skipped fixture still fails when a tsconfig baseUrl that starts with semgrep points at the fixture"
+
+# A "*" in a path mapping builds the folder name from the import, so neither the config nor the import
+# names policy-as-code.
+new_target
+write_fixture_violation
+printf 'export { selftestSlotPath } from "@selftest/olicy-as-code/.semgrep/dy-derived-slot-name";\n' > "$TARGET/src/selftest-fixture-import.ts"
+sed 's|^  "compilerOptions": {$|  "compilerOptions": {\n    "paths": { "@selftest/*": ["./.p*"] },|' \
+  "$WORK_DIR/gate/tsconfig.json" > "$TARGET/tsconfig.json"
+run_case fail "a violation hidden in a skipped fixture still fails when a wildcard tsconfig path builds the fixture folder name"
+
+# A "#" in a JSON or JSONC value, a bare carriage return and a JSONC block comment that ends on a line
+# starting with "#" must not hide a later tsconfig setting that loads module mappings from a file whose
+# extension the config rules do not read.
+new_target
+write_fixture_violation
+printf '{ "compilerOptions": { "baseUrl": ".", "paths": { "@selftest/*": ["./.p*"] } } }\n' \
+  > "$TARGET/selftest-paths.conf"
+printf 'export { selftestSlotPath } from "@selftest/olicy-as-code/.semgrep/dy-derived-slot-name";\n' > "$TARGET/src/selftest-fixture-import.ts"
+printf '\nimport "./selftest-fixture-import";\n' >> "$TARGET/src/index.ts"
+printf '{ "name": "selftest-worker", "main": "src/index.ts", "compatibility_date": "2026-12-01", "vars": { "SELFTEST_MARKER": "#" },\r"tsconfig": "selftest-paths.conf" }\n' \
+  > "$TARGET/wrangler.json"
+run_case fail "a hash value and a bare carriage return in wrangler.json do not hide a tsconfig that aliases a skipped fixture"
+
+new_target
+write_fixture_violation
+printf '{ "compilerOptions": { "baseUrl": ".", "paths": { "@selftest/*": ["./.p*"] } } }\n' \
+  > "$TARGET/selftest-paths.conf"
+printf 'export { selftestSlotPath } from "@selftest/olicy-as-code/.semgrep/dy-derived-slot-name";\n' > "$TARGET/src/selftest-fixture-import.ts"
+printf '\nimport "./selftest-fixture-import";\n' >> "$TARGET/src/index.ts"
+printf '{ "name": "selftest-worker", "main": "src/index.ts", "compatibility_date": "2026-12-01", "vars": { "SELFTEST_MARKER": "#" }, /*\n# */ "tsconfig": "selftest-paths.conf" }\n' \
+  > "$TARGET/wrangler.jsonc"
+run_case fail "a hash value and a block comment in wrangler.jsonc do not hide a tsconfig that aliases a skipped fixture"
+
+# A directory symlink in src/ reaches the fixture folder by a path that never names it.
+new_target
+write_fixture_violation
+ln -s ../.policy-as-code/.semgrep "$TARGET/src/selftest-link"
+printf 'export { selftestSlotPath } from "./selftest-link/dy-derived-slot-name";\n' > "$TARGET/src/selftest-fixture-import.ts"
+run_case fail "a violation hidden in a skipped fixture still fails when src/ reaches it through a symlink"
 
 new_target
 add_semgrep_violation
