@@ -1,0 +1,38 @@
+# Fixture for dy-no-wrangler-bundle-config (Jason-Hulme/doubleyoup#772).
+# ok: dy-no-wrangler-bundle-config
+main = "src/index.ts"
+
+# ok: dy-no-wrangler-bundle-config
+[[ratelimits]]
+
+# A comment that holds the Cloudflare permission name "Cache Rules" is not a setting.
+# ok: dy-no-wrangler-bundle-config
+#       Zone:Cache Rules:Edit (cache-rule-upsert)
+# ruleid: dy-no-wrangler-bundle-config
+  # an indented comment that names build is refused: a comment gets no exemption.
+
+# ruleid: dy-no-wrangler-bundle-config
+[alias]
+# ruleid: dy-no-wrangler-bundle-config
+alias = { "x" = "./y" }
+# ruleid: dy-no-wrangler-bundle-config
+[env.prod.alias]
+# ruleid: dy-no-wrangler-bundle-config
+[env."preview#".alias]
+# ruleid: dy-no-wrangler-bundle-config
+tsconfig = "config/paths.conf"
+# ruleid: dy-no-wrangler-bundle-config
+[build]
+# ruleid: dy-no-wrangler-bundle-config
+build.command = "cp -r .p* src/gen"
+# ruleid: dy-no-wrangler-bundle-config
+[[rules]]
+# ruleid: dy-no-wrangler-bundle-config
+base_dir = "."
+# ruleid: dy-no-wrangler-bundle-config
+find_additional_modules = true
+# ruleid: dy-no-wrangler-bundle-config
+no_bundle = true
+vars = { SELFTEST_MARKER = """
+# ruleid: dy-no-wrangler-bundle-config
+# """, tsconfig = "config/paths.conf" }
