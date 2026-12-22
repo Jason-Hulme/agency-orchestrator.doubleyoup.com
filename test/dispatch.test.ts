@@ -8151,11 +8151,11 @@ describe("POST /actuate route", () => {
     vi.setSystemTime(new Date(FREEZE_MS));
     const job = sshKeysJob();
     const signature = await signAsApp(job, privateKey);
-    const calls = mockSshKeysAgent({ ok: true, slug: "geelongns", count: 1, generation: 42 });
+    const calls = mockSshKeysAgent({ ok: true, slug: "geelongns", count: 1, generation: 42, transportRevocationsEnforced: true });
 
     const response = await worker.fetch(actuateRequest({ job, signature }), envWith());
     expect(response.status).toBe(200);
-    expect(await response.json()).toEqual({ ok: true, op: "provision-ssh-keys", slug: "geelongns", count: 1, generation: 42 });
+    expect(await response.json()).toEqual({ ok: true, op: "provision-ssh-keys", slug: "geelongns", count: 1, generation: 42, transportRevocationsEnforced: true });
     expect(calls).toHaveLength(1);
     const call = calls[0];
     expect(call.url).toBe(`${SSH_KEYS_GATEWAY_URL}/provision-ssh-keys`);
@@ -8176,11 +8176,11 @@ describe("POST /actuate route", () => {
     vi.setSystemTime(new Date(FREEZE_MS));
     const job = sshKeysJob({ params: JSON.stringify({ ...SSH_KEYS_JOB_PARAMS, authorizedKeys: [] }) });
     const signature = await signAsApp(job, privateKey);
-    const calls = mockSshKeysAgent({ ok: true, slug: "geelongns", count: 0, generation: 42 });
+    const calls = mockSshKeysAgent({ ok: true, slug: "geelongns", count: 0, generation: 42, transportRevocationsEnforced: true });
 
     const response = await worker.fetch(actuateRequest({ job, signature }), envWith());
     expect(response.status).toBe(200);
-    expect(await response.json()).toEqual({ ok: true, op: "provision-ssh-keys", slug: "geelongns", count: 0, generation: 42 });
+    expect(await response.json()).toEqual({ ok: true, op: "provision-ssh-keys", slug: "geelongns", count: 0, generation: 42, transportRevocationsEnforced: true });
     expect(calls[0].body.authorizedKeys).toEqual([]);
   });
 
