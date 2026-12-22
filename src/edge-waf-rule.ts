@@ -99,6 +99,27 @@
 import { jsonValuesEqual } from "./edge-cache-rule.js";
 import { WPADMIN_ALLOW_IP_LIST_EXEMPTION } from "./edge-wpadmin-access.js";
 
+/**
+ * agency-orchestrator#220: the platform-owned account IP list of the agency's cell egress IPs
+ * (`ip-lock-egress-list-set` keeps it). A Rules-language list name: lowercase letters, digits, `_`.
+ */
+export const CELL_EGRESS_LIST_NAME = "doubleyoup_cell_egress";
+
+/**
+ * The description `ip-lock-egress-list-set` writes on the list it creates. A list of that name counts
+ * as the platform's only when its description starts with this text: a hand-made list of the same
+ * name is never written (the ban-list rule of agency-orchestrator#132).
+ */
+export const CELL_EGRESS_LIST_DESCRIPTION = "doubleyoup cell egress list; kept by ip-lock-egress-list-set";
+
+/**
+ * ` and not ip.src in $doubleyoup_cell_egress` — the cell egress exemption (agency-orchestrator#220),
+ * so a cell's own calls to its sites (loopback, WP-Cron, site checks) are never challenged or blocked.
+ * Appended only to an expression that is a chain of `and` terms: `and` binds tighter than `or` in the
+ * Rules language, so an `or` expression must be wrapped in parentheses first.
+ */
+export const CELL_EGRESS_EXEMPTION = ` and not ip.src in $${CELL_EGRESS_LIST_NAME}`;
+
 /** The stable identity of the uniform country-BLOCK rule. */
 export const WAF_COUNTRY_BLOCK_DESCRIPTION = "doubleyoup-country-block";
 
@@ -274,6 +295,11 @@ export interface WafRuleInput {
    * geo rule its `rule` names. Absent or empty => both rule texts are unchanged.
    */
   siteCountryExceptions?: readonly WafSiteCountryException[];
+  /**
+   * agency-orchestrator#220: true exempts the account list `doubleyoup_cell_egress` from the wp-admin
+   * geo rule, the login gate and the front-end geo rule. Absent or false => the rule texts are unchanged.
+   */
+  cellEgressList?: boolean;
 }
 
 /**
@@ -413,6 +439,7 @@ export function wafWpAdminGeoExpression(
   codes: readonly string[],
   ipListReferenced = false,
   siteCountryExceptions: readonly WafSiteCountryException[] = [],
+  cellEgressList = false,
 ): string | null {
   const normalized = normalizeWafCountryCodes(codes);
   if (normalized.length === 0) {
@@ -428,6 +455,10 @@ export function wafWpAdminGeoExpression(
     expression += WPADMIN_ALLOW_IP_LIST_EXEMPTION;
   }
   expression += siteCountryExceptionClauses(siteCountryExceptions, "wpadmin");
+  // A chain of `and` terms, so the exemption can be appended as it is.
+  if (cellEgressList) {
+    expression += CELL_EGRESS_EXEMPTION;
+  }
   return expression;
 }
 
@@ -473,8 +504,8 @@ export function wpAdminAllowCountries(baselineCountries: readonly string[], addi
  * appended: the Rules language binds `and` tighter than `or`, so a bare ` and not (...)` would exempt
  * the listed IPs from the /wp-admin/ branch only and leave /wp-login.php challenged.
  */
-export function wafLoginGateExpression(ipListReferenced = false): string {
-  const surfaceExpression = [
+export function wafLoginGateExpression(ipListReferenced = false, cellEgressList = false): string {
+  const surfaceTest = [
     // The login endpoint itself: challenged unconditionally (no forgeable exemption).
     '(http.request.uri.path eq "/wp-login.php")',
     "or",
@@ -483,10 +514,21 @@ export function wafLoginGateExpression(ipListReferenced = false): string {
     '(starts_with(http.request.uri.path, "/wp-admin/")',
     `and ${wpAdminExemptPathsClause()})`,
   ].join(" ");
-  if (!ipListReferenced) {
-    return surfaceExpression;
+  if (!ipListReferenced && !cellEgressList) {
+    return surfaceTest;
   }
-  return `(${surfaceExpression})${WPADMIN_ALLOW_IP_LIST_EXEMPTION}`;
+  // agency-orchestrator#206 and #220: the test is `A or B`, and `and` binds tighter than `or`, so it
+  // is wrapped once, first. Without the parentheses an exemption would spare /wp-admin/ only. Both
+  // exemptions are by IP (an account list), never by a forgeable cookie or header. The agency list
+  // comes before the cell egress list, the same order as in the wp-admin geo rule.
+  let expression = `(${surfaceTest})`;
+  if (ipListReferenced) {
+    expression += WPADMIN_ALLOW_IP_LIST_EXEMPTION;
+  }
+  if (cellEgressList) {
+    expression += CELL_EGRESS_EXEMPTION;
+  }
+  return expression;
 }
 
 /**
@@ -511,6 +553,7 @@ export function wafFrontendGeoExpression(
   exemptions: readonly WafFrontendGeoExemption[] = [],
   siteCountryExceptions: readonly WafSiteCountryException[] = [],
   ipListReferenced = false,
+  cellEgressList = false,
 ): string {
   let expression =
     `not (${countrySetExpression(allowCountries)}) ` +
@@ -527,6 +570,10 @@ export function wafFrontendGeoExpression(
   expression += siteCountryExceptionClauses(siteCountryExceptions, "frontend");
   if (ipListReferenced) {
     expression += WPADMIN_ALLOW_IP_LIST_EXEMPTION;
+  }
+  // A chain of `and` terms, so the exemption can be appended as it is.
+  if (cellEgressList) {
+    expression += CELL_EGRESS_EXEMPTION;
   }
   return expression;
 }
@@ -553,7 +600,15 @@ export function buildEdgeWafRules(input: WafRuleInput): WafRulesVerdict {
   // The IP list (agency-orchestrator#206) reaches all four protective rules.
   const wpAdminCountries = wpAdminAllowCountries(allowCountries, input.wpAdminCountryAdditions ?? []);
   const siteCountryExceptions = input.siteCountryExceptions ?? [];
-  const wpAdminGeoExpression = wafWpAdminGeoExpression(wpAdminCountries, ipListReferenced, siteCountryExceptions);
+  // agency-orchestrator#220: the country block (RU/CN/KP) and the agent skip never get it: a cell never
+  // egresses from a blocked country, and a skip rule exempts nothing from a challenge.
+  const cellEgressList = input.cellEgressList === true;
+  const wpAdminGeoExpression = wafWpAdminGeoExpression(
+    wpAdminCountries,
+    ipListReferenced,
+    siteCountryExceptions,
+    cellEgressList,
+  );
   if (wpAdminGeoExpression === null) {
     return { ok: false, reason: "the allow-list resolved to an empty set" };
   }
@@ -583,7 +638,7 @@ export function buildEdgeWafRules(input: WafRuleInput): WafRulesVerdict {
     },
     loginGate: {
       description: WAF_LOGIN_GATE_DESCRIPTION,
-      expression: wafLoginGateExpression(ipListReferenced),
+      expression: wafLoginGateExpression(ipListReferenced, cellEgressList),
       action: "managed_challenge",
       enabled: input.enabled,
     },
@@ -596,6 +651,7 @@ export function buildEdgeWafRules(input: WafRuleInput): WafRulesVerdict {
         frontendGeoExemptions,
         siteCountryExceptions,
         ipListReferenced,
+        cellEgressList,
       ),
       action: "managed_challenge",
       enabled: input.enabled,

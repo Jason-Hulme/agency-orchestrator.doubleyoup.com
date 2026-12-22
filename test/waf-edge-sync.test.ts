@@ -6149,7 +6149,7 @@ describe("waf-edge-sync: the agency IP list exempts every rule (agency-orchestra
     const pairs: Array<[string, string]> = [
       [buildEdgeListRule("block").expression, buildEdgeListRule("block", true).expression],
       [buildEdgeListRule("challenge").expression, buildEdgeListRule("challenge", true).expression],
-      [buildEdgeAsnChallengeRule([64500, 64501]).expression, buildEdgeAsnChallengeRule([64500, 64501], true).expression],
+      [buildEdgeAsnChallengeRule([64500, 64501]).expression, buildEdgeAsnChallengeRule([64500, 64501], false, true).expression],
       [buildXmlrpcRule(true).expression, buildXmlrpcRule(true, [], true).expression],
       [buildXmlrpcRule(true, ["shop.example.org"]).expression, buildXmlrpcRule(true, ["shop.example.org"], true).expression],
       [
