@@ -934,6 +934,45 @@ and `imageDigest` (`sha256:<64 hex>` from that revision's container status, or
 `null`). It is one more Cloud Run GET when the service has a ready revision. The
 image tag is never taken as a digest.
 
+## GCP disk ops (agency-orchestrator#208)
+
+Three ops let the platform see a cell node's disks and grow one in place. They
+run with the agency's own `GCP_SERVICE_ACCOUNT_KEY`.
+
+- `gcp-instance-disks-get {project, zone, instance}`: read-only. For each
+  attached disk it returns `name`, `boot`, `deviceName`, `type` (`pd-balanced`,
+  `pd-ssd`, `pd-standard` or `other`, with the raw `typeName`), `sizeGb` and
+  `users` (instance names).
+- `gcp-disk-quota-get {project, region, diskType}`: read-only. It reads
+  `regions.get` and returns `metric`, `region`, `limit`, `usage` and `freeGb`.
+  `pd-balanced` and `pd-ssd` use `SSD_TOTAL_GB`; `pd-standard` uses
+  `DISKS_TOTAL_GB`. Another disk type is refused. A quota entry that is missing,
+  listed twice or not a number fails the op: it never reports free space it did
+  not read.
+- `gcp-disk-resize {project, zone, instance, disk, newSizeGb}`: grows one disk.
+  It reads the disk and refuses (`refusal: "not-attached"`) when the disk is not
+  attached to that instance in that zone. An equal size answers `outcome:
+  "unchanged"` with no other call, so a repeat converges. A smaller size is
+  refused (`refusal: "not-larger"`): a persistent disk cannot shrink. Then it
+  reads the regional quota again and refuses (`refusal: "quota"`) before any
+  write when the growth is larger than the free quota; the answer carries the
+  quota and `largestFittingSizeGb`. Otherwise it calls `disks.resize` and waits
+  once (up to about two minutes) on the zone operation. An answer with
+  `unconfirmed: true` means Google accepted the resize but the wait did not
+  confirm it: send the same params again.
+
+`gcp-instance-create` also takes an optional `bootDiskGb` (an integer, 10 to
+65536). It sets the boot disk's `initializeParams.diskSizeGb`. Without it the
+request body is unchanged and the boot disk gets the image's default size.
+
+IAM: the agency's service account needs `compute.disks.get`,
+`compute.disks.resize`, `compute.regions.get` and `compute.zoneOperations.get`
+(and `compute.instances.get` for `gcp-instance-disks-get`). This Worker grants
+nothing; the agency's role must already hold them.
+
+Cost: no new per-site resource. A grow adds disk spend that the agency pays in
+its own project.
+
 ## Local dev
 
 ```
