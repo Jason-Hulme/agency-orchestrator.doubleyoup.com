@@ -2,10 +2,12 @@
 //
 //   ip-lock-cell-ips-set  { ips: string[], version: number }  replace the cell list in the IP_LOCK KV
 //   ip-lock-state         {}                                   read the lock's mode and list sizes
+//   ip-lock-egress-list-set { ips: string[], version: number } make the account IP list doubleyoup_cell_egress hold ips
+//   waf-cell-ip-audit     { zone, currentIps, retiredIps }     read-only: agency rules that still name a retired cell IP
 //
 // TWIN of the app's agency-dispatch-params.ts rules for the same ops: keep them in lockstep.
 
-import type { ParamsVerdict } from "./dispatch-params.js";
+import { isDnsZoneName, type ParamsVerdict } from "./dispatch-params.js";
 import { formatIpNetwork, parseIpNetwork, type IpNetwork } from "./ip-lock.js";
 
 // ── ip-lock-cell-ips-set ───────────────────────────────────────────────────────────────────────
@@ -71,32 +73,27 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-export function validateIpLockCellIpsSetParams(raw: unknown): ParamsVerdict<IpLockCellIpsSetParams> {
-  if (!isPlainObject(raw)) {
-    return { ok: false, reason: "params must be a JSON object" };
+/**
+ * Check one list of cell egress entries and return its canonical text without duplicates: public IPs
+ * only, the cell prefix limits, at most CELL_IPS_MAX_ENTRIES. Shared by every op that carries cell IPs
+ * (ip-lock-cell-ips-set, ip-lock-egress-list-set, waf-cell-ip-audit), so all of them accept the same entries.
+ */
+function cleanCellIpEntries(
+  value: unknown,
+  label: string,
+): { ok: true; entries: string[] } | { ok: false; reason: string } {
+  if (!Array.isArray(value)) {
+    return { ok: false, reason: `${label} must be an array of IP addresses or CIDR ranges` };
   }
-  for (const key of Object.keys(raw)) {
-    if (key !== "ips" && key !== "version") {
-      return { ok: false, reason: `unknown key "${key}" — ip-lock-cell-ips-set takes only ips, version` };
-    }
-  }
-  const { ips, version } = raw;
-
-  if (typeof version !== "number" || !Number.isSafeInteger(version) || version < 1) {
-    return { ok: false, reason: "version must be a positive whole number" };
-  }
-  if (!Array.isArray(ips)) {
-    return { ok: false, reason: "ips must be an array of IP addresses or CIDR ranges" };
-  }
-  if (ips.length > CELL_IPS_MAX_ENTRIES) {
-    return { ok: false, reason: `ips may hold at most ${CELL_IPS_MAX_ENTRIES} entries` };
+  if (value.length > CELL_IPS_MAX_ENTRIES) {
+    return { ok: false, reason: `${label} may hold at most ${CELL_IPS_MAX_ENTRIES} entries` };
   }
 
   const forbiddenNetworks = nonPublicNetworks();
   const canonicalEntries: string[] = [];
-  for (const entry of ips) {
+  for (const entry of value) {
     if (typeof entry !== "string") {
-      return { ok: false, reason: "each ips entry must be a string" };
+      return { ok: false, reason: `each ${label} entry must be a string` };
     }
     const network = parseIpNetwork(entry);
     if (network === null) {
@@ -125,9 +122,29 @@ export function validateIpLockCellIpsSetParams(raw: unknown): ParamsVerdict<IpLo
       canonicalEntries.push(canonicalText);
     }
   }
+  return { ok: true, entries: canonicalEntries };
+}
 
+export function validateIpLockCellIpsSetParams(raw: unknown): ParamsVerdict<IpLockCellIpsSetParams> {
+  if (!isPlainObject(raw)) {
+    return { ok: false, reason: "params must be a JSON object" };
+  }
+  for (const key of Object.keys(raw)) {
+    if (key !== "ips" && key !== "version") {
+      return { ok: false, reason: `unknown key "${key}" — ip-lock-cell-ips-set takes only ips, version` };
+    }
+  }
+  const { ips, version } = raw;
+
+  if (typeof version !== "number" || !Number.isSafeInteger(version) || version < 1) {
+    return { ok: false, reason: "version must be a positive whole number" };
+  }
+  const cleanedIps = cleanCellIpEntries(ips, "ips");
+  if (!cleanedIps.ok) {
+    return cleanedIps;
+  }
   // A FRESH object of only the known keys — never the caller's object.
-  return { ok: true, params: { ips: canonicalEntries, version } };
+  return { ok: true, params: { ips: cleanedIps.entries, version } };
 }
 
 // ── ip-lock-state ──────────────────────────────────────────────────────────────────────────────
@@ -144,4 +161,57 @@ export function validateIpLockStateParams(raw: unknown): ParamsVerdict<IpLockSta
     return { ok: false, reason: `unknown key "${keys[0]}" — ip-lock-state takes no params` };
   }
   return { ok: true, params: {} };
+}
+
+// ── ip-lock-egress-list-set (agency-orchestrator#220) ──────────────────────────────────────────
+
+/** The same shape and rules as ip-lock-cell-ips-set: the app sends the same IPs and version to both. */
+export type IpLockEgressListSetParams = IpLockCellIpsSetParams;
+
+export function validateIpLockEgressListSetParams(raw: unknown): ParamsVerdict<IpLockEgressListSetParams> {
+  if (!isPlainObject(raw)) {
+    return { ok: false, reason: "params must be a JSON object" };
+  }
+  for (const key of Object.keys(raw)) {
+    if (key !== "ips" && key !== "version") {
+      return { ok: false, reason: `unknown key "${key}" — ip-lock-egress-list-set takes only ips, version` };
+    }
+  }
+  // The entry and version rules are the cell list's: one validator, so the two lists never drift apart.
+  return validateIpLockCellIpsSetParams(raw);
+}
+
+// ── waf-cell-ip-audit (agency-orchestrator#220) ────────────────────────────────────────────────
+
+export interface WafCellIpAuditParams {
+  /** The agency zone whose custom rules are read. */
+  zone: string;
+  /** The agency's cell egress IPs now (canonical text). */
+  currentIps: string[];
+  /** Cell egress IPs the agency had before and no longer has (canonical text). */
+  retiredIps: string[];
+}
+
+export function validateWafCellIpAuditParams(raw: unknown): ParamsVerdict<WafCellIpAuditParams> {
+  if (!isPlainObject(raw)) {
+    return { ok: false, reason: "params must be a JSON object" };
+  }
+  for (const key of Object.keys(raw)) {
+    if (key !== "zone" && key !== "currentIps" && key !== "retiredIps") {
+      return { ok: false, reason: `unknown key "${key}" — waf-cell-ip-audit takes only zone, currentIps, retiredIps` };
+    }
+  }
+  const { zone, currentIps, retiredIps } = raw;
+  if (!isDnsZoneName(zone)) {
+    return { ok: false, reason: "zone must be a lowercase DNS zone name (e.g. example.com)" };
+  }
+  const cleanedCurrentIps = cleanCellIpEntries(currentIps, "currentIps");
+  if (!cleanedCurrentIps.ok) {
+    return cleanedCurrentIps;
+  }
+  const cleanedRetiredIps = cleanCellIpEntries(retiredIps, "retiredIps");
+  if (!cleanedRetiredIps.ok) {
+    return cleanedRetiredIps;
+  }
+  return { ok: true, params: { zone, currentIps: cleanedCurrentIps.entries, retiredIps: cleanedRetiredIps.entries } };
 }
