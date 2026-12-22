@@ -8,6 +8,8 @@
 //   - no web-target fallback: a job without the gateway pair is refused with no call at all;
 //   - generation is relayed to the gateway, and ok:true needs an echo equal to the push and a count equal
 //     to the set; a missing, different or malformed echo is ok:false; `superseded` passes through;
+//   - doubleyoup#726: an applied answer also needs transportRevocationsEnforced === true, which the result
+//     relays; it is missing, false, malformed or contradictory (with superseded) => ok:false;
 //   - empty sets (revocation), old replies (no echo), redirects, oversized replies, gateway errors;
 //   - the token never appears in the gateway request body, in a detail or in the Worker's answer;
 //   - a job signed with another agency's key, or naming a URL outside the grammar, is refused.
@@ -195,7 +197,7 @@ function jsonReply(body: unknown, status = 200): Response {
 /** A gateway that writes what it is sent and echoes the push number, as infra's agent.php does. */
 function confirmingGateway(request: CapturedRequest): Response {
   const keys = request.body.authorizedKeys as unknown[];
-  return jsonReply({ ok: true, slug: request.body.slug, count: keys.length, generation: request.body.generation });
+  return jsonReply({ ok: true, slug: request.body.slug, count: keys.length, generation: request.body.generation, transportRevocationsEnforced: true });
 }
 
 interface WorkerResult {
@@ -204,6 +206,7 @@ interface WorkerResult {
   slug?: string;
   count?: number;
   generation?: number;
+  transportRevocationsEnforced?: boolean;
   superseded?: boolean;
   detail?: string;
 }
@@ -236,8 +239,8 @@ describe("provision-ssh-keys routing (two cells, one agency)", () => {
     );
     const webOp = await resultOf(await actuate("wp-cli", { docroot: "/sites/acme/public", args: ["option", "get", "siteurl"] }));
 
-    expect(onCellA).toEqual({ ok: true, op: "provision-ssh-keys", slug: "acme", count: 1, generation: 42 });
-    expect(onCellB).toEqual({ ok: true, op: "provision-ssh-keys", slug: "beta", count: 1, generation: 43 });
+    expect(onCellA).toEqual({ ok: true, op: "provision-ssh-keys", slug: "acme", count: 1, generation: 42, transportRevocationsEnforced: true });
+    expect(onCellB).toEqual({ ok: true, op: "provision-ssh-keys", slug: "beta", count: 1, generation: 43, transportRevocationsEnforced: true });
     expect(webOp.ok).toBe(true);
 
     expect(captured.map((request) => request.url)).toEqual([
@@ -380,7 +383,7 @@ describe("provision-ssh-keys confirmation", () => {
 
     expect(captured[0].body.authorizedKeys).toEqual([]);
     expect(captured[0].body.generation).toBe(99);
-    expect(result).toEqual({ ok: true, op: "provision-ssh-keys", slug: "acme", count: 0, generation: 99 });
+    expect(result).toEqual({ ok: true, op: "provision-ssh-keys", slug: "acme", count: 0, generation: 99, transportRevocationsEnforced: true });
   });
 
   it("an old gateway reply without a generation echo is ok:false, never a confirmed revocation", async () => {
@@ -393,7 +396,7 @@ describe("provision-ssh-keys confirmation", () => {
   });
 
   it("an echo of another push is ok:false", async () => {
-    captureFetch(() => jsonReply({ ok: true, slug: "acme", count: 1, generation: 41 }));
+    captureFetch(() => jsonReply({ ok: true, slug: "acme", count: 1, generation: 41, transportRevocationsEnforced: true }));
     const result = await resultOf(await actuate("provision-ssh-keys", sshKeysParams()));
 
     expect(result.ok).toBe(false);
@@ -402,9 +405,78 @@ describe("provision-ssh-keys confirmation", () => {
 
   it("an echo that is not a number is ok:false", async () => {
     for (const generation of ["42", null, 42.5, true]) {
-      captureFetch(() => jsonReply({ ok: true, slug: "acme", count: 1, generation }));
+      captureFetch(() => jsonReply({ ok: true, slug: "acme", count: 1, generation, transportRevocationsEnforced: true }));
       const result = await resultOf(await actuate("provision-ssh-keys", sshKeysParams()));
       expect(result.ok, String(generation)).toBe(false);
+      vi.restoreAllMocks();
+    }
+  });
+
+  it("an applied answer with transportRevocationsEnforced: true is confirmed and relays the literal true", async () => {
+    captureFetch(() => jsonReply({ ok: true, slug: "acme", count: 1, generation: 42, transportRevocationsEnforced: true }));
+    const result = await resultOf(await actuate("provision-ssh-keys", sshKeysParams()));
+
+    expect(result).toEqual({ ok: true, op: "provision-ssh-keys", slug: "acme", count: 1, generation: 42, transportRevocationsEnforced: true });
+  });
+
+  it("an applied answer without transportRevocationsEnforced (older gateway) is ok:false, even with the exact generation echo", async () => {
+    captureFetch(() => jsonReply({ ok: true, slug: "acme", count: 1, generation: 42 }));
+    const result = await resultOf(await actuate("provision-ssh-keys", sshKeysParams()));
+
+    expect(result.ok).toBe(false);
+    expect(result.detail).toMatch(/did not confirm that open SSH transports of removed keys are closed/);
+    expect(result.generation).toBeUndefined();
+    expect(result.transportRevocationsEnforced).toBeUndefined();
+  });
+
+  it("an applied answer with transportRevocationsEnforced: false is ok:false", async () => {
+    captureFetch(() => jsonReply({ ok: true, slug: "acme", count: 1, generation: 42, transportRevocationsEnforced: false }));
+    const result = await resultOf(await actuate("provision-ssh-keys", sshKeysParams()));
+
+    expect(result.ok).toBe(false);
+    expect(result.detail).toMatch(/transportRevocationsEnforced is false/);
+    expect(result.generation).toBeUndefined();
+    expect(result.transportRevocationsEnforced).toBeUndefined();
+  });
+
+  it("a malformed transportRevocationsEnforced is ok:false and its value is not echoed", async () => {
+    const malformedValues = ["true", "yes", 1, 0, null, {}, [true], "x".repeat(2000)];
+    for (const malformed of malformedValues) {
+      captureFetch(() => jsonReply({ ok: true, slug: "acme", count: 1, generation: 42, transportRevocationsEnforced: malformed }));
+      const result = await resultOf(await actuate("provision-ssh-keys", sshKeysParams()));
+
+      expect(result.ok, JSON.stringify(malformed).slice(0, 30)).toBe(false);
+      expect(result.detail).toMatch(/invalid transportRevocationsEnforced value/);
+      expect(result.detail?.length).toBeLessThan(400);
+      expect(result.transportRevocationsEnforced).toBeUndefined();
+      vi.restoreAllMocks();
+    }
+  });
+
+  it("enforcement evidence does not rescue a wrong generation, count or site", async () => {
+    const replies = [
+      { ok: true, slug: "acme", count: 1, generation: 41, transportRevocationsEnforced: true },
+      { ok: true, slug: "acme", count: 2, generation: 42, transportRevocationsEnforced: true },
+      { ok: true, slug: "other", count: 1, generation: 42, transportRevocationsEnforced: true },
+    ];
+    for (const reply of replies) {
+      captureFetch(() => jsonReply(reply));
+      const result = await resultOf(await actuate("provision-ssh-keys", sshKeysParams()));
+      expect(result.ok, JSON.stringify(reply)).toBe(false);
+      expect(result.transportRevocationsEnforced).toBeUndefined();
+      vi.restoreAllMocks();
+    }
+  });
+
+  it("superseded with any transportRevocationsEnforced field is contradictory and ok:false", async () => {
+    for (const enforced of [true, false, "true", null]) {
+      captureFetch(() => jsonReply({ ok: true, slug: "acme", count: 2, superseded: true, transportRevocationsEnforced: enforced }));
+      const result = await resultOf(await actuate("provision-ssh-keys", sshKeysParams()));
+
+      expect(result.ok, String(enforced)).toBe(false);
+      expect(result.detail).toMatch(/superseded and a transport enforcement field/);
+      expect(result.superseded).toBeUndefined();
+      expect(result.transportRevocationsEnforced).toBeUndefined();
       vi.restoreAllMocks();
     }
   });
@@ -415,28 +487,29 @@ describe("provision-ssh-keys confirmation", () => {
 
     expect(result).toEqual({ ok: true, op: "provision-ssh-keys", slug: "acme", count: 2, superseded: true });
     expect(result.generation).toBeUndefined();
+    expect(result.transportRevocationsEnforced).toBeUndefined();
   });
 
   it("an answer with both superseded and a generation, or an invalid superseded flag, is ok:false", async () => {
-    captureFetch(() => jsonReply({ ok: true, slug: "acme", count: 1, superseded: true, generation: 42 }));
+    captureFetch(() => jsonReply({ ok: true, slug: "acme", count: 1, superseded: true, generation: 42, transportRevocationsEnforced: true }));
     const both = await resultOf(await actuate("provision-ssh-keys", sshKeysParams()));
     expect(both.ok).toBe(false);
     vi.restoreAllMocks();
 
-    captureFetch(() => jsonReply({ ok: true, slug: "acme", count: 1, superseded: "yes", generation: 42 }));
+    captureFetch(() => jsonReply({ ok: true, slug: "acme", count: 1, superseded: "yes", generation: 42, transportRevocationsEnforced: true }));
     const invalidFlag = await resultOf(await actuate("provision-ssh-keys", sshKeysParams()));
     expect(invalidFlag.ok).toBe(false);
   });
 
   it("an answer for another slug, without ok:true, or with a count that does not match the set is ok:false", async () => {
     const replies = [
-      { ok: true, slug: "other", count: 1, generation: 42 },
-      { ok: false, slug: "acme", count: 1, generation: 42 },
-      { slug: "acme", count: 1, generation: 42 },
-      { ok: true, slug: "acme", generation: 42 },
-      { ok: true, slug: "acme", count: 2, generation: 42 },
-      { ok: true, slug: "acme", count: -1, generation: 42 },
-      { ok: true, slug: "acme", count: 51, generation: 42 },
+      { ok: true, slug: "other", count: 1, generation: 42, transportRevocationsEnforced: true },
+      { ok: false, slug: "acme", count: 1, generation: 42, transportRevocationsEnforced: true },
+      { slug: "acme", count: 1, generation: 42, transportRevocationsEnforced: true },
+      { ok: true, slug: "acme", generation: 42, transportRevocationsEnforced: true },
+      { ok: true, slug: "acme", count: 2, generation: 42, transportRevocationsEnforced: true },
+      { ok: true, slug: "acme", count: -1, generation: 42, transportRevocationsEnforced: true },
+      { ok: true, slug: "acme", count: 51, generation: 42, transportRevocationsEnforced: true },
     ];
     for (const reply of replies) {
       captureFetch(() => jsonReply(reply));
@@ -514,6 +587,16 @@ describe("provision-ssh-keys transport", () => {
     expect(result.ok).toBe(false);
     expect(result.detail).toMatch(/failed with HTTP 500: ssh-keys script invalid generation confirmation/);
     expect((result.detail ?? "").length).toBeLessThan(500);
+  });
+
+  it("a gateway 409 (keys published, transport enforcement unconfirmed) is ok:false with no confirmation fields", async () => {
+    captureFetch(() => jsonReply({ ok: false, error: "transport enforcement not confirmed" }, 409));
+    const result = await resultOf(await actuate("provision-ssh-keys", sshKeysParams()));
+
+    expect(result.ok).toBe(false);
+    expect(result.detail).toMatch(/failed with HTTP 409: transport enforcement not confirmed/);
+    expect(result.generation).toBeUndefined();
+    expect(result.transportRevocationsEnforced).toBeUndefined();
   });
 
   it("a network error is ok:false (the outcome is unknown, so it is never a confirmation)", async () => {
