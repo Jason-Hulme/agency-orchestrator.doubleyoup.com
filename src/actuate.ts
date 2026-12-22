@@ -207,6 +207,7 @@ import type {
   MediaTrashListResult,
 } from "./actuate-media.js";
 import type { R2BucketRulesReadResult } from "./actuate-r2-bucket-rules.js";
+import type { BackupBucketLockResult } from "./actuate-backup-lock.js";
 
 export const CF_API = "https://api.cloudflare.com/client/v4";
 
@@ -1009,7 +1010,9 @@ export type ActuateResult =
   // agency-orchestrator#133: a presigned GET of one site's newest Tier-2 full archive.
   | MediaBackupFullArchiveReadResult
   // agency-orchestrator#169: read the lock and lifecycle rules of one R2 bucket.
-  | R2BucketRulesReadResult;
+  | R2BucketRulesReadResult
+  // agency-orchestrator#181 (hub#987): create the Tier-2 backup bucket and set its owned lock rule.
+  | BackupBucketLockResult;
 
 export interface CloudflareEnvelope {
   success?: boolean;
@@ -1096,25 +1099,37 @@ export async function actuateProvisionR2(bucketName: string, env: Env): Promise<
     return { ok: false, op: "provision-r2", bucket: bucketName, detail: account.error };
   }
 
+  const created = await createR2Bucket(account.id, token, bucketName);
+  if ("error" in created) {
+    return { ok: false, op: "provision-r2", bucket: bucketName, detail: created.error };
+  }
+  return { ok: true, op: "provision-r2", bucket: bucketName, status: created.status, accountId: account.id };
+}
+
+/**
+ * POST /accounts/{id}/r2/buckets for one bucket. Shared by provision-r2 and backup-bucket-lock
+ * (agency-orchestrator#181). 200/201 => "created"; 409 or the R2 "already exists" error => "already-existed";
+ * anything else => an error with the CF message.
+ */
+export async function createR2Bucket(
+  accountId: string,
+  token: string,
+  bucketName: string,
+): Promise<{ status: "created" | "already-existed" } | { error: string }> {
   let response: Response;
   try {
-    response = await fetch(`${CF_API}/accounts/${encodeURIComponent(account.id)}/r2/buckets`, {
+    response = await fetch(`${CF_API}/accounts/${encodeURIComponent(accountId)}/r2/buckets`, {
       method: "POST",
       headers: cloudflareHeaders(token),
       body: JSON.stringify({ name: bucketName }),
     });
   } catch (err) {
-    return {
-      ok: false,
-      op: "provision-r2",
-      bucket: bucketName,
-      detail: `could not reach Cloudflare to create the bucket: ${errorMessage(err)}`,
-    };
+    return { error: `could not reach Cloudflare to create the bucket: ${errorMessage(err)}` };
   }
 
   if (response.status === 200 || response.status === 201) {
     await response.text().catch(() => "");
-    return { ok: true, op: "provision-r2", bucket: bucketName, status: "created", accountId: account.id };
+    return { status: "created" };
   }
 
   // 409 is the canonical "already exists". Some CF responses instead return 400 with the
@@ -1124,32 +1139,17 @@ export async function actuateProvisionR2(bucketName: string, env: Env): Promise<
     response.status === 409 ||
     (body?.errors ?? []).some((e) => e.code === 10004 || /already exists/i.test(e.message ?? ""));
   if (alreadyExists) {
-    return {
-      ok: true,
-      op: "provision-r2",
-      bucket: bucketName,
-      status: "already-existed",
-      accountId: account.id,
-    };
+    return { status: "already-existed" };
   }
 
   if (response.status === 401 || response.status === 403) {
     return {
-      ok: false,
-      op: "provision-r2",
-      bucket: bucketName,
-      detail:
-        "Cloudflare denied bucket creation — R2_PROVISION_API_TOKEN needs Workers R2 Storage: Edit on this account.",
+      error: "Cloudflare denied bucket creation — R2_PROVISION_API_TOKEN needs Workers R2 Storage: Edit on this account.",
     };
   }
 
   const message = body?.errors?.[0]?.message;
-  return {
-    ok: false,
-    op: "provision-r2",
-    bucket: bucketName,
-    detail: `bucket create failed with HTTP ${response.status}${message ? `: ${message}` : ""}.`,
-  };
+  return { error: `bucket create failed with HTTP ${response.status}${message ? `: ${message}` : ""}.` };
 }
 
 // ── dns-record-upsert ──────────────────────────────────────────────────────────────
