@@ -129,13 +129,19 @@ import { actuateCfGraphqlRead, type CfGraphqlReadResult } from "./actuate-cf-gra
 import { validateCfGraphqlReadParams, type CfGraphqlReadParams } from "./dispatch-params-cf-graphql-read.js";
 import {
   validateIpLockCellIpsSetParams,
+  validateIpLockEgressListSetParams,
   validateIpLockStateParams,
+  validateWafCellIpAuditParams,
   type IpLockCellIpsSetParams,
+  type IpLockEgressListSetParams,
   type IpLockStateParams,
+  type WafCellIpAuditParams,
 } from "./dispatch-params-ip-lock.js";
 import {
   actuateIpLockCellIpsSet,
+  actuateIpLockEgressListSet,
   actuateIpLockState,
+  actuateWafCellIpAudit,
   readComputeRouterNatIps,
   type IpLockOpResult,
 } from "./actuate-ip-lock.js";
@@ -621,6 +627,16 @@ export const DISPATCH_OP_REGISTRY: Record<DispatchOp, RegisteredOp> = {
   "ip-lock-state": defineOp<IpLockStateParams>({
     validateParams: validateIpLockStateParams,
     actuate: (params, env) => actuateIpLockState(params, env),
+  }),
+  // agency-orchestrator#220: the account IP list of the cell egress IPs (refuses an older version), and the
+  // read-only audit of the agency's own rules for a retired cell IP.
+  "ip-lock-egress-list-set": defineOp<IpLockEgressListSetParams>({
+    validateParams: validateIpLockEgressListSetParams,
+    actuate: (params, env) => actuateIpLockEgressListSet(params, env),
+  }),
+  "waf-cell-ip-audit": defineOp<WafCellIpAuditParams>({
+    validateParams: validateWafCellIpAuditParams,
+    actuate: (params, env) => actuateWafCellIpAudit(params, env),
   }),
   "gcp-instances-list": defineOp<GcpInstancesListParams>({
     validateParams: validateGcpInstancesListParams,

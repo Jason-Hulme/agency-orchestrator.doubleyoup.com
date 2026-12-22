@@ -126,6 +126,7 @@ import {
   buildEdgeClauses,
   buildEdgeListRule,
   buildEdgeAsnChallengeRule,
+  EDGE_CHUNK_CLAUSE_BUDGET,
   EDGE_ASN_CHALLENGE_RULE_DESCRIPTION,
   EDGE_LIST_KINDS,
   edgeListBoundZone,
@@ -2076,7 +2077,7 @@ export async function actuateCachePurge(params: CachePurgeParams, env: Env): Pro
 // rule does not bite: a retry re-signs a fresh job and converges on the same single rule.
 
 /** One rule of a Cloudflare ruleset, as the ruleset API returns it (only the fields we read). */
-interface CloudflareRulesetRule {
+export interface CloudflareRulesetRule {
   id?: string;
   description?: string;
   expression?: string;
@@ -3524,7 +3525,7 @@ function idOfCreatedRule(reply: CloudflareRuleset, description: string, knownIds
 
 // The list calls need an ACCOUNT permission the WAF calls do not. Widening an agency token is the
 // platform owner's step, so the detail names the permission exactly.
-const EDGE_LISTS_DENIED_DETAIL =
+export const EDGE_LISTS_DENIED_DETAIL =
   'Cloudflare denied the IP list call — CF_DNS_API_TOKEN needs the "Account Filter Lists Edit" permission ' +
   "(shown as Account → Account Filter Lists → Edit in the API-token editor) on the zone's account.";
 
@@ -3533,10 +3534,10 @@ const EDGE_LISTS_DENIED_DETAIL =
 const EDGE_ACCOUNT_LIST_CAP = 10;
 const EDGE_ACCOUNT_LIST_ITEM_CAP = 10000;
 // The largest page the list-items endpoint returns.
-const EDGE_LIST_ITEMS_PAGE_SIZE = 500;
+export const EDGE_LIST_ITEMS_PAGE_SIZE = 500;
 
 /** One account list, as the lists API returns it (only the fields we read). */
-interface CloudflareIpList {
+export interface CloudflareIpList {
   id?: string;
   name?: string;
   description?: string;
@@ -3545,16 +3546,16 @@ interface CloudflareIpList {
 }
 
 /** One list item, as the list-items API returns it (only the fields we read). */
-interface CloudflareIpListItem {
+export interface CloudflareIpListItem {
   id?: string;
   ip?: string;
 }
 
 /** A failed list call. `denied`: Cloudflare answered 401 or 403 (the token lacks the list permission). */
-type EdgeListCallFailure = CloudflareWriteFailure & { denied?: true };
+export type EdgeListCallFailure = CloudflareWriteFailure & { denied?: true };
 
 /** One call to the account lists API. Returns the envelope's `result` and the next-page cursor, if any. */
-async function callEdgeListApi(
+export async function callEdgeListApi(
   token: string,
   method: "GET" | "POST" | "DELETE",
   url: string,
@@ -3819,7 +3820,7 @@ async function discoverWpAdminIpList(token: string, accountId: string, signal: A
 }
 
 /** The `operation_id` of a list-items write, or "" when the reply does not carry one. */
-function edgeListOperationId(result: unknown): string {
+export function edgeListOperationId(result: unknown): string {
   if (typeof result !== "object" || result === null) {
     return "";
   }
@@ -3859,9 +3860,13 @@ function ownInfraSkipRuleFor(
  * Field absent (an older job) => the zone's rule, if any, exactly as it is, so it is neither written
  * nor dropped from the rule count.
  */
-function desiredAsnChallengeRule(asns: readonly number[] | undefined, existing: CloudflareRulesetRule | undefined): WafRule | null {
+function desiredAsnChallengeRule(
+  asns: readonly number[] | undefined,
+  existing: CloudflareRulesetRule | undefined,
+  cellEgressList: boolean,
+): WafRule | null {
   if (asns !== undefined && asns.length > 0) {
-    return buildEdgeAsnChallengeRule(asns);
+    return buildEdgeAsnChallengeRule(asns, cellEgressList);
   }
   if (asns !== undefined) {
     return null;
@@ -4056,6 +4061,7 @@ async function syncCustomRules(
     frontendGeoExemptions: params.baseline.frontendGeoExemptions,
     wpAdminCountryAdditions: params.baseline.wpAdminCountryAdditions,
     siteCountryExceptions: params.baseline.siteCountryExceptions,
+    cellEgressList: params.cellEgressList === true,
   };
   // A first, pure build before any call: an input too long already WITHOUT the IP-list clause is
   // refused without spending a subrequest.
@@ -4128,11 +4134,19 @@ async function syncCustomRules(
   }));
   // hub#709: absent => [] => the `all` clauses render exactly as before the key existed.
   const platformCheckIps = params.platformCheckIps ?? [];
-  const blockClauses = buildEdgeClauses(blockEntries, params.baseline.excludedHosts, platformCheckIps);
+  // agency-orchestrator#220: absent => false => every clause renders exactly as before the key existed.
+  const cellEgressList = params.cellEgressList === true;
+  const blockClauses = buildEdgeClauses(blockEntries, params.baseline.excludedHosts, platformCheckIps, EDGE_CHUNK_CLAUSE_BUDGET, cellEgressList);
   if (!blockClauses.ok) {
     return wafEdgeSyncRefusal(zoneName, "invalid", `block: ${blockClauses.reason}`);
   }
-  const challengeClauses = buildEdgeClauses(challengeEntries, params.baseline.excludedHosts, platformCheckIps);
+  const challengeClauses = buildEdgeClauses(
+    challengeEntries,
+    params.baseline.excludedHosts,
+    platformCheckIps,
+    EDGE_CHUNK_CLAUSE_BUDGET,
+    cellEgressList,
+  );
   if (!challengeClauses.ok) {
     return wafEdgeSyncRefusal(zoneName, "invalid", `challenge: ${challengeClauses.reason}`);
   }
@@ -4239,7 +4253,11 @@ async function syncCustomRules(
   }
   // doubleyoup#903: the ASN challenge rule, placed with the list rules (after them). Its definition
   // comes from the job, so a job without the field keeps the zone's rule exactly as it is.
-  const asnChallengeRule = desiredAsnChallengeRule(params.asnChallenge, existingBaseline.get(EDGE_ASN_CHALLENGE_RULE_DESCRIPTION));
+  const asnChallengeRule = desiredAsnChallengeRule(
+    params.asnChallenge,
+    existingBaseline.get(EDGE_ASN_CHALLENGE_RULE_DESCRIPTION),
+    cellEgressList,
+  );
   if (asnChallengeRule !== null) {
     listRules.push(asnChallengeRule);
   }

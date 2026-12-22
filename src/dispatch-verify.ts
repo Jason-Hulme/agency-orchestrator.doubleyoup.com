@@ -84,6 +84,9 @@ export const DISPATCH_OPS = [
   "gcp-router-nat-ips-get",
   "ip-lock-cell-ips-set",
   "ip-lock-state",
+  // agency-orchestrator#220 — the cell egress IP list and the stale-cell-IP audit of the agency's own rules.
+  "ip-lock-egress-list-set",
+  "waf-cell-ip-audit",
   "gcp-instances-list",
   "gcp-instance-delete",
   "gcp-address-delete",
