@@ -616,12 +616,15 @@ const CLOUD_RUN_PROBE_PARAMS = {
 };
 const CLOUD_RUN_PROBE_REF_PARAMS = { project: "dy-agency-proof", region: "australia-southeast1", serviceName: "dy-run-probe" };
 
-// hub#93: the planning/49 twin block of src/dispatch-params.ts must stay BYTE-IDENTICAL with the app's
-// src/server/services/agency-dispatch-params.ts block. Both repos pin the SAME sha256 of the block (from
-// this marker up to, not including, the next section rule after it). Changing the block means changing
-// BOTH twins and BOTH pins in one go.
+// hub#93 / issue #1177: the planning/49 twin block of src/dispatch-params.ts is pinned PER REPO.
+// The app's src/server/services/agency-dispatch-params.ts block is a near-twin: both copies carry the
+// reserved-slug gate (isReservedSlotSlug / derivedSlotNameFor), but the sessions firewall helpers and
+// the terminal staging-config helpers are written differently in each repo. So the bytes, and the
+// sha256 pins, DIFFER between the repos; each repo pins its OWN block (from this marker up to, not
+// including, the next section rule after it). What must not drift is the ACCEPTED PARAMS SHAPES:
+// test/twin-parity.test.ts runs both blocks over the same inputs and asserts the same verdicts.
 const TWIN_BLOCK_START_MARKER = "// ── planning/49: the agency-side ephemeral-compute ops";
-const TWIN_BLOCK_SHA256 = "e6d8c709c7bcb8398101c221d4fb5405f5bdd8df31a496e6649606034b72df07";
+const TWIN_BLOCK_SHA256 = "66fa991ae42022abdead745ea0faedd5cb24e71a169e8741408ab08d61d24389";
 
 function planning49Job(op: DispatchJob["op"], params: unknown, nonce: string): DispatchJob {
   return sampleJob({ op, params: JSON.stringify(params), nonce });
@@ -1121,7 +1124,10 @@ describe("per-op params validation (Worker side — twin of the app's rules)", (
     // ingress bounds.
     expect(validateCfTunnelConfigParams({ tunnelId: okId, ingress: [] }).ok).toBe(false);
     expect(validateCfTunnelConfigParams({ tunnelId: okId, ingress: "x" }).ok).toBe(false);
-    expect(validateCfTunnelConfigParams({ tunnelId: okId, ingress: Array(21).fill(rule) }).ok).toBe(false);
+    // doubleyoup#451: no 20-rule budget any more (app#253); 1000 is only an input-size bound.
+    expect(validateCfTunnelConfigParams({ tunnelId: okId, ingress: Array(21).fill(rule) }).ok).toBe(true);
+    expect(validateCfTunnelConfigParams({ tunnelId: okId, ingress: Array(1000).fill(rule) }).ok).toBe(true);
+    expect(validateCfTunnelConfigParams({ tunnelId: okId, ingress: Array(1001).fill(rule) }).ok).toBe(false);
     // rule shape.
     expect(validateCfTunnelConfigParams({ tunnelId: okId, ingress: [{ hostname: "a.example.com" }] }).ok).toBe(false);
     expect(validateCfTunnelConfigParams({ tunnelId: okId, ingress: [{ hostname: "localhost", service: "http://x:9440" }] }).ok).toBe(false); // single-label host
@@ -1269,6 +1275,7 @@ describe("per-op params validation (Worker side — twin of the app's rules)", (
     expect(Object.keys(DISPATCH_OP_REGISTRY).sort()).toEqual([
       "agent-cli-event-key-install",
       "agent-cli-remove",
+      "backup-bucket-lock",
       "cache-purge",
       "cache-rule-upsert",
       "cf-graphql-read",
@@ -1296,12 +1303,15 @@ describe("per-op params validation (Worker side — twin of the app's rules)", (
       "edge-gate-deploy",
       "gcp-address-create",
       "gcp-address-delete",
+      "gcp-disk-quota-get",
+      "gcp-disk-resize",
       "gcp-disk-snapshot-create",
       "gcp-firewall-create",
       "gcp-firewall-delete",
       "gcp-firewall-get",
       "gcp-instance-create",
       "gcp-instance-delete",
+      "gcp-instance-disks-get",
       "gcp-instance-get",
       "gcp-instance-metadata-diff",
       "gcp-instance-remove-service-account",
@@ -1338,6 +1348,7 @@ describe("per-op params validation (Worker side — twin of the app's rules)", (
       "host-vm-set-boot-script",
       "host-vm-snapshot",
       "ip-lock-cell-ips-set",
+      "ip-lock-egress-list-set",
       "ip-lock-state",
       "media-backup-drive-token",
       "media-backup-full-archive-read",
@@ -1359,6 +1370,7 @@ describe("per-op params validation (Worker side — twin of the app's rules)", (
       "r2-site-key-revoke",
       "software-inventory-get",
       "tracking-param-rule-upsert",
+      "waf-cell-ip-audit",
       "waf-edge-sync",
       "waf-rule-upsert",
       "worker-route-delete",
@@ -2053,7 +2065,7 @@ describe("per-op params validation (Worker side — twin of the app's rules)", (
     });
   });
 
-  it("waf-rule-upsert: wp-admin additions and the IP list change ONLY the wp-admin rule — pinned texts for the orchestrator twin (agency-orchestrator#176)", () => {
+  it("waf-rule-upsert: wp-admin additions change ONLY the wp-admin rule; the IP list exempts every visitor rule — pinned texts for the orchestrator twin (agency-orchestrator#176, #206)", () => {
     const baseline = builtWafRules();
     // No additions and no list: byte-identical to the text before #176.
     expect(builtWafRules({ ...WAF_BUILD_INPUT, wpAdminCountryAdditions: [], wpAdminIpListReferenced: false })).toEqual(baseline);
@@ -2080,12 +2092,24 @@ describe("per-op params validation (Worker side — twin of the app's rules)", (
         "and not (ip.src in $doubleyoup_wpadmin_allow_ips)",
     );
 
-    // Every other rule, the action and the enabled flag stay exactly as the baseline builds them.
-    for (const changed of [withAdditions, withList, withBoth]) {
-      expect(changed.countryBlock).toEqual(baseline.countryBlock);
-      expect(changed.loginGate).toEqual(baseline.loginGate);
-      expect(changed.frontendGeo).toEqual(baseline.frontendGeo);
+    // Additions alone leave every other rule exactly as the baseline builds it.
+    expect(withAdditions.countryBlock).toEqual(baseline.countryBlock);
+    expect(withAdditions.loginGate).toEqual(baseline.loginGate);
+    expect(withAdditions.frontendGeo).toEqual(baseline.frontendGeo);
+    expect(withAdditions.execSkip).toEqual(baseline.execSkip);
+
+    // agency-orchestrator#206: the referenced list also exempts the other visitor rules (the login
+    // gate's `or` is wrapped first). The exec skip is not a protective rule and stays unchanged.
+    const exemption = " and not (ip.src in $doubleyoup_wpadmin_allow_ips)";
+    for (const changed of [withList, withBoth]) {
+      expect(changed.countryBlock).toEqual({ ...baseline.countryBlock, expression: `${EXPECTED_COUNTRY_BLOCK_EXPRESSION}${exemption}` });
+      expect(changed.loginGate).toEqual({ ...baseline.loginGate, expression: `(${EXPECTED_LOGIN_GATE_EXPRESSION})${exemption}` });
+      expect(changed.frontendGeo).toEqual({ ...baseline.frontendGeo, expression: `${EXPECTED_FRONTEND_GEO_EXPRESSION}${exemption}` });
       expect(changed.execSkip).toEqual(baseline.execSkip);
+    }
+
+    // The action and the enabled flag of the wp-admin rule stay as the baseline builds them.
+    for (const changed of [withAdditions, withList, withBoth]) {
       expect(changed.wpAdminGeo.action).toBe("block");
       expect(changed.wpAdminGeo.enabled).toBe(true);
       expect(changed.wpAdminGeo.description).toBe(WAF_WPADMIN_GEO_DESCRIPTION);
@@ -4863,7 +4887,7 @@ describe("per-op params validation (Worker side — twin of the app's rules)", (
     expect(validateGcpFirewallCreateParams({ ...sessionsRule, ruleName: "dy-cell-australia-southeast2-run-to-nodes", sourceRanges: ["10.20.4.0/24"] }).ok).toBe(true);
   });
 
-  it("the planning/49 twin block is byte-identical with the app copy (pinned sha256 — change BOTH twins and BOTH pins together)", async () => {
+  it("the planning/49 twin block matches this repo's pin (per-repo pin — the app copy is a near-twin; shapes are checked in twin-parity.test.ts)", async () => {
     const start = dispatchParamsSource.indexOf(TWIN_BLOCK_START_MARKER);
     const end = dispatchParamsSource.indexOf("\n// ── shared", start);
     expect(start).toBeGreaterThan(-1);
@@ -7330,7 +7354,7 @@ describe("POST /actuate route", () => {
     expect(calls.every((call) => call.method === "GET")).toBe(true);
   });
 
-  it("waf-rule-upsert: the agency's wp-admin IP list — present (even empty) is referenced, absent is missing, never its items (agency-orchestrator#176)", async () => {
+  it("waf-rule-upsert: the agency's wp-admin IP list — present (even empty) is referenced and exempts every visitor rule, absent is missing, never its items (agency-orchestrator#176, #206)", async () => {
     vi.setSystemTime(new Date(FREEZE_MS));
     const [countryBlock, wpAdminGeo, loginGate, frontendGeo, execSkip] = expectedWafRules();
     const existing = [
@@ -7344,9 +7368,15 @@ describe("POST /actuate route", () => {
     // The list's own metadata says it is EMPTY: an empty-but-present list is still referenced.
     const agencyList = { id: "list-agency", name: "doubleyoup_wpadmin_allow_ips", kind: "ip", num_items: 0 };
     const cases = [
-      { lists: [foreignList, agencyList], state: "referenced", clause: true },
-      { lists: [foreignList], state: "missing", clause: false },
-      { lists: [], state: "missing", clause: false },
+      {
+        lists: [foreignList, agencyList],
+        state: "referenced",
+        clause: true,
+        // agency-orchestrator#206: every visitor rule gains the exemption; the exec skip stays.
+        patched: ["rule-country", "rule-wpadmin", "rule-login", "rule-frontend"],
+      },
+      { lists: [foreignList], state: "missing", clause: false, patched: ["rule-wpadmin"] },
+      { lists: [], state: "missing", clause: false, patched: ["rule-wpadmin"] },
     ] as const;
     for (const testCase of cases) {
       vi.restoreAllMocks();
@@ -7367,11 +7397,20 @@ describe("POST /actuate route", () => {
       // The result never carries the list's items or a count.
       expect(JSON.stringify(body)).not.toMatch(/num_items|items/);
       const writes = calls.filter((call) => call.method !== "GET");
-      // Only the wp-admin rule changes.
-      expect(writes.map((call) => `${call.method} ${call.path}`)).toEqual(["PATCH /client/v4/zones/zone-1/rulesets/rs-1/rules/rule-wpadmin"]);
+      // Without the list only the wp-admin rule changes (the additions); with it every visitor rule does.
+      const expectedWrites = testCase.patched.map((ruleId) => `PATCH /client/v4/zones/zone-1/rulesets/rs-1/rules/${ruleId}`);
+      expect(writes.map((call) => `${call.method} ${call.path}`)).toEqual(expectedWrites);
       let expectedExpression = EXPECTED_WPADMIN_GEO_EXPRESSION.replace('"PH" "IN"})', '"PH" "IN" "DE"})');
       if (testCase.clause) expectedExpression += " and not (ip.src in $doubleyoup_wpadmin_allow_ips)";
-      expect(writes[0]?.body?.expression).toBe(expectedExpression);
+      const wpAdminWrite = writes.find((call) => call.path.endsWith("/rules/rule-wpadmin"));
+      expect(wpAdminWrite?.body?.expression).toBe(expectedExpression);
+      if (testCase.clause) {
+        const exemption = " and not (ip.src in $doubleyoup_wpadmin_allow_ips)";
+        const writtenExpression = (ruleId: string) => writes.find((call) => call.path.endsWith(`/rules/${ruleId}`))?.body?.expression;
+        expect(writtenExpression("rule-country")).toBe(`${countryBlock.expression}${exemption}`);
+        expect(writtenExpression("rule-login")).toBe(`(${loginGate.expression})${exemption}`);
+        expect(writtenExpression("rule-frontend")).toBe(`${frontendGeo.expression}${exemption}`);
+      }
       // ONE metadata read of the zone's account lists; never an items endpoint.
       expect(calls.filter((call) => call.path.includes("/rules/lists"))).toEqual([
         { method: "GET", path: "/client/v4/accounts/acct-1/rules/lists", body: undefined },
@@ -8148,11 +8187,11 @@ describe("POST /actuate route", () => {
     vi.setSystemTime(new Date(FREEZE_MS));
     const job = sshKeysJob();
     const signature = await signAsApp(job, privateKey);
-    const calls = mockSshKeysAgent({ ok: true, slug: "geelongns", count: 1, generation: 42 });
+    const calls = mockSshKeysAgent({ ok: true, slug: "geelongns", count: 1, generation: 42, transportRevocationsEnforced: true });
 
     const response = await worker.fetch(actuateRequest({ job, signature }), envWith());
     expect(response.status).toBe(200);
-    expect(await response.json()).toEqual({ ok: true, op: "provision-ssh-keys", slug: "geelongns", count: 1, generation: 42 });
+    expect(await response.json()).toEqual({ ok: true, op: "provision-ssh-keys", slug: "geelongns", count: 1, generation: 42, transportRevocationsEnforced: true });
     expect(calls).toHaveLength(1);
     const call = calls[0];
     expect(call.url).toBe(`${SSH_KEYS_GATEWAY_URL}/provision-ssh-keys`);
@@ -8173,11 +8212,11 @@ describe("POST /actuate route", () => {
     vi.setSystemTime(new Date(FREEZE_MS));
     const job = sshKeysJob({ params: JSON.stringify({ ...SSH_KEYS_JOB_PARAMS, authorizedKeys: [] }) });
     const signature = await signAsApp(job, privateKey);
-    const calls = mockSshKeysAgent({ ok: true, slug: "geelongns", count: 0, generation: 42 });
+    const calls = mockSshKeysAgent({ ok: true, slug: "geelongns", count: 0, generation: 42, transportRevocationsEnforced: true });
 
     const response = await worker.fetch(actuateRequest({ job, signature }), envWith());
     expect(response.status).toBe(200);
-    expect(await response.json()).toEqual({ ok: true, op: "provision-ssh-keys", slug: "geelongns", count: 0, generation: 42 });
+    expect(await response.json()).toEqual({ ok: true, op: "provision-ssh-keys", slug: "geelongns", count: 0, generation: 42, transportRevocationsEnforced: true });
     expect(calls[0].body.authorizedKeys).toEqual([]);
   });
 

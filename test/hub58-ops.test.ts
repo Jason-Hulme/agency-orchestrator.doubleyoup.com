@@ -47,8 +47,10 @@ const dispatchParamsSource: string = rawDispatchParamsSource as string;
 
 const TWIN_BLOCK_START_MARKER = "// ── hub#58: syd through its Worker";
 const TWIN_BLOCK_END_MARKER = "\n// ── planning/49: the agency-side ephemeral-compute ops";
-// The app's src/server/services/agency-dispatch-params-hub58.test.ts pins the SAME value.
-const TWIN_BLOCK_SHA256 = "9e9c0b9873876c81166b82b6af192316c282a9583b2479a2b70510ad34ee4dcd";
+// The app's src/server/services/agency-dispatch-params-hub58.test.ts pins the SAME value: this
+// block IS byte-identical with the app copy (issue #1177 restored that after the Worker copy
+// missed the hub#882 `backup` role).
+const TWIN_BLOCK_SHA256 = "3d78c52f5e4d73eb4a0de4cb3d608ee9912e69e84fb1205f8dd2e41ceb79c68b";
 
 const TUNNEL_ID = "025cb230-c588-43f3-ad76-cce2869aefdd";
 const CF_ACCOUNT_ID = "acct-cf-1";
@@ -118,6 +120,9 @@ describe("gcp-disk-snapshot-create params (twin of the app's rules)", () => {
       "dy-gw-syd-1",
       "dy-web-australia-southeast2-1",
       "dy-gateway-australia-southeast2-1",
+      // hub#882: the per-cell media backup VM is a cell node too.
+      "dy-backup-syd-1",
+      "dy-backup-australia-southeast2-1",
     ]) {
       expect(validateGcpDiskSnapshotCreateParams({ ...good, instance, extra: "dropped" })).toEqual({
         ok: true,
@@ -126,8 +131,10 @@ describe("gcp-disk-snapshot-create params (twin of the app's rules)", () => {
     }
   });
 
-  it("refuses the control-plane VM and any VM that is not a cell node", () => {
-    for (const instance of ["dy-cp-1", "dy-cp-syd-1", "gke-node-1", "dy-web", "dy-web-syd", "dy-web-syd-1-extra-", "DY-WEB-SYD-1", "dy-db-syd-1"]) {
+  it("refuses the platform control-plane VM and any VM that is not a cell node", () => {
+    // "dy-cp-1" is the legacy platform VM name: kept as a negative case until move-plan Part D (the old VM's
+    // deletion). "aireply-platform-1" is its replacement after the hub#1218 move; neither is a cell node.
+    for (const instance of ["aireply-platform-1", "dy-cp-1", "dy-cp-syd-1", "gke-node-1", "dy-web", "dy-web-syd", "dy-web-syd-1-extra-", "DY-WEB-SYD-1", "dy-db-syd-1"]) {
       expect(errorText(validateGcpDiskSnapshotCreateParams({ ...good, instance }))).toMatch(/^instance must be a cell node VM name/);
     }
   });
@@ -694,13 +701,15 @@ describe("gcp-instance-remove-service-account params (twin of the app's rules)",
       ok: true,
       params: good,
     });
-    for (const name of ["dy-web-syd-1", "dy-file-syd-1", "dy-gw-syd-1", "dy-web-australia-southeast2-1"]) {
+    for (const name of ["dy-web-syd-1", "dy-file-syd-1", "dy-gw-syd-1", "dy-web-australia-southeast2-1", "dy-backup-syd-1"]) {
       expect(validateGcpInstanceRemoveServiceAccountParams({ ...good, name }).ok).toBe(true);
     }
   });
 
-  it("refuses the control-plane VM, any non-node name, and malformed fields", () => {
-    for (const name of ["dy-cp-1", "gitea", "dy-web-syd", "DY-WEB-SYD-1", ""]) {
+  it("refuses the platform control-plane VM, any non-node name, and malformed fields", () => {
+    // "dy-cp-1" is the legacy platform VM name: kept as a negative case until move-plan Part D (the old VM's
+    // deletion). "aireply-platform-1" is its replacement after the hub#1218 move; neither is a cell node.
+    for (const name of ["aireply-platform-1", "dy-cp-1", "gitea", "dy-web-syd", "DY-WEB-SYD-1", ""]) {
       expect(errorText(validateGcpInstanceRemoveServiceAccountParams({ ...good, name }))).toMatch(/^name must be a cell node VM name/);
     }
     expect(validateGcpInstanceRemoveServiceAccountParams({ ...good, project: "Bad" }).ok).toBe(false);

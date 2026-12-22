@@ -2,6 +2,8 @@
 // log line, the setup refusal without an admin list, and the three signed ops.
 
 import { describe, it, expect, vi, afterEach, beforeAll } from "vitest";
+// Vite's `?raw` suffix: the shipped wrangler.toml as text, so the test reads the real PLATFORM_IPS value.
+import wranglerTomlText from "../wrangler.toml?raw";
 import worker from "../src/index.js";
 import type { Env } from "../src/env.js";
 import { type DispatchJob, canonicalizeDispatchJob } from "../src/dispatch-verify.js";
@@ -239,6 +241,15 @@ describe("ip-lock matcher", () => {
   it("an empty or unset list matches nothing", () => {
     expect(contains("", "192.0.2.7")).toBe(false);
     expect(listContains(parseIpList(undefined, "admin"), parseIpAddress("192.0.2.7")!)).toBe(false);
+  });
+
+  it("reads the shipped PLATFORM_IPS from wrangler.toml as the two platform addresses", () => {
+    const match = wranglerTomlText.match(/^PLATFORM_IPS = "([^"]*)"/m);
+    expect(match).not.toBeNull();
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const list = parseIpList(match![1], "platform");
+    expect(list.map(formatIpNetwork)).toEqual(["34.116.81.90", "34.116.116.128"]);
+    expect(warnSpy).not.toHaveBeenCalled();
   });
 
   it("refuses a prefix on a caller address and an over-long value", () => {

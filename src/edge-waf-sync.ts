@@ -64,9 +64,25 @@
 // clauses therefore gets two writes (gain, then lose). The actuator writes: creates, then gain
 // patches, then lose patches, then deletes. A changed ban (a site that gained a domain) is in force
 // on its old hosts until its new clause has landed — there is never a gap.
+//
+// THE AGENCY IP LIST (agency-orchestrator#206). When the agency's account holds the IP list
+// `doubleyoup_wpadmin_allow_ips`, every rule this module builds (the chunks, the list rules, the ASN
+// challenge, xmlrpc and the probe paths) ends with ` and not (ip.src in $doubleyoup_wpadmin_allow_ips)`
+// (WPADMIN_ALLOW_IP_LIST_EXEMPTION), so the agency's own office or VPN IPs pass them. A chunk carries it
+// ONCE, after the bot guard, never once per clause; the chunk budget counts it, and the chunk parser
+// reads a chunk with or without it, so a list that appears or goes rewrites the chunks in place. With
+// no list every expression is byte-identical to the text before #206.
 
 import { PROBE_PATH_PATTERNS, type ProbePathPatterns } from "./edge-probe-paths-patterns.js";
-import { WAF_EXPRESSION_MAX_LENGTH, WAF_RULE_DESCRIPTIONS, type WafRule } from "./edge-waf-rule.js";
+import {
+  CELL_EGRESS_EXEMPTION,
+  CELL_EGRESS_LIST_NAME,
+  WAF_EXPRESSION_MAX_LENGTH,
+  WAF_RULE_DESCRIPTIONS,
+  type WafRule,
+} from "./edge-waf-rule.js";
+import { WPADMIN_ALLOW_IP_LIST_EXEMPTION } from "./edge-wpadmin-access.js";
+import { formatIpNetwork, networkContains, parseIpNetwork, type IpNetwork } from "./ip-lock.js";
 
 /** The stable identity of the sixth baseline rule: block /xmlrpc.php zone-wide (spec decision D1). */
 export const WAF_XMLRPC_DESCRIPTION = "doubleyoup-xmlrpc";
@@ -97,11 +113,21 @@ export const WAF_SYNC_BASELINE_DESCRIPTIONS: readonly string[] = [
 
 export const EDGE_ASN_CHALLENGE_RULE_DESCRIPTION = "doubleyoup-edge-asn-challenge";
 
-/** The ASN challenge rule for a validated, non-empty, ascending ASN set. */
-export function buildEdgeAsnChallengeRule(asns: readonly number[]): WafRule {
+/**
+ * The ASN challenge rule for a validated, non-empty, ascending ASN set. `cellEgressList`
+ * (agency-orchestrator#220) spares the cell egress list: a challenged ASN can be the cloud network the
+ * agency's cell egresses from. `ipListReferenced` (agency-orchestrator#206) spares the agency's own IP
+ * list. Both exemptions go after the bot guard, which is a chain of `and` terms; the agency list comes
+ * first, the same order as in the wp-admin geo rule.
+ */
+export function buildEdgeAsnChallengeRule(asns: readonly number[], cellEgressList = false, ipListReferenced = false): WafRule {
+  let expression = withIpListExemption(withBotGuard(`ip.src.asnum in {${asns.join(" ")}}`), ipListReferenced);
+  if (cellEgressList) {
+    expression += CELL_EGRESS_EXEMPTION;
+  }
   return {
     description: EDGE_ASN_CHALLENGE_RULE_DESCRIPTION,
-    expression: withBotGuard(`ip.src.asnum in {${asns.join(" ")}}`),
+    expression,
     action: "managed_challenge",
     enabled: true,
   };
@@ -161,10 +187,10 @@ export function edgeListBoundZone(description: string | undefined): string | nul
 }
 
 /** The rule of one app list: always enabled, like the chunk rules, and bot-guarded like every ban. */
-export function buildEdgeListRule(kind: EdgeListKind): WafRule {
+export function buildEdgeListRule(kind: EdgeListKind, ipListReferenced = false): WafRule {
   return {
     description: edgeListRuleDescription(kind),
-    expression: withBotGuard(`ip.src in $${edgeListName(kind)}`),
+    expression: withIpListExemption(withBotGuard(`ip.src in $${edgeListName(kind)}`), ipListReferenced),
     action: edgeChunkAction(kind),
     enabled: true,
   };
@@ -187,20 +213,40 @@ export function withBotGuard(expression: string): string {
 export const BOT_GUARD_LENGTH = BOT_GUARD_PREFIX.length + BOT_GUARD_SUFFIX.length;
 
 /**
+ * `<expression> and not (ip.src in $doubleyoup_wpadmin_allow_ips)` when the agency's IP list exists
+ * (agency-orchestrator#206), else the expression unchanged (Cloudflare refuses a rule that names a list
+ * that does not exist). Every expression here ends in a bot guard, a `{...}` set or a `(...)` group, or
+ * is a chain of `and`, so the appended `and` applies to the whole expression.
+ */
+export function withIpListExemption(expression: string, ipListReferenced: boolean): string {
+  if (!ipListReferenced) {
+    return expression;
+  }
+  return `${expression}${WPADMIN_ALLOW_IP_LIST_EXEMPTION}`;
+}
+
+/**
  * The inner expression of a bot-guarded expression, or the expression itself when it is not wrapped
  * (a chunk written before the guard existed, or edited by hand). Unwrapped only when the opening
  * parenthesis closes exactly before the suffix, so `(a) or (b) and not cf.client.bot` is not cut.
+ * A chunk may also end with the agency IP-list exemption after the guard (agency-orchestrator#206):
+ * it is read past, so a chunk written with or without it gives the same clauses, and a change of the
+ * list's state rewrites the chunk instead of treating it as hand-edited.
  */
 export function withoutBotGuard(expression: string): string {
-  if (!expression.startsWith(BOT_GUARD_PREFIX) || !expression.endsWith(BOT_GUARD_SUFFIX)) {
+  let guardedExpression = expression;
+  if (guardedExpression.endsWith(WPADMIN_ALLOW_IP_LIST_EXEMPTION)) {
+    guardedExpression = guardedExpression.slice(0, guardedExpression.length - WPADMIN_ALLOW_IP_LIST_EXEMPTION.length);
+  }
+  if (!guardedExpression.startsWith(BOT_GUARD_PREFIX) || !guardedExpression.endsWith(BOT_GUARD_SUFFIX)) {
     return expression;
   }
-  const innerEnd = expression.length - BOT_GUARD_SUFFIX.length;
-  const closingIndex = indexOfMatchingParenthesis(expression, 0);
+  const innerEnd = guardedExpression.length - BOT_GUARD_SUFFIX.length;
+  const closingIndex = indexOfMatchingParenthesis(guardedExpression, 0);
   if (closingIndex !== innerEnd) {
     return expression;
   }
-  return expression.slice(BOT_GUARD_PREFIX.length, innerEnd);
+  return guardedExpression.slice(BOT_GUARD_PREFIX.length, innerEnd);
 }
 
 /** The index of the `)` that closes the `(` at `openIndex`, outside quoted strings, or -1. */
@@ -254,6 +300,22 @@ export const EDGE_CHUNK_MAX_LENGTH = 4000;
  * guard that wraps them (D4), so a wrapped chunk still fits in EDGE_CHUNK_MAX_LENGTH.
  */
 export const EDGE_CHUNK_CLAUSE_BUDGET = EDGE_CHUNK_MAX_LENGTH - BOT_GUARD_LENGTH;
+
+/**
+ * The clause budget of a chunk for the agency IP list's state (agency-orchestrator#206): with the list,
+ * the exemption after the bot guard takes its characters too, so a full chunk still fits in
+ * EDGE_CHUNK_MAX_LENGTH. Without it, EDGE_CHUNK_CLAUSE_BUDGET exactly, so the packing is as before.
+ *
+ * A chunk packed full while the list was missing keeps its clauses when the list appears (packing is
+ * sticky), so it can end up to the exemption's length over EDGE_CHUNK_MAX_LENGTH. That is still under
+ * Cloudflare's limit: the 96-character margin holds the 50-character exemption.
+ */
+export function edgeChunkClauseBudget(ipListReferenced: boolean): number {
+  if (!ipListReferenced) {
+    return EDGE_CHUNK_CLAUSE_BUDGET;
+  }
+  return EDGE_CHUNK_CLAUSE_BUDGET - WPADMIN_ALLOW_IP_LIST_EXEMPTION.length;
+}
 
 /** Joins two clauses inside a chunk expression. */
 const CLAUSE_SEPARATOR = " or ";
@@ -341,10 +403,10 @@ export type XmlrpcRuleVerdict = { ok: true; rule: WafRule } | { ok: false; reaso
  * `allowHosts` (hub planning/57 §9.2) are spared, in the signed order. No length check: the actuator
  * uses `buildCheckedXmlrpcRule`.
  */
-export function buildXmlrpcRule(enabled: boolean, allowHosts: readonly string[] = []): WafRule {
+export function buildXmlrpcRule(enabled: boolean, allowHosts: readonly string[] = [], ipListReferenced = false): WafRule {
   return {
     description: WAF_XMLRPC_DESCRIPTION,
-    expression: wafXmlrpcExpression(allowHosts),
+    expression: withIpListExemption(wafXmlrpcExpression(allowHosts), ipListReferenced),
     action: "block",
     enabled,
   };
@@ -354,8 +416,8 @@ export function buildXmlrpcRule(enabled: boolean, allowHosts: readonly string[] 
  * `buildXmlrpcRule` with Cloudflare's expression limit enforced: a host list too long for one
  * expression is refused with a reason, never cut short (a dropped host would block its XML-RPC).
  */
-export function buildCheckedXmlrpcRule(enabled: boolean, allowHosts: readonly string[]): XmlrpcRuleVerdict {
-  const rule = buildXmlrpcRule(enabled, allowHosts);
+export function buildCheckedXmlrpcRule(enabled: boolean, allowHosts: readonly string[], ipListReferenced = false): XmlrpcRuleVerdict {
+  const rule = buildXmlrpcRule(enabled, allowHosts, ipListReferenced);
   if (rule.expression.length > WAF_EXPRESSION_MAX_LENGTH) {
     return {
       ok: false,
@@ -452,14 +514,16 @@ export type ProbePathsRuleVerdict = { ok: true; rule: WafRule } | { ok: false; r
 
 /**
  * The probe-path rule. `enabled` false gives the same rule, switched off: the actuator writes that only
- * over an existing copy (the switch is off, so it creates nothing).
+ * over an existing copy (the switch is off, so it creates nothing). The length check counts the agency
+ * IP-list exemption (agency-orchestrator#206) when the list exists.
  */
 export function buildProbePathsRule(
   excludedHosts: readonly string[],
   enabled: boolean,
   patterns: ProbePathPatterns = PROBE_PATH_PATTERNS,
+  ipListReferenced = false,
 ): ProbePathsRuleVerdict {
-  const expression = probePathsExpression(excludedHosts, patterns);
+  const expression = withIpListExemption(probePathsExpression(excludedHosts, patterns), ipListReferenced);
   if (expression.length > WAF_EXPRESSION_MAX_LENGTH) {
     return {
       ok: false,
@@ -480,11 +544,14 @@ export function buildProbePathsRule(
   };
 }
 
-/** A chunk rule body. Chunk rules are always enabled: `baseline.enabled` switches only the baseline. */
-export function buildEdgeChunkRule(kind: EdgeChunkKind, chunkNumber: number, clauses: readonly string[]): WafRule {
+/**
+ * A chunk rule body. Chunk rules are always enabled: `baseline.enabled` switches only the baseline.
+ * The agency IP-list exemption (agency-orchestrator#206) is added once, after the bot guard.
+ */
+export function buildEdgeChunkRule(kind: EdgeChunkKind, chunkNumber: number, clauses: readonly string[], ipListReferenced = false): WafRule {
   return {
     description: edgeChunkDescription(kind, chunkNumber),
-    expression: withBotGuard(joinChunkClauses(clauses)),
+    expression: withIpListExemption(withBotGuard(joinChunkClauses(clauses)), ipListReferenced),
     action: edgeChunkAction(kind),
     enabled: true,
   };
@@ -597,9 +664,21 @@ function decodedQueryContains(query: string): string {
  * platform's check IPs (hub#709). Splitting measures every clause through its maker, so the longer
  * `all` clause and the country exemption are counted with no extra step. Only `all` gets the IP
  * exemption: an ip, User-Agent or query ban names a client the platform's checks never are.
+ *
+ * `cellEgressList` (agency-orchestrator#220) appends the cell egress exemption to the two clause forms
+ * that match generic traffic: `all` (Under Attack) and a site country deny (a cell can egress from a
+ * denied country). An ip, User-Agent or query ban names one client and is left as it is.
  */
-function clauseMakersFor(entry: EdgeClauseEntry, platformCheckIps: readonly string[]): Array<(hostTest: string) => string> {
+function clauseMakersFor(
+  entry: EdgeClauseEntry,
+  platformCheckIps: readonly string[],
+  cellEgressList: boolean,
+): Array<(hostTest: string) => string> {
   const makers: Array<(hostTest: string) => string> = [];
+  let cellEgressExemption = "";
+  if (cellEgressList) {
+    cellEgressExemption = CELL_EGRESS_EXEMPTION;
+  }
   const countries = countryExemption(entry.countriesNotIn);
   const queries = sortedUnique(entry.queries ?? []);
   // The validator allows no `"` and no `\` in a User-Agent or a query, so neither can leave its quoted
@@ -635,11 +714,11 @@ function clauseMakersFor(entry: EdgeClauseEntry, platformCheckIps: readonly stri
   if (deniedCountries.length > 0) {
     const quotedCountries = deniedCountries.map((country) => `"${country}"`);
     const countryTest = `ip.geoip.country in {${quotedCountries.join(" ")}}`;
-    makers.push((hostTest) => `(${countryTest} and ${hostTest})`);
+    makers.push((hostTest) => `(${countryTest} and ${hostTest}${cellEgressExemption})`);
   }
   if (entry.all) {
     const checkExemption = platformCheckExemption(platformCheckIps);
-    makers.push((hostTest) => `(${hostTest} and ${STATIC_FILE_EXEMPTION}${checkExemption})`);
+    makers.push((hostTest) => `(${hostTest} and ${STATIC_FILE_EXEMPTION}${checkExemption}${cellEgressExemption})`);
   }
   return makers;
 }
@@ -678,17 +757,19 @@ function largestFittingGroupSize(sortedHosts: readonly string[], fixedLength: nu
  *     largest size G that fits, so the split depends only on the entry (deterministic);
  *   - a GLOBAL clause cannot be split (its host test is a NEGATED set: splitting it would widen it),
  *     and neither can an IP list too long for even one host. Both are refused, before any write.
- * `platformCheckIps` (hub#709, [] for none) is exempted from every `all` clause.
+ * `platformCheckIps` (hub#709, [] for none) is exempted from every `all` clause. `cellEgressList`
+ * (agency-orchestrator#220) exempts the cell egress list from every `all` and site country deny clause.
  */
 export function buildEdgeClauses(
   entries: readonly EdgeClauseEntry[],
   excludedHosts: readonly string[],
   platformCheckIps: readonly string[] = [],
   maxLength: number = EDGE_CHUNK_CLAUSE_BUDGET,
+  cellEgressList = false,
 ): EdgeClausesVerdict {
   const clauses = new Set<string>();
   for (const entry of entries) {
-    const makers = clauseMakersFor(entry, platformCheckIps);
+    const makers = clauseMakersFor(entry, platformCheckIps, cellEgressList);
     if (entry.hosts.length === 0) {
       const hostTest = globalHostTest(excludedHosts);
       for (const makeClause of makers) {
@@ -756,6 +837,9 @@ const GRAMMAR_STATIC_EXEMPTION = STATIC_FILE_EXEMPTION.replace(/[.*+?^${}()|[\]\
 const GRAMMAR_PLATFORM_CHECK_EXEMPTION = String.raw`(?: and not ip\.src in ${GRAMMAR_IP_SET})?`;
 // hub planning/57 §11.2: a site country deny names a non-empty country set.
 const GRAMMAR_COUNTRY_SET = String.raw`\{"[A-Z]{2}"(?: "[A-Z]{2}")*\}`;
+// agency-orchestrator#220: an `all` or country deny clause may end with the cell egress exemption. A
+// chunk written with it, or without it, is still ours, so a run that adds or drops the key rewrites it.
+const GRAMMAR_CELL_EGRESS_EXEMPTION = `(?:${CELL_EGRESS_EXEMPTION.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")})?`;
 const EDGE_CLAUSE_GRAMMAR: readonly RegExp[] = [
   new RegExp(String.raw`^\(ip\.src in ${GRAMMAR_IP_SET}${GRAMMAR_QUERY_TEST} and ${GRAMMAR_HOST_TEST}${GRAMMAR_COUNTRY_EXEMPTION}\)$`),
   new RegExp(
@@ -763,8 +847,11 @@ const EDGE_CLAUSE_GRAMMAR: readonly RegExp[] = [
       String.raw`${GRAMMAR_HOST_TEST}${GRAMMAR_COUNTRY_EXEMPTION}\)$`,
   ),
   new RegExp(String.raw`^\(${GRAMMAR_DECODED_QUERY_CONTAINS} and ${GRAMMAR_HOST_TEST}${GRAMMAR_COUNTRY_EXEMPTION}\)$`),
-  new RegExp(String.raw`^\(${GRAMMAR_HOST_TEST} and ${GRAMMAR_STATIC_EXEMPTION}${GRAMMAR_PLATFORM_CHECK_EXEMPTION}\)$`),
-  new RegExp(String.raw`^\(ip\.geoip\.country in ${GRAMMAR_COUNTRY_SET} and ${GRAMMAR_HOST_TEST}\)$`),
+  new RegExp(
+    String.raw`^\(${GRAMMAR_HOST_TEST} and ${GRAMMAR_STATIC_EXEMPTION}${GRAMMAR_PLATFORM_CHECK_EXEMPTION}` +
+      String.raw`${GRAMMAR_CELL_EGRESS_EXEMPTION}\)$`,
+  ),
+  new RegExp(String.raw`^\(ip\.geoip\.country in ${GRAMMAR_COUNTRY_SET} and ${GRAMMAR_HOST_TEST}${GRAMMAR_CELL_EGRESS_EXEMPTION}\)$`),
 ];
 
 /**
@@ -977,4 +1064,159 @@ export function planStickyChunks(
     }
   }
   return plans;
+}
+
+// ── waf-cell-ip-audit (agency-orchestrator#220) ──────────────────────────────────────────────────
+// An agency's own rules can name a cell egress IP by hand (a skip rule for the cell, say). When the
+// cell's IP changes, such a rule still names the old one, and the cell's calls start to hit the
+// agency's challenges. The audit finds these rules in the zone's custom rules; it never changes one.
+
+/** One rule of the zone's custom ruleset, as the audit reads it. */
+export interface AuditedWafRule {
+  id?: string;
+  description?: string;
+  expression?: string;
+  action?: string;
+  enabled?: boolean;
+}
+
+interface AuditedRuleIdentity {
+  ruleId: string;
+  description: string;
+  action: string;
+  enabled: boolean;
+}
+
+/** One finding of the audit: a rule that still names a retired cell IP, or one that names an IP list. */
+export type WafCellIpAuditFinding =
+  | (AuditedRuleIdentity & {
+      kind: "stale-ips";
+      /** The rule's entries that are a retired cell IP or a CIDR that covers one. */
+      retiredEntries: string[];
+      /** The current cell IPs that the rule's entries do not cover. */
+      missingCurrentIps: string[];
+    })
+  | (AuditedRuleIdentity & {
+      kind: "list-reference";
+      /** The name of the IP list the rule tests `ip.src` against. The audit does not read lists. */
+      listReference: string;
+    });
+
+// `ip.src` compared with a set, a list or one address: `ip.src in {...}`, `ip.src in $name`,
+// `ip.src eq X`, `ip.src ne X` (and the `==` / `!=` spellings). A `not` in front changes nothing for
+// the audit: the rule still names the entries. The lookbehind and the `\s` after `src` keep out
+// other fields such as `ip.src.asnum` and `ip.src.country`.
+const IP_SRC_TEST_RE = /(?<![A-Za-z0-9_.])ip\.src\s+(?:in|eq|ne|==|!=)\s*(\{[^}]*\}|\$[A-Za-z0-9_.]+|[0-9A-Fa-f:.\/]+)/g;
+
+// Cloudflare's own managed lists ($cf.open_proxies and the like) never hold a cell IP.
+const CLOUDFLARE_MANAGED_LIST_PREFIX = "cf.";
+
+/** The literal IP entries and the list names that one rule expression tests `ip.src` against. */
+export function extractIpSrcOperands(expression: string): { entries: IpNetwork[]; listNames: string[] } {
+  const entries: IpNetwork[] = [];
+  const listNames: string[] = [];
+  for (const match of expression.matchAll(IP_SRC_TEST_RE)) {
+    const operand = match[1];
+    if (operand.startsWith("$")) {
+      const listName = operand.slice(1);
+      if (!listNames.includes(listName)) {
+        listNames.push(listName);
+      }
+      continue;
+    }
+    let entryTexts: string[] = [operand];
+    if (operand.startsWith("{")) {
+      entryTexts = operand.slice(1, -1).split(/\s+/);
+    }
+    for (const entryText of entryTexts) {
+      if (entryText.length === 0) {
+        continue;
+      }
+      // An entry the parser does not know (an IP range "a..b", say) is skipped: the audit only reports
+      // what it can read, it never guesses.
+      const network = parseIpNetwork(entryText);
+      if (network !== null) {
+        entries.push(network);
+      }
+    }
+  }
+  return { entries, listNames };
+}
+
+/**
+ * Audit the zone's custom rules for stale cell IPs. Only rules the platform does not own are read:
+ * the platform's own rules are rebuilt by waf-edge-sync. All the literal `ip.src` entries of one rule
+ * are checked together, so a rule whose `or` chain names the old IP and every new one is not reported.
+ */
+export function auditWafRulesForCellIps(
+  rules: readonly AuditedWafRule[],
+  currentIps: readonly string[],
+  retiredIps: readonly string[],
+): WafCellIpAuditFinding[] {
+  const currentNetworks = parseAuditInput(currentIps);
+  const retiredNetworks = parseAuditInput(retiredIps);
+  const findings: WafCellIpAuditFinding[] = [];
+  for (const rule of rules) {
+    if (classifyWafRuleDescription(rule.description).owner !== "foreign") {
+      continue;
+    }
+    if (typeof rule.expression !== "string") {
+      continue;
+    }
+    const identity: AuditedRuleIdentity = {
+      ruleId: rule.id ?? "",
+      description: rule.description ?? "",
+      action: rule.action ?? "",
+      enabled: rule.enabled !== false,
+    };
+    const { entries, listNames } = extractIpSrcOperands(rule.expression);
+
+    const retiredEntries: string[] = [];
+    for (const entry of entries) {
+      const coversRetiredIp = retiredNetworks.some((retired) => networkContains(entry, retired.network));
+      if (!coversRetiredIp) {
+        continue;
+      }
+      const entryText = formatIpNetwork(entry);
+      if (!retiredEntries.includes(entryText)) {
+        retiredEntries.push(entryText);
+      }
+    }
+    if (retiredEntries.length > 0) {
+      const missingCurrentIps: string[] = [];
+      for (const current of currentNetworks) {
+        const covered = entries.some((entry) => networkContains(entry, current.network));
+        if (!covered) {
+          missingCurrentIps.push(current.text);
+        }
+      }
+      if (missingCurrentIps.length > 0) {
+        findings.push({ ...identity, kind: "stale-ips", retiredEntries, missingCurrentIps });
+      }
+    }
+
+    for (const listName of listNames) {
+      // A rule on the platform's own egress list is the fix this audit asks for, not a finding.
+      if (listName === CELL_EGRESS_LIST_NAME) {
+        continue;
+      }
+      if (listName.startsWith(CLOUDFLARE_MANAGED_LIST_PREFIX)) {
+        continue;
+      }
+      findings.push({ ...identity, kind: "list-reference", listReference: listName });
+    }
+  }
+  return findings;
+}
+
+/** The validated job entries with their parsed networks (the validator already refused bad text). */
+function parseAuditInput(texts: readonly string[]): Array<{ text: string; network: IpNetwork }> {
+  const parsed: Array<{ text: string; network: IpNetwork }> = [];
+  for (const text of texts) {
+    const network = parseIpNetwork(text);
+    if (network !== null) {
+      parsed.push({ text, network });
+    }
+  }
+  return parsed;
 }

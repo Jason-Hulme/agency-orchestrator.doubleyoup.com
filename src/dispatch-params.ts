@@ -103,6 +103,14 @@ const DNS_ZONE_RE = new RegExp(`^${DNS_LABEL}(\\.${DNS_LABEL})+$`);
 // A record name: labels like a zone, optionally with a leading "*." wildcard label.
 const DNS_RECORD_NAME_RE = new RegExp(`^(\\*\\.)?${DNS_LABEL}(\\.${DNS_LABEL})*$`);
 const DNS_NAME_MAX_LENGTH = 253;
+
+/** True for a lowercase DNS zone apex (two or more labels), the same rule every zone op applies. */
+export function isDnsZoneName(value: unknown): value is string {
+  if (typeof value !== "string" || value.length > DNS_NAME_MAX_LENGTH) {
+    return false;
+  }
+  return DNS_ZONE_RE.test(value);
+}
 // Cloudflare: 1 = automatic; otherwise 60-86400 (30 on Enterprise zones). We admit the
 // Enterprise floor and let Cloudflare reject 30-59 on a non-Enterprise zone (surfaced as a
 // clean ok:false detail).
@@ -1002,6 +1010,13 @@ export interface WafEdgeSyncParams {
    * job) leaves the rule as it is; an empty array removes it.
    */
   asnChallenge?: number[];
+  /**
+   * agency-orchestrator#220: true appends ` and not ip.src in $doubleyoup_cell_egress` to every
+   * platform rule that challenges or blocks generic traffic, so a cell's own outbound calls (loopback,
+   * WP-Cron, site-move checks) pass. Present only as `true`; absent builds the same rules as before.
+   * The app sends it only after `ip-lock-egress-list-set` has made the list.
+   */
+  cellEgressList?: true;
 }
 
 /** agency-orchestrator#132: the two app-owned IP lists. Each value is the list's full item set. */
@@ -1022,6 +1037,7 @@ const WAF_EDGE_SYNC_KEYS: readonly string[] = [
   "lists",
   "ownInfraSkipRuleId",
   "asnChallenge",
+  "cellEgressList",
 ];
 // Only two app lists exist: a third key is refused (agency-orchestrator#132).
 const WAF_EDGE_SYNC_LIST_KEYS: readonly string[] = ["block", "challenge"];
@@ -2183,7 +2199,20 @@ export function validateWafEdgeSyncParams(raw: unknown): ParamsVerdict<WafEdgeSy
   if (unknownTopKey !== null) {
     return { ok: false, reason: unknownTopKey };
   }
-  const { zone, baseline, block, challenge, reservedSlots, retireLegacy, rateLimit, platformCheckIps, lists, ownInfraSkipRuleId, asnChallenge } = raw;
+  const {
+    zone,
+    baseline,
+    block,
+    challenge,
+    reservedSlots,
+    retireLegacy,
+    rateLimit,
+    platformCheckIps,
+    lists,
+    ownInfraSkipRuleId,
+    asnChallenge,
+    cellEgressList,
+  } = raw;
 
   if (typeof zone !== "string" || zone.length > DNS_NAME_MAX_LENGTH || !DNS_ZONE_RE.test(zone)) {
     return { ok: false, reason: "zone must be a lowercase DNS zone name (e.g. example.com)" };
@@ -2333,6 +2362,10 @@ export function validateWafEdgeSyncParams(raw: unknown): ParamsVerdict<WafEdgeSy
       return { ok: false, reason: "ownInfraSkipRuleId, when present, must be a Cloudflare rule id (1-64 letters, digits, - or _)" };
     }
   }
+  // Only `true`, like baseline.probePaths: the app leaves the key out when the switch is off.
+  if (cellEgressList !== undefined && cellEgressList !== true) {
+    return { ok: false, reason: "cellEgressList, when present, must be true (leave the key out for no cell egress exemption)" };
+  }
 
   // FRESH objects holding only the known keys, so nothing extra can ride along into the actuator.
   const blockEntries: WafEdgeSyncBlockEntry[] = [];
@@ -2409,6 +2442,9 @@ export function validateWafEdgeSyncParams(raw: unknown): ParamsVerdict<WafEdgeSy
   if (asnChallengeVerdict.asns !== undefined) {
     cleanParams.asnChallenge = asnChallengeVerdict.asns;
   }
+  if (cellEgressList === true) {
+    cleanParams.cellEgressList = true;
+  }
   return { ok: true, params: cleanParams };
 }
 
@@ -2453,7 +2489,7 @@ export function validateCfTunnelCreateParams(raw: unknown): ParamsVerdict<CfTunn
 // node's cell-agent at http://<web-internal-dns>:9440. Actuated with the same CF_DNS_API_TOKEN /
 // tunnel scope. Two params, plus one optional:
 //   1. `tunnelId` — the cfd_tunnel id from cf-tunnel-create (a 32-char hex id; a URL path segment).
-//   2. `ingress` — 1..20 { hostname, service } rules. The tunnel is per-cell (dedicated), so the
+//   2. `ingress` — 1 or more { hostname, service } rules, see CF_TUNNEL_INGRESS_SANITY_MAX. The tunnel is per-cell (dedicated), so the
 //      actuator writes the FULL config (a PUT) and appends the mandatory catch-all rule itself, so a
 //      caller can neither omit it nor smuggle a second catch-all.
 //   3. `catchAllService` (OPTIONAL) — what the appended catch-all points at: an http(s) origin URL
@@ -2498,7 +2534,11 @@ const CF_TUNNEL_SERVICE_RE = /^https?:\/\/[a-z0-9](?:[a-z0-9.-]{0,253})(?::([0-9
 const CF_TUNNEL_HTTP_STATUS_SERVICE_RE = /^http_status:[0-9]{3}$/;
 const CF_TUNNEL_CATCH_ALL_REASON =
   "catchAllService, when present, must be http_status:<3 digits> or an http(s) origin URL (scheme + host + optional port, no path)";
-const CF_TUNNEL_INGRESS_MAX = 20;
+// app#253 / doubleyoup#451: NOT a rule budget. Site traffic goes through the cell's site router on the
+// gateway (app#232), so the tunnel carries only the node agent rules and the catch-all. This is only an
+// input-size bound against a runaway request, the same bound as cf-tunnel-get's reader
+// (TUNNEL_RULES_MAX in actuate-hub58.ts). TWIN of app's validateCfTunnelConfigParams: keep it identical.
+const CF_TUNNEL_INGRESS_SANITY_MAX = 1000;
 const TCP_PORT_MAX = 65_535;
 
 export function validateCfTunnelConfigParams(raw: unknown): ParamsVerdict<CfTunnelConfigParams> {
@@ -2510,8 +2550,8 @@ export function validateCfTunnelConfigParams(raw: unknown): ParamsVerdict<CfTunn
   if (typeof tunnelId !== "string" || !CF_TUNNEL_ID_RE.test(tunnelId)) {
     return { ok: false, reason: "tunnelId must be a lowercase-hex Cloudflare tunnel id (a 36-char UUID, or 32 hex chars)" };
   }
-  if (!Array.isArray(ingress) || ingress.length < 1 || ingress.length > CF_TUNNEL_INGRESS_MAX) {
-    return { ok: false, reason: `ingress must be an array of 1-${CF_TUNNEL_INGRESS_MAX} { hostname, service } rules` };
+  if (!Array.isArray(ingress) || ingress.length < 1 || ingress.length > CF_TUNNEL_INGRESS_SANITY_MAX) {
+    return { ok: false, reason: `ingress must be an array of 1-${CF_TUNNEL_INGRESS_SANITY_MAX} { hostname, service } rules` };
   }
   // Build a FRESH array of only the validated { hostname, service } — never the caller's objects — so
   // an extra key on a rule can never ride along into the tunnel config the actuator writes.
@@ -2903,6 +2943,8 @@ function cleanGcpResourceNameList(value: unknown, max: number): string[] | null 
 //   9. `externalIp`  — OPTIONAL: a reserved IPv4 address to attach as the VM's external IP (a
 //                      ONE_TO_ONE_NAT access config). Absent => NO external IP (the private default).
 //  10. `startupScript` — OPTIONAL: the `startup-script` metadata value (planning/34 phase 3 bootstrap).
+//  11. `bootDiskGb`  — OPTIONAL (agency-orchestrator#208): the boot disk's size in GB. Absent => Google's
+//                      image default (the body is unchanged). An integer in [10, 65536].
 // The string values are the ONLY job-derived STRINGS that reach Google: `project` + `zone` become
 // URL path segments of the instances.insert call, and the rest land in its JSON body. The grammars
 // admit no "/", "?", "#", ".", whitespace or any other URL/JSON metacharacter, so a signed value
@@ -2945,6 +2987,8 @@ export interface GcpInstanceCreateParams {
   externalIp?: string;
   /** OPTIONAL startup-script metadata value (opaque shell script, at most 256 KB). */
   startupScript?: string;
+  /** OPTIONAL boot disk size in GB; absent => the image's default size and an unchanged body. */
+  bootDiskGb?: number;
 }
 
 const GCP_PROJECT_ID_RE = /^[a-z][a-z0-9-]{4,28}[a-z0-9]$/;
@@ -2964,7 +3008,8 @@ export function validateGcpInstanceCreateParams(raw: unknown): ParamsVerdict<Gcp
   if (!isPlainObject(raw)) {
     return { ok: false, reason: "params must be a JSON object" };
   }
-  const { project, zone, name, machineType, dataDiskGb, network, subnetwork, tags, externalIp, startupScript } = raw;
+  const { project, zone, name, machineType, dataDiskGb, network, subnetwork, tags, externalIp, startupScript, bootDiskGb } =
+    raw;
 
   if (typeof project !== "string" || !GCP_PROJECT_ID_RE.test(project)) {
     return {
@@ -3002,6 +3047,20 @@ export function validateGcpInstanceCreateParams(raw: unknown): ParamsVerdict<Gcp
     return {
       ok: false,
       reason: `dataDiskGb, when present, must be an integer number of GB in [${GCP_DATA_DISK_MIN_GB}, ${GCP_DATA_DISK_MAX_GB}]`,
+    };
+  }
+  // bootDiskGb is OPTIONAL: absent/undefined => the image's default boot disk size (unchanged). The
+  // same persistent-disk range as dataDiskGb.
+  if (
+    bootDiskGb !== undefined &&
+    (typeof bootDiskGb !== "number" ||
+      !Number.isInteger(bootDiskGb) ||
+      bootDiskGb < GCP_DATA_DISK_MIN_GB ||
+      bootDiskGb > GCP_DATA_DISK_MAX_GB)
+  ) {
+    return {
+      ok: false,
+      reason: `bootDiskGb, when present, must be an integer number of GB in [${GCP_DATA_DISK_MIN_GB}, ${GCP_DATA_DISK_MAX_GB}]`,
     };
   }
   // The OPTIONAL networking fields. Each is checked only when present (absent/undefined => the
@@ -3061,6 +3120,9 @@ export function validateGcpInstanceCreateParams(raw: unknown): ParamsVerdict<Gcp
   }
   if (startupScript !== undefined) {
     params.startupScript = startupScript;
+  }
+  if (bootDiskGb !== undefined) {
+    params.bootDiskGb = bootDiskGb;
   }
   return { ok: true, params };
 }
@@ -4229,6 +4291,140 @@ export function validateProvisionSshKeysParams(raw: unknown): ParamsVerdict<Prov
   return { ok: true, params };
 }
 
+// ── agency-orchestrator#208 (hub#785): node disk reads, the regional disk quota, disk grow ─────────
+// This block sits OUTSIDE every pinned twin block on purpose (hub#43, planning/47, hub#58 and planning/49
+// each pin a sha256 up to the next section marker): the app copies these validators separately, and no
+// pinned block's sha256 may change with them.
+// Three ops (actuate-disks.ts) that let the platform see a cell node's disks and grow one in place:
+//   gcp-instance-disks-get  { project, zone, instance }                     READ-ONLY
+//   gcp-disk-quota-get      { project, region, diskType }                   READ-ONLY
+//   gcp-disk-resize         { project, zone, instance, disk, newSizeGb }    grows ONE attached disk
+// Every string is a grammar-checked Compute name, so a signed value cannot re-path a URL. `diskType` is
+// one of the three persistent-disk types this Worker maps to a quota metric; any other type is refused
+// here, and the actuator maps again, so an unknown type never reads the wrong quota. `newSizeGb` is a
+// whole number in the same [10, 65536] range as dataDiskGb.
+//
+// IDEMPOTENT, all three: the two reads have no side effect, and the resize answers `unchanged` when the
+// disk already has `newSizeGb` GB, so a repeat after a lost answer converges and makes no call.
+
+/** The persistent-disk types whose regional quota metric this Worker knows. */
+export const GCP_DISK_QUOTA_DISK_TYPES = ["pd-balanced", "pd-ssd", "pd-standard"] as const;
+export type GcpDiskQuotaDiskType = (typeof GCP_DISK_QUOTA_DISK_TYPES)[number];
+
+export interface GcpInstanceDisksGetParams {
+  project: string;
+  zone: string;
+  /** The instance whose attached disks are read. */
+  instance: string;
+}
+
+export interface GcpDiskQuotaGetParams {
+  project: string;
+  /** The Compute region whose quotas[] is read, e.g. australia-southeast1. */
+  region: string;
+  diskType: GcpDiskQuotaDiskType;
+}
+
+export interface GcpDiskResizeParams {
+  project: string;
+  zone: string;
+  /** The instance the disk must be attached to. */
+  instance: string;
+  /** The zonal disk to grow. */
+  disk: string;
+  /** The new size in GB. Must be larger than the current size (equal answers `unchanged`). */
+  newSizeGb: number;
+}
+
+const GCP_ZONE_RULE = "zone must be a Compute Engine zone name (e.g. australia-southeast1-a)";
+const GCP_REGION_RULE = "region must be a Compute Engine region name (e.g. australia-southeast2)";
+
+function isGcpZoneName(value: unknown): value is string {
+  return typeof value === "string" && value.length <= GCP_RESOURCE_NAME_MAX_LENGTH && GCP_ZONE_RE.test(value);
+}
+
+function isGcpResourceName(value: unknown): value is string {
+  return typeof value === "string" && GCP_RESOURCE_NAME_RE.test(value);
+}
+
+function isGcpDiskQuotaDiskType(value: unknown): value is GcpDiskQuotaDiskType {
+  return typeof value === "string" && (GCP_DISK_QUOTA_DISK_TYPES as readonly string[]).includes(value);
+}
+
+export function validateGcpInstanceDisksGetParams(raw: unknown): ParamsVerdict<GcpInstanceDisksGetParams> {
+  if (!isPlainObject(raw)) {
+    return { ok: false, reason: "params must be a JSON object" };
+  }
+  const { project, zone, instance } = raw;
+
+  if (typeof project !== "string" || !GCP_PROJECT_ID_RE.test(project)) {
+    return { ok: false, reason: GCP_PROJECT_ID_RULE };
+  }
+  if (!isGcpZoneName(zone)) {
+    return { ok: false, reason: GCP_ZONE_RULE };
+  }
+  if (!isGcpResourceName(instance)) {
+    return { ok: false, reason: `instance ${GCP_RESOURCE_NAME_RULE}` };
+  }
+
+  // A FRESH object of only the known keys — never the caller's object.
+  return { ok: true, params: { project, zone, instance } };
+}
+
+export function validateGcpDiskQuotaGetParams(raw: unknown): ParamsVerdict<GcpDiskQuotaGetParams> {
+  if (!isPlainObject(raw)) {
+    return { ok: false, reason: "params must be a JSON object" };
+  }
+  const { project, region, diskType } = raw;
+
+  if (typeof project !== "string" || !GCP_PROJECT_ID_RE.test(project)) {
+    return { ok: false, reason: GCP_PROJECT_ID_RULE };
+  }
+  if (typeof region !== "string" || region.length > GCP_RESOURCE_NAME_MAX_LENGTH || !GCP_REGION_RE.test(region)) {
+    return { ok: false, reason: GCP_REGION_RULE };
+  }
+  if (!isGcpDiskQuotaDiskType(diskType)) {
+    return { ok: false, reason: `diskType must be one of ${GCP_DISK_QUOTA_DISK_TYPES.join(", ")}` };
+  }
+
+  // A FRESH object of only the known keys — never the caller's object.
+  return { ok: true, params: { project, region, diskType } };
+}
+
+export function validateGcpDiskResizeParams(raw: unknown): ParamsVerdict<GcpDiskResizeParams> {
+  if (!isPlainObject(raw)) {
+    return { ok: false, reason: "params must be a JSON object" };
+  }
+  const { project, zone, instance, disk, newSizeGb } = raw;
+
+  if (typeof project !== "string" || !GCP_PROJECT_ID_RE.test(project)) {
+    return { ok: false, reason: GCP_PROJECT_ID_RULE };
+  }
+  if (!isGcpZoneName(zone)) {
+    return { ok: false, reason: GCP_ZONE_RULE };
+  }
+  if (!isGcpResourceName(instance)) {
+    return { ok: false, reason: `instance ${GCP_RESOURCE_NAME_RULE}` };
+  }
+  if (!isGcpResourceName(disk)) {
+    return { ok: false, reason: `disk ${GCP_RESOURCE_NAME_RULE}` };
+  }
+  if (
+    typeof newSizeGb !== "number" ||
+    !Number.isInteger(newSizeGb) ||
+    newSizeGb < GCP_DATA_DISK_MIN_GB ||
+    newSizeGb > GCP_DATA_DISK_MAX_GB
+  ) {
+    return {
+      ok: false,
+      reason: `newSizeGb must be an integer number of GB in [${GCP_DATA_DISK_MIN_GB}, ${GCP_DATA_DISK_MAX_GB}]`,
+    };
+  }
+
+  // A FRESH object of only the known keys — never the caller's object.
+  return { ok: true, params: { project, zone, instance, disk, newSizeGb } };
+}
+
 // ── hub#43: agency-owned media — r2-media-buckets, r2-media-state, r2-site-key-install, r2-site-key-revoke ──
 // hub#43 moves an agency's sites off the PLATFORM's R2 account and onto the agency's own. The platform
 // must never hold a write key to the agency's account, so the per-site write key is minted by THIS Worker
@@ -4584,10 +4780,11 @@ export function validateCfTunnelGetParams(raw: unknown): ParamsVerdict<CfTunnelG
 // Four REQUIRED strings:
 //   1. `project`  — the project id (the Worker pins it to the SA key's own project);
 //   2. `zone`     — the zone of the VM (a URL path segment);
-//   3. `instance` — the VM, PINNED to the cell-node name shape dy-<web|file|data|gw|gateway>-<cell>-<n>.
-//                   syd shares its project with the control plane, so the project pin alone does not
-//                   keep this op away from the control-plane VM. The name pin does (dy-cp-1 does not
-//                   match), and app signs the op only for a CellNode of one of the account's own cells;
+//   3. `instance` — the VM, PINNED to the cell-node name shape dy-<web|file|data|gw|gateway|backup>-<cell>-<n>.
+//                   In a project that also holds a platform VM (syd's, until the hub#1218 move) the
+//                   project pin alone does not keep this op away from the platform control-plane VM.
+//                   The name pin does (aireply-platform-1 and, until move-plan Part D, the legacy dy-cp-1
+//                   do not match), and app signs the op only for a CellNode of one of the account's own cells;
 //   4. `label`    — 1-16 lowercase letters and digits, e.g. the window date "20261020".
 //
 // THE SNAPSHOT NAME IS DERIVED, never free-form: `<instance>-boot-<label>` (diskSnapshotNameFor). So a
@@ -4612,9 +4809,10 @@ export interface GcpDiskSnapshotCreateParams {
 /**
  * A cell node's VM name: `dy-` + a node role + `-` + the cell part + `-` + an index. The role list
  * covers both naming schemes in use: the saga's `dy-gateway-<region>-1` and syd's `dy-gw-syd-1`. The
- * control-plane VM (`dy-cp-1`) does not match, by design.
+ * `backup` role is the per-cell media backup VM (hub#882). The platform control-plane VM (`aireply-platform-1`; the legacy
+ * `dy-cp-1` until move-plan Part D) does not match, by design.
  */
-const CELL_NODE_INSTANCE_NAME_RE = /^dy-(?:web|file|data|gw|gateway)-[a-z0-9](?:[a-z0-9-]{0,48}[a-z0-9])?-[0-9]{1,3}$/;
+const CELL_NODE_INSTANCE_NAME_RE = /^dy-(?:web|file|data|gw|gateway|backup)-[a-z0-9](?:[a-z0-9-]{0,48}[a-z0-9])?-[0-9]{1,3}$/;
 const DISK_SNAPSHOT_LABEL_RE = /^[a-z0-9]{1,16}$/;
 
 /** The ONE snapshot name this op may create for `instance` and `label` (the caller validates both). */
@@ -4637,7 +4835,7 @@ export function validateGcpDiskSnapshotCreateParams(raw: unknown): ParamsVerdict
   if (typeof instance !== "string" || !GCP_RESOURCE_NAME_RE.test(instance) || !CELL_NODE_INSTANCE_NAME_RE.test(instance)) {
     return {
       ok: false,
-      reason: "instance must be a cell node VM name: dy-<web|file|data|gw|gateway>-<cell>-<n> (e.g. dy-data-syd-1)",
+      reason: "instance must be a cell node VM name: dy-<web|file|data|gw|gateway|backup>-<cell>-<n> (e.g. dy-data-syd-1)",
     };
   }
   if (typeof label !== "string" || !DISK_SNAPSHOT_LABEL_RE.test(label)) {
@@ -4668,8 +4866,9 @@ export function validateGcpDiskSnapshotCreateParams(raw: unknown): ParamsVerdict
 // It can only REMOVE: the request names no account and no scope, so no signed job can attach one.
 //
 // Three REQUIRED strings, the same grammars as gcp-instance-restart, with the name PINNED to the
-// cell-node shape (as gcp-disk-snapshot-create): the control-plane VM dy-cp-1 shares syd's project,
-// and its name does not match. app signs the op only for a CellNode of one of the account's own cells.
+// cell-node shape (as gcp-disk-snapshot-create): a platform control-plane VM can sit in the project of a
+// hand-built cell (the legacy dy-cp-1 does, in syd's, until move-plan Part D), and no platform VM name matches.
+// app signs the op only for a CellNode of one of the account's own cells.
 //
 // NOT IDEMPOTENT for a retry: the first call stops a running VM. A VM that already runs as no account
 // is reported "already-none" and nothing is changed.
@@ -4698,7 +4897,7 @@ export function validateGcpInstanceRemoveServiceAccountParams(raw: unknown): Par
   if (typeof name !== "string" || !GCP_RESOURCE_NAME_RE.test(name) || !CELL_NODE_INSTANCE_NAME_RE.test(name)) {
     return {
       ok: false,
-      reason: "name must be a cell node VM name: dy-<web|file|data|gw|gateway>-<cell>-<n> (e.g. dy-data-syd-1)",
+      reason: "name must be a cell node VM name: dy-<web|file|data|gw|gateway|backup>-<cell>-<n> (e.g. dy-data-syd-1)",
     };
   }
 
@@ -5128,9 +5327,11 @@ export function isSessionsFirewallRuleName(ruleName: string): boolean {
 
 /**
  * The exact sessions rule (hub#93 §2, decision D4; hub#940): from the session supernet to the cell's
- * node tag, with SESSIONS_FIREWALL_ALLOWED. It mirrors the probe's `<cell>-run-to-nodes` rule
- * (orchestrator cellRunIngressPolicy) with the supernet as its source, and is created with the
- * existing gcp-firewall-create. One rule per cell: every site needs the same ports on the same
+ * node tag, with SESSIONS_FIREWALL_ALLOWED. It started as a copy of the probe's `<cell>-run-to-nodes`
+ * rule (orchestrator cellRunIngressPolicy) with the supernet as its source. Since hub#940 the two
+ * differ on purpose: only this rule has the Redis range, because terminals run on the per-site
+ * subnets and only the premise probe (NFS and MariaDB) runs on the probe range. It is created with
+ * the existing gcp-firewall-create. One rule per cell: every site needs the same ports on the same
  * hosts, so a per-site rule would add no isolation — the per-site exports, grants and Redis ACL
  * users are the isolation layer.
  */

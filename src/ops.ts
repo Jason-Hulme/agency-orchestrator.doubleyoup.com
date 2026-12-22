@@ -88,10 +88,14 @@
 //     a GET of the newest full archive. Repeating it only presigns another short-lived GET of the same (or a newer) key.
 //     Its answer carries a presigned URL that reads the archive until it expires: treat it like a credential.
 // agency-orchestrator#169 (actuate-r2-bucket-rules.ts): `r2-bucket-rules-read` is a read (GET only), so it is idempotent.
+// agency-orchestrator#181 (actuate-backup-lock.ts): `backup-bucket-lock` is idempotent: the create answers "already
+//   exists" on a repeat, and the lock write is a read-modify-write of one owned rule that answers `unchanged` once set.
 // planning/47 decision G (actuate-p47.ts): `cf-tunnel-token-get` is a read, so it is idempotent, and so
 // are the review's two reads, `gcp-instance-metadata-diff` (it writes nothing) and `cf-tunnel-connections-get`.
 // hub#340 (actuate-startup-script-pin.ts): `gcp-instance-startup-script-pin` is idempotent: it reads and compares on
 // every run, writes at most once, and answers `unchanged` once the new script is in place.
+// agency-orchestrator#208 (actuate-disks.ts): `gcp-instance-disks-get` and `gcp-disk-quota-get` are reads.
+// `gcp-disk-resize` is idempotent: it reads the disk first and answers `unchanged` once it has the asked size.
 // The three hub#46 custom-hostname ops (actuate-custom-hostname.ts) are idempotent too: the upsert creates
 // only an ABSENT (or dead, `deleted`) hostname and otherwise reports the one there is, so a re-run after a
 // lost answer finds the hostname it created; `custom-hostname-get` is a read; `custom-hostname-delete`
@@ -127,13 +131,19 @@ import { actuateCfGraphqlRead, type CfGraphqlReadResult } from "./actuate-cf-gra
 import { validateCfGraphqlReadParams, type CfGraphqlReadParams } from "./dispatch-params-cf-graphql-read.js";
 import {
   validateIpLockCellIpsSetParams,
+  validateIpLockEgressListSetParams,
   validateIpLockStateParams,
+  validateWafCellIpAuditParams,
   type IpLockCellIpsSetParams,
+  type IpLockEgressListSetParams,
   type IpLockStateParams,
+  type WafCellIpAuditParams,
 } from "./dispatch-params-ip-lock.js";
 import {
   actuateIpLockCellIpsSet,
+  actuateIpLockEgressListSet,
   actuateIpLockState,
+  actuateWafCellIpAudit,
   readComputeRouterNatIps,
   type IpLockOpResult,
 } from "./actuate-ip-lock.js";
@@ -334,7 +344,14 @@ import {
   validateGcpInstanceRemoveServiceAccountParams,
   type GcpInstanceStartupScriptPinParams,
   validateGcpInstanceStartupScriptPinParams,
+  type GcpInstanceDisksGetParams,
+  type GcpDiskQuotaGetParams,
+  type GcpDiskResizeParams,
+  validateGcpInstanceDisksGetParams,
+  validateGcpDiskQuotaGetParams,
+  validateGcpDiskResizeParams,
 } from "./dispatch-params.js";
+import { actuateGcpDiskResize, readGcpDiskQuota, readGcpInstanceDisks } from "./actuate-disks.js";
 import { actuateCfTunnelGet, actuateGcpDiskSnapshotCreate, actuateGcpInstanceRemoveServiceAccount } from "./actuate-hub58.js";
 import { actuateR2SiteKeyInstall, actuateR2SiteKeyRevoke, readR2MediaBuckets, readR2MediaState } from "./actuate-r2-media.js";
 import {
@@ -370,6 +387,8 @@ import {
 } from "./dispatch-params-media.js";
 import { readR2BucketRules } from "./actuate-r2-bucket-rules.js";
 import { validateR2BucketRulesReadParams, type R2BucketRulesReadParams } from "./dispatch-params-r2-bucket-rules.js";
+import { actuateBackupBucketLock } from "./actuate-backup-lock.js";
+import { validateBackupBucketLockParams, type BackupBucketLockParams } from "./dispatch-params-backup-lock.js";
 import { actuateCfTunnelConnectionsGet, actuateCfTunnelTokenGet, actuateGcpInstanceMetadataDiff } from "./actuate-p47.js";
 import { actuateEdgeGateDeploy } from "./actuate-edge-gate.js";
 import { actuateGcpInstanceStartupScriptPin } from "./actuate-startup-script-pin.js";
@@ -613,6 +632,16 @@ export const DISPATCH_OP_REGISTRY: Record<DispatchOp, RegisteredOp> = {
     validateParams: validateIpLockStateParams,
     actuate: (params, env) => actuateIpLockState(params, env),
   }),
+  // agency-orchestrator#220: the account IP list of the cell egress IPs (refuses an older version), and the
+  // read-only audit of the agency's own rules for a retired cell IP.
+  "ip-lock-egress-list-set": defineOp<IpLockEgressListSetParams>({
+    validateParams: validateIpLockEgressListSetParams,
+    actuate: (params, env) => actuateIpLockEgressListSet(params, env),
+  }),
+  "waf-cell-ip-audit": defineOp<WafCellIpAuditParams>({
+    validateParams: validateWafCellIpAuditParams,
+    actuate: (params, env) => actuateWafCellIpAudit(params, env),
+  }),
   "gcp-instances-list": defineOp<GcpInstancesListParams>({
     validateParams: validateGcpInstancesListParams,
     actuate: (params, env) => readComputeInstancesList(params, env),
@@ -771,6 +800,18 @@ export const DISPATCH_OP_REGISTRY: Record<DispatchOp, RegisteredOp> = {
     validateParams: validateGcpInstanceStartupScriptPinParams,
     actuate: (params, env) => actuateGcpInstanceStartupScriptPin(params, env),
   }),
+  "gcp-instance-disks-get": defineOp<GcpInstanceDisksGetParams>({
+    validateParams: validateGcpInstanceDisksGetParams,
+    actuate: (params, env) => readGcpInstanceDisks(params, env),
+  }),
+  "gcp-disk-quota-get": defineOp<GcpDiskQuotaGetParams>({
+    validateParams: validateGcpDiskQuotaGetParams,
+    actuate: (params, env) => readGcpDiskQuota(params, env),
+  }),
+  "gcp-disk-resize": defineOp<GcpDiskResizeParams>({
+    validateParams: validateGcpDiskResizeParams,
+    actuate: (params, env) => actuateGcpDiskResize(params, env),
+  }),
   "media-bucket-protect": defineOp<MediaBucketProtectParams>({
     validateParams: validateMediaBucketProtectParams,
     actuate: (params, env) => actuateMediaBucketProtect(params, env),
@@ -810,6 +851,10 @@ export const DISPATCH_OP_REGISTRY: Record<DispatchOp, RegisteredOp> = {
   "r2-bucket-rules-read": defineOp<R2BucketRulesReadParams>({
     validateParams: validateR2BucketRulesReadParams,
     actuate: (params, env) => readR2BucketRules(params, env),
+  }),
+  "backup-bucket-lock": defineOp<BackupBucketLockParams>({
+    validateParams: validateBackupBucketLockParams,
+    actuate: (params, env) => actuateBackupBucketLock(params, env),
   }),
   // hub#476 / planning/58 §6 (actuate-host.ts, params in dispatch-params-host.ts): self-hosted servers.
   "host-ssh-check": defineOp<HostSshCheckParams>({

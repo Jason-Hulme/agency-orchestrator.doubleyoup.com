@@ -73,15 +73,22 @@ node). A redirect is refused, the reply is read up to 64 KiB, and no answer or d
 **Generation fence.** The job carries app's push number, `generation` (required). The Worker relays
 `{slug, authorizedKeys, generation, uid?}` to the gateway's `/provision-ssh-keys`. Its answer:
 
-- `{ok: true, slug, count, generation}`: the gateway wrote this push. The Worker returns this only when
-  the gateway's echo equals the job's `generation` and `count` equals the size of the set.
+- `{ok: true, slug, count, generation, transportRevocationsEnforced: true}`: the gateway wrote this push
+  and closed the open SSH transports of every removed key. The Worker returns this only when the gateway's
+  echo equals the job's `generation`, `count` equals the size of the set and `transportRevocationsEnforced`
+  is the literal `true`. It relays the `true` in its result.
 - `{ok: true, slug, count, superseded: true}`: a newer set was already in place and nothing was written.
-  app reads this as not confirmed.
+  app reads this as not confirmed. This answer never carries `transportRevocationsEnforced`; one that does
+  is contradictory and becomes `ok: false`.
 - `{ok: false, detail}`: everything else, including a gateway that answers without an echo (older than
-  the fence) or with another push's number. A revocation is never reported as done without the echo.
+  the fence) or with another push's number. An exact echo with `transportRevocationsEnforced` absent,
+  `false` or not a boolean is also `ok: false`: the echo alone proves the keys were published, not that
+  open SSH transports were closed (doubleyoup#726), so an older gateway cannot confirm a revocation. A
+  revocation is never reported as done without both. The detail is bounded and never repeats the
+  gateway's value or the token.
 
 **Deployment prerequisites.** The gateway must run a cell bundle whose cell-agent echoes `generation`
-(infra#142 / orchestrator#88). The orchestrator must sign the gateway pair (orchestrator#88) and app must
+(infra#142 / orchestrator#88) and `transportRevocationsEnforced` (infra#740). The orchestrator must sign the gateway pair (orchestrator#88) and app must
 accept and bind it (app#239). Until app signs the pair, every key push from that app fails closed with
 "names no gateway cell-agent" instead of reaching the wrong node.
 
@@ -259,6 +266,34 @@ The platform uses three signed ops for the lock:
   version and update time. It never returns an admin IP.
 - `gcp-router-nat-ips-get` `{project, region, routerName}`: the egress IPs of the
   cell's Cloud NAT (`routers.getRouterStatus`), read with your service account.
+
+### Cell egress list and stale cell IPs (agency-orchestrator#220)
+
+A cell calls your sites from its own egress IPs (loopback calls, the cell agent,
+cron). Two signed ops keep the platform's WAF rules from challenging those calls,
+and one op finds your own rules that still name an old cell IP:
+
+- `ip-lock-egress-list-set` `{ips, version}`: make the account IP list
+  `doubleyoup_cell_egress` hold exactly `ips` (same checks as `ip-lock-cell-ips-set`;
+  `[]` empties it). The Worker creates the list with the description
+  `doubleyoup cell egress list; kept by ip-lock-egress-list-set` and writes only a
+  list that carries it: a list of the same name that you made by hand is never
+  changed, and the op is refused. It removes the extra entries and adds the missing
+  ones; a second run with the same IPs writes nothing. A version older than the
+  stored one is refused. The token needs **Account → Account Filter Lists → Edit**.
+- `waf-edge-sync` with `cellEgressList: true`: these rules get
+  ` and not ip.src in $doubleyoup_cell_egress`: `doubleyoup-wpadmin-geo`,
+  `doubleyoup-login-gate`, `doubleyoup-frontend-geo`, `doubleyoup-edge-asn-challenge`,
+  and in the ban chunks every whole-host (`all`) clause and every per-site country
+  deny. IP, User-Agent and query bans, the ban list rules, the country block,
+  the xmlrpc and probe-path rules and the rate limits are not exempted. Without the
+  key, every rule text is the same as before. Send the key only after the list exists.
+- `waf-cell-ip-audit` `{zone, currentIps, retiredIps}`: read-only. It reads the
+  zone's custom rules and, for each rule that the platform did not write, reports
+  an `ip.src` set or comparison that holds a retired IP (or a CIDR that covers one)
+  and does not cover every current IP, and each `$list` reference, by list name
+  (the Worker does not read your lists). It changes nothing. The token needs
+  **Zone → Zone WAF → Read**.
 
 ### Per-IP rate limit (hub#840)
 
@@ -668,7 +703,7 @@ and nothing is deleted.
 | Op | Params | What it does |
 | --- | --- | --- |
 | `media-bucket-protect` | `{bucket}` | Lifecycle rule `doubleyoup-trash-expire` (delete `trash/` after 31 days) and bucket lock `doubleyoup-trash-lock` (`trash/`, 30 days). Keeps every other rule. A re-run writes nothing (`unchanged`). First reads the bucket's custom domains and `r2.dev` URL: a bucket with any custom domain or an enabled `r2.dev` URL is refused and nothing is written, because a direct binding serves `trash/` to anyone, past the media Worker (hub#950). Remove the binding, then run the step again |
-| `media-site-credential-install` | `{slug, bucket, workerUrl, fileAgentUrl?, fileAgentToken?}` | Derives the site credential and posts it with `workerUrl` to the file-node cell-agent `/update-r2-config` (Worker mode), which writes `DOUBLEYOUP_MEDIA_WORKER_URL` and `DOUBLEYOUP_MEDIA_SITE_TOKEN` and removes `DOUBLEYOUP_R2_KEY` and `DOUBLEYOUP_R2_SECRET`. The answer never carries the credential. Idempotent |
+| `media-site-credential-install` | `{slug, bucket, workerUrl, fileAgentUrl?, fileAgentToken?}` | Derives the site credential and posts it with `workerUrl` to the file-node cell-agent `/update-r2-config` (Worker mode), which writes `DOUBLEYOUP_MEDIA_WORKER_URL` and `DOUBLEYOUP_MEDIA_SITE_TOKEN` and removes `DOUBLEYOUP_R2_KEY` and `DOUBLEYOUP_R2_SECRET`. The answer never carries the credential. When the file node reports it (infra#35), the answer also carries `configSha256`, the sha256 of the `wp-config-real.php` it wrote (64 lowercase hex), for the caller to pass as `expectSha256` to `/revalidate-platform`. An older file node gives no field and the answer stays `ok: true`. A malformed value is a failure. Idempotent |
 | `media-site-key-revoke` | `{slug, bucket, tokenId}` | Deletes the site's old R2 key, only when its name shows `r2-site-key-install` minted it for this bucket. Missing: `already-absent` |
 | `media-trash-list` | `{bucket, prefix?, cursor?}` | One page (up to 1000) of `trash/<prefix>` objects: `entries` and `cursor` (null on the last page) |
 | `media-restore` | `{bucket, trashKey, targetKey?}` | Copies a trash object back (default target: the key without `trash/<day>/`). A target with other bytes is refused (`code: 409`); with the same bytes it is `already-restored` |
@@ -832,6 +867,64 @@ Success:
   (for example an unknown lock condition type) is a failure. It is never
   reported as an empty rule list.
 
+## Backup bucket lock (`backup-bucket-lock`)
+
+agency-orchestrator#181 (hub#987): a signed `/actuate` op that creates the
+Worker's Tier-2 backup bucket (`S3_BUCKET`) when it is missing and sets one
+owned bucket-lock (WORM) rule on it. It uses `R2_PROVISION_API_TOKEN` and the
+same account check as the media ops. It never touches Tier-1: restic must
+delete its own lock objects and prune, so a lock breaks it (hub#64).
+
+Params: exactly `{ "bucket": "<name>" }` (`validateBackupBucketLockParams` in
+`src/dispatch-params-backup-lock.ts`). The op refuses, with no Cloudflare call:
+
+- a `bucket` that is not `S3_BUCKET`;
+- a `bucket` that is the Tier-1 bucket: `S3_BACKUP_BUCKET`, or `S3_BUCKET`
+  itself when `S3_BACKUP_BUCKET` is not set (Tier-1 then shares the bucket).
+
+It answers `code: "not-r2"`, with no Cloudflare call, when `S3_ENDPOINT` is
+unset or is not `https://<account>.r2.cloudflarestorage.com`. It refuses when
+the endpoint's account is not the token's account.
+
+The owned rule is `doubleyoup-backup-lock`, with the values of
+`BACKUP_BUCKET_LOCK_DEFAULT` in `src/actuate-backup-lock.ts`: enabled, prefix
+`""` (the whole bucket), `{ "type": "Age", "maxAgeSeconds": 2592000 }` (30
+days). The lock write is a read-modify-write: every rule with another id is
+kept, and nothing is written when the owned rule is already right. It never
+removes a rule and never shortens a retention: an owned rule with a longer
+retention is left as it is (`unchanged`), and an enabled owned rule that it
+cannot compare (a `Date` condition, or a longer retention on another prefix)
+is a failure with no write.
+
+Cloudflare calls, in order: `GET /accounts?per_page=1` and
+`GET /accounts/{account}/tokens/verify` (cached), then
+`POST /accounts/{account}/r2/buckets`, `GET .../r2/buckets/{bucket}/lock`
+and, only on a change, `PUT .../r2/buckets/{bucket}/lock`.
+
+Success:
+
+```json
+{
+  "ok": true,
+  "op": "backup-bucket-lock",
+  "bucket": "agency-backups-01",
+  "bucketCreated": false,
+  "ruleId": "doubleyoup-backup-lock",
+  "change": "created",
+  "others": 1
+}
+```
+
+- `bucketCreated`: true when this run created the bucket.
+- `change`: `created` (no owned rule before), `updated` (the owned rule was
+  wrong and was replaced), `unchanged` (no lock write).
+- `others`: the number of lock rules with another id, kept as they were.
+- Not R2: `{ "ok": false, "op": "backup-bucket-lock", "bucket", "code": "not-r2", "detail" }`.
+- Failure: `{ "ok": false, "op": "backup-bucket-lock", "bucket", "detail" }`.
+  A refusal, a missing or refused token, an account mismatch, or a Cloudflare
+  error on the create, the lock read or the lock write is a failure. The
+  detail says whether the bucket was created before the failure.
+
 ## Software inventory (`software-inventory-get`)
 
 app#236 (Zero Wire): a read-only signed `/actuate` op. It fetches the software
@@ -898,6 +991,45 @@ Cost: one Worker invocation and one subrequest per node per collection.
 and `imageDigest` (`sha256:<64 hex>` from that revision's container status, or
 `null`). It is one more Cloud Run GET when the service has a ready revision. The
 image tag is never taken as a digest.
+
+## GCP disk ops (agency-orchestrator#208)
+
+Three ops let the platform see a cell node's disks and grow one in place. They
+run with the agency's own `GCP_SERVICE_ACCOUNT_KEY`.
+
+- `gcp-instance-disks-get {project, zone, instance}`: read-only. For each
+  attached disk it returns `name`, `boot`, `deviceName`, `type` (`pd-balanced`,
+  `pd-ssd`, `pd-standard` or `other`, with the raw `typeName`), `sizeGb` and
+  `users` (instance names).
+- `gcp-disk-quota-get {project, region, diskType}`: read-only. It reads
+  `regions.get` and returns `metric`, `region`, `limit`, `usage` and `freeGb`.
+  `pd-balanced` and `pd-ssd` use `SSD_TOTAL_GB`; `pd-standard` uses
+  `DISKS_TOTAL_GB`. Another disk type is refused. A quota entry that is missing,
+  listed twice or not a number fails the op: it never reports free space it did
+  not read.
+- `gcp-disk-resize {project, zone, instance, disk, newSizeGb}`: grows one disk.
+  It reads the disk and refuses (`refusal: "not-attached"`) when the disk is not
+  attached to that instance in that zone. An equal size answers `outcome:
+  "unchanged"` with no other call, so a repeat converges. A smaller size is
+  refused (`refusal: "not-larger"`): a persistent disk cannot shrink. Then it
+  reads the regional quota again and refuses (`refusal: "quota"`) before any
+  write when the growth is larger than the free quota; the answer carries the
+  quota and `largestFittingSizeGb`. Otherwise it calls `disks.resize` and waits
+  once (up to about two minutes) on the zone operation. An answer with
+  `unconfirmed: true` means Google accepted the resize but the wait did not
+  confirm it: send the same params again.
+
+`gcp-instance-create` also takes an optional `bootDiskGb` (an integer, 10 to
+65536). It sets the boot disk's `initializeParams.diskSizeGb`. Without it the
+request body is unchanged and the boot disk gets the image's default size.
+
+IAM: the agency's service account needs `compute.disks.get`,
+`compute.disks.resize`, `compute.regions.get` and `compute.zoneOperations.get`
+(and `compute.instances.get` for `gcp-instance-disks-get`). This Worker grants
+nothing; the agency's role must already hold them.
+
+Cost: no new per-site resource. A grow adds disk spend that the agency pays in
+its own project.
 
 ## Local dev
 

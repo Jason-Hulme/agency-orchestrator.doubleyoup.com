@@ -179,10 +179,12 @@ function lockRuleMatches(rule: Record<string, unknown>): boolean {
   return condition?.type === "Age" && condition.maxAgeSeconds === MEDIA_TRASH_LOCK_SECONDS;
 }
 
-type RuleMerge = { rules: Record<string, unknown>[]; change: "created" | "updated" | "unchanged"; others: number };
+export type RuleMerge = { rules: Record<string, unknown>[]; change: "created" | "updated" | "unchanged"; others: number };
 
+// mergeOwnedRule, readRules and writeRules are exported for backup-bucket-lock (actuate-backup-lock.ts,
+// agency-orchestrator#181), which owns one lock rule on the Tier-2 backup bucket with the same read-modify-write.
 /** Keep every rule with another id; put ours in (or leave it when it already matches). */
-function mergeOwnedRule(
+export function mergeOwnedRule(
   current: Record<string, unknown>[],
   ownedId: string,
   wanted: Record<string, unknown>,
@@ -200,7 +202,7 @@ function mergeOwnedRule(
   return { rules: [...others, wanted], change, others: others.length };
 }
 
-async function readRules(
+export async function readRules(
   identity: MediaStoreIdentity,
   bucket: string,
   sub: "lifecycle" | "lock",
@@ -212,7 +214,16 @@ async function readRules(
   if (reply.status !== 200 || !reply.envelope?.success) {
     return { error: deniedOrFailed(`reading the ${sub} rules of ${bucket}`, reply) };
   }
-  const result = (reply.envelope.result ?? {}) as { rules?: unknown };
+  // A missing or non-object result is NOT an empty rule list: reading it as empty would make the caller PUT only its
+  // own rule and erase every existing lock (agency-orchestrator#181 review). Only an absent or null `rules` key inside
+  // a result object means "no rules" (Cloudflare omits it when a bucket has none).
+  const rawResult = reply.envelope.result;
+  if (typeof rawResult !== "object" || rawResult === null || Array.isArray(rawResult)) {
+    const reason = `reading the ${sub} rules of ${bucket} returned no result object (HTTP 200): refusing to write over them.`;
+    console.warn(`readRules: ${reason}`);
+    return { error: reason };
+  }
+  const result = rawResult as { rules?: unknown };
   if (result.rules === undefined || result.rules === null) {
     return [];
   }
@@ -229,7 +240,7 @@ async function readRules(
   return rules;
 }
 
-async function writeRules(
+export async function writeRules(
   identity: MediaStoreIdentity,
   bucket: string,
   sub: "lifecycle" | "lock",
@@ -391,8 +402,15 @@ export type MediaSiteCredentialInstallResult =
       workerUrl: string;
       /** The constants the file node wrote. Names only: the token value never leaves the agency side. */
       constants: readonly string[];
+      /**
+       * sha256 of the wp-config-real.php the file node wrote (infra#35), 64 lowercase hex. The orchestrator passes it as
+       * expectSha256 to the web node's /revalidate-platform. Absent when an older file node does not report it.
+       */
+      configSha256?: string;
     }
   | { ok: false; op: "media-site-credential-install"; slug: string; bucket: string; detail: string };
+
+const CONFIG_SHA256_PATTERN = /^[a-f0-9]{64}$/;
 
 /** The wp-config constants of Worker mode (agreed with infra: update-r2-config.sh, 43b21b6). */
 export const MEDIA_WORKER_MODE_CONSTANTS = ["DOUBLEYOUP_MEDIA_WORKER_URL", "DOUBLEYOUP_MEDIA_SITE_TOKEN"] as const;
@@ -472,7 +490,7 @@ export async function actuateMediaSiteCredentialInstall(
   if (!read.ok) {
     return failure(read.detail);
   }
-  let body: { ok?: unknown; error?: unknown; stderr?: unknown } | null = null;
+  let body: { ok?: unknown; error?: unknown; stderr?: unknown; configSha256?: unknown } | null = null;
   try {
     body = JSON.parse(read.text);
   } catch {
@@ -490,7 +508,7 @@ export async function actuateMediaSiteCredentialInstall(
     }
     return failure(`the file-node cell-agent refused /update-r2-config (HTTP ${response.status})${reason}${stderr}`);
   }
-  return {
+  const result: MediaSiteCredentialInstallResult = {
     ok: true,
     op: "media-site-credential-install",
     slug: params.slug,
@@ -498,6 +516,16 @@ export async function actuateMediaSiteCredentialInstall(
     workerUrl: params.workerUrl,
     constants: MEDIA_WORKER_MODE_CONSTANTS,
   };
+  // An older file node sends no configSha256: that stays a success without the field.
+  if (body.configSha256 === undefined) {
+    return result;
+  }
+  // A present but malformed hash is a failure, not a success the caller cannot check. The detail never echoes the value.
+  if (typeof body.configSha256 !== "string" || !CONFIG_SHA256_PATTERN.test(body.configSha256)) {
+    return failure("the file-node cell-agent answered /update-r2-config with a configSha256 that is not 64 lowercase hex characters.");
+  }
+  result.configSha256 = body.configSha256;
+  return result;
 }
 
 // ── media-site-key-revoke ─────────────────────────────────────────────────────────────────────────────

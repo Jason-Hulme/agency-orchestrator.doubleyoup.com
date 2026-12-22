@@ -84,6 +84,9 @@ export const DISPATCH_OPS = [
   "gcp-router-nat-ips-get",
   "ip-lock-cell-ips-set",
   "ip-lock-state",
+  // agency-orchestrator#220 — the cell egress IP list and the stale-cell-IP audit of the agency's own rules.
+  "ip-lock-egress-list-set",
+  "waf-cell-ip-audit",
   "gcp-instances-list",
   "gcp-instance-delete",
   "gcp-address-delete",
@@ -147,6 +150,11 @@ export const DISPATCH_OPS = [
   // hub#340 (boot-state design §5.3) — the GUARDED boot-pin write of a release: writes a node's new
   // startup-script only when every readonly line other than the two bundle lines stays byte-identical.
   "gcp-instance-startup-script-pin",
+  // agency-orchestrator#208 — READ a node's attached disks and the regional disk quota (both READ-ONLY);
+  // GROW one attached disk in place, after an in-op quota recheck. Never shrinks.
+  "gcp-instance-disks-get",
+  "gcp-disk-quota-get",
+  "gcp-disk-resize",
   // hub#43 — agency-owned media. READ one media bucket and the keys minted for it; MINT one bucket-scoped
   // key and stage it straight onto the site's file node (no answer to the platform carries it); DELETE one such key.
   "r2-media-buckets",
@@ -174,6 +182,9 @@ export const DISPATCH_OPS = [
   // agency-orchestrator#169 (hub#986): read-only — the lock and lifecycle rules of one general R2 bucket in the
   // Worker's pinned account. Every Cloudflare call is a GET.
   "r2-bucket-rules-read",
+  // agency-orchestrator#181 (hub#987): create the Worker's Tier-2 backup bucket (S3_BUCKET) when missing and set its
+  // one owned WORM lock rule. It refuses the Tier-1 bucket.
+  "backup-bucket-lock",
   // hub#476 / planning/58 §6 — self-hosted servers. Three SSH ops that log in with the agency's own key
   // (SELF_HOSTED_<N>_SSH_KEY) to a host key the agency pinned (SELF_HOSTED_<N>_HOST_KEY), and eight host-agent ops
   // that reach the server's host-agent over the cell's tunnel with sealed requests (HOST_AGENT_MASTER_KEY).

@@ -37,9 +37,8 @@ rules:
       (planning/47, "The rule that settles this"). Widening this list is a deliberate decision:
       say why in the change, and update the twin constants in app, orchestrator and the agency
       Worker together.
-    # WARNING, not ERROR, per the planning/45 rollout convention: a new rule lands reporting,
-    # not gating, so CI is not red on day one. The CI gate is on the rule TESTS passing; the
-    # full scan is reported under continue-on-error.
+    # Severity is a label only: scripts/policy-gate.sh runs semgrep scan --error, which exits 1
+    # on a WARNING finding too, so a WARNING blocks the policy gate like an ERROR does.
     severity: WARNING
     languages: [typescript]
     paths:

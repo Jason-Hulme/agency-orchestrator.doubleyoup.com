@@ -1,0 +1,77 @@
+# Jason-Hulme/doubleyoup#772: a module alias that points at .policy-as-code/.
+#
+# THE HAZARD. .semgrepignore names each semgrep fixture under .policy-as-code/, so the scan skips them.
+# dy-no-import-from-policy-fixtures stops a source file from importing one by path. A config file can
+# still map a plain name to a fixture: tsconfig "paths", the wrangler [alias] table, or package.json
+# "imports"/"browser"/"main". Then `import x from "#fixture"` in src/ looks clean, and the bundler pulls
+# the unscanned file into the Worker.
+#
+# WHERE IT LOOKS. Every JSON, JSONC, JSON5 and TOML file at any depth, plus wrangler.* configs. esbuild
+# (which wrangler uses) reads the NEAREST tsconfig.json and package.json of each importing file, so a
+# src/tsconfig.json or src/lib/package.json maps modules as well as the root one does. A tsconfig
+# "extends" can name any JSON file, so the mapping can also live in a file such as config/paths.json.
+#
+# WHAT IT MATCHES.
+#  - dy-no-policy-fixture-module-alias: any line that names policy-as-code (any letter case) or holds a
+#    backslash escape. The one exception is a package.json policy-tool script line: its key is a
+#    "semgrep:<name>" script name and its value runs `semgrep test` or `semgrep scan`. Those lines name
+#    the rule folder on purpose and map no module. See the comment on the exception for why it is narrow.
+#  - dy-no-module-mapping-config: any quoted JSON key that maps or resolves module names (paths, baseUrl,
+#    extends, imports, exports, browser, workspaces), in any letter case. The rule above looks for the text
+#    policy-as-code, and a mapping can build that text from pieces: "@f/*": ["./.p*"] plus an import of
+#    "@f/olicy-as-code/..." names it nowhere. The repo uses none of these keys, so they are refused outright.
+#  - dy-no-wrangler-bundle-config (in its own file, dy-no-wrangler-bundle-config.yaml): the wrangler options
+#    that can map, copy or add a module.
+#  scripts/policy-gate.sh also fails on a symlink or a Yarn PnP manifest (.pnp.*) in the target, which can
+#  map a scanned path or a package name to a skipped fixture.
+#
+# WHAT IT DOES NOT COVER (accepted, Jason-Hulme/doubleyoup#772). A nosemgrep comment, an npm dependency
+# (node_modules/ is not scanned), a package.json script or a scripts/ file that builds or copies code at
+# deploy time, and a file type that no rule reads. Each of these shows in the diff, and each works without
+# any fixture, so the fixtures add no new way around the scan. Jason-Hulme/doubleyoup#1213 tracks a gate step
+# that checks the bundle itself.
+rules:
+  - id: dy-no-policy-fixture-module-alias
+    message: >-
+      This config line names .policy-as-code/ (or holds an escape). A module alias, path mapping or entry
+      point that resolves into .policy-as-code/ pulls semgrep fixtures, which the policy scan skips on
+      purpose, into the bundle without a scan. Point it at a file under src/.
+    severity: ERROR
+    languages: [generic]
+    paths:
+      include:
+        - "*.json"
+        - "*.jsonc"
+        - "*.json5"
+        - "*.toml"
+        - "wrangler.*"
+    patterns:
+      - pattern-regex: (?i)[^\n]*(policy-as-code|\\)[^\n]*
+      # The policy-tool exception (Jason-Hulme/doubleyoup#772 review). A line rule cannot see that a line
+      # sits under package.json "scripts", so the line itself must be harmless wherever it appears:
+      #  - The KEY must be a "semgrep:<name>" script name. No module-resolution setting (baseUrl, paths,
+      #    main, imports, extends, an [alias] entry, ...) has such a key, so a compiler or bundler setting
+      #    never matches the exception, whatever its value.
+      #  - The VALUE must start with "semgrep test " or "semgrep scan ", and hold no "..", backslash, brace
+      #    or shell operator (& ; | < > $ `). Without "..", even a tool that read the value as a path would
+      #    stay inside a folder whose name starts with "semgrep ", which the scan reads. Without a shell
+      #    operator, the script cannot chain a second command that copies a fixture into the bundle.
+      #  - The whole line must be that one key and value, so a second key cannot hide behind it.
+      - pattern-not-regex: '(?m)^[ \t]*"semgrep:[A-Za-z0-9_-]+"[ \t]*:[ \t]*"semgrep (test|scan) (?![^"\n]*\.\.)[^"{}\\&;|<>$`\n]*",?[ \t]*$'
+
+  - id: dy-no-module-mapping-config
+    message: >-
+      This repo maps no module names. A tsconfig or package.json key that maps or resolves modules (paths,
+      baseUrl, extends, imports, exports, browser, workspaces) can build a path into .policy-as-code/ from
+      pieces, for example with a "*" wildcard, so the policy scan cannot check where it points. Import by a
+      plain relative path instead, or add a nosemgrep comment with a reason.
+    severity: ERROR
+    languages: [generic]
+    paths:
+      include:
+        - "*.json"
+        - "*.jsonc"
+        - "*.json5"
+    patterns:
+      # No colon is required after the key: a comment can sit between the key and the colon in JSONC.
+      - pattern-regex: (?i)["'](paths|baseUrl|extends|imports|exports|browser|workspaces)["']
