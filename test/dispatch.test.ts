@@ -624,7 +624,7 @@ const CLOUD_RUN_PROBE_REF_PARAMS = { project: "dy-agency-proof", region: "austra
 // including, the next section rule after it). What must not drift is the ACCEPTED PARAMS SHAPES:
 // test/twin-parity.test.ts runs both blocks over the same inputs and asserts the same verdicts.
 const TWIN_BLOCK_START_MARKER = "// ── planning/49: the agency-side ephemeral-compute ops";
-const TWIN_BLOCK_SHA256 = "e6d8c709c7bcb8398101c221d4fb5405f5bdd8df31a496e6649606034b72df07";
+const TWIN_BLOCK_SHA256 = "66fa991ae42022abdead745ea0faedd5cb24e71a169e8741408ab08d61d24389";
 
 function planning49Job(op: DispatchJob["op"], params: unknown, nonce: string): DispatchJob {
   return sampleJob({ op, params: JSON.stringify(params), nonce });
