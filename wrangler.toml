@@ -102,7 +102,10 @@ APP_BASE_URL = "https://hosting.aireply.ai"
 # MEDIA_ACCOUNT_ID = "<32-hex id of the account of your media Worker>"
 # The IP lock (hub#837, src/ip-lock.ts). PLATFORM_IPS is the platform's own egress, the same for every
 # agency. IP_LOCK_MODE stays `log` until the logs show no legitimate caller outside its list.
-PLATFORM_IPS = "34.116.81.90"
+# The platform control plane moved to a new Google project, with egress 34.116.116.128. Both addresses
+# are listed: 34.116.81.90 is the old VM, the fallback for 7 days after the move. A later issue removes
+# 34.116.81.90 once the move is done.
+PLATFORM_IPS = "34.116.81.90,34.116.116.128"
 IP_LOCK_MODE = "log"
 
 # ── IP lock: the cell list (KV) ──────────────────────────────────────────────
