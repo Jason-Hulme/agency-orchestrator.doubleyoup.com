@@ -73,15 +73,22 @@ node). A redirect is refused, the reply is read up to 64 KiB, and no answer or d
 **Generation fence.** The job carries app's push number, `generation` (required). The Worker relays
 `{slug, authorizedKeys, generation, uid?}` to the gateway's `/provision-ssh-keys`. Its answer:
 
-- `{ok: true, slug, count, generation}`: the gateway wrote this push. The Worker returns this only when
-  the gateway's echo equals the job's `generation` and `count` equals the size of the set.
+- `{ok: true, slug, count, generation, transportRevocationsEnforced: true}`: the gateway wrote this push
+  and closed the open SSH transports of every removed key. The Worker returns this only when the gateway's
+  echo equals the job's `generation`, `count` equals the size of the set and `transportRevocationsEnforced`
+  is the literal `true`. It relays the `true` in its result.
 - `{ok: true, slug, count, superseded: true}`: a newer set was already in place and nothing was written.
-  app reads this as not confirmed.
+  app reads this as not confirmed. This answer never carries `transportRevocationsEnforced`; one that does
+  is contradictory and becomes `ok: false`.
 - `{ok: false, detail}`: everything else, including a gateway that answers without an echo (older than
-  the fence) or with another push's number. A revocation is never reported as done without the echo.
+  the fence) or with another push's number. An exact echo with `transportRevocationsEnforced` absent,
+  `false` or not a boolean is also `ok: false`: the echo alone proves the keys were published, not that
+  open SSH transports were closed (doubleyoup#726), so an older gateway cannot confirm a revocation. A
+  revocation is never reported as done without both. The detail is bounded and never repeats the
+  gateway's value or the token.
 
 **Deployment prerequisites.** The gateway must run a cell bundle whose cell-agent echoes `generation`
-(infra#142 / orchestrator#88). The orchestrator must sign the gateway pair (orchestrator#88) and app must
+(infra#142 / orchestrator#88) and `transportRevocationsEnforced` (infra#740). The orchestrator must sign the gateway pair (orchestrator#88) and app must
 accept and bind it (app#239). Until app signs the pair, every key push from that app fails closed with
 "names no gateway cell-agent" instead of reaching the wrong node.
 
@@ -696,7 +703,7 @@ and nothing is deleted.
 | Op | Params | What it does |
 | --- | --- | --- |
 | `media-bucket-protect` | `{bucket}` | Lifecycle rule `doubleyoup-trash-expire` (delete `trash/` after 31 days) and bucket lock `doubleyoup-trash-lock` (`trash/`, 30 days). Keeps every other rule. A re-run writes nothing (`unchanged`). First reads the bucket's custom domains and `r2.dev` URL: a bucket with any custom domain or an enabled `r2.dev` URL is refused and nothing is written, because a direct binding serves `trash/` to anyone, past the media Worker (hub#950). Remove the binding, then run the step again |
-| `media-site-credential-install` | `{slug, bucket, workerUrl, fileAgentUrl?, fileAgentToken?}` | Derives the site credential and posts it with `workerUrl` to the file-node cell-agent `/update-r2-config` (Worker mode), which writes `DOUBLEYOUP_MEDIA_WORKER_URL` and `DOUBLEYOUP_MEDIA_SITE_TOKEN` and removes `DOUBLEYOUP_R2_KEY` and `DOUBLEYOUP_R2_SECRET`. The answer never carries the credential. Idempotent |
+| `media-site-credential-install` | `{slug, bucket, workerUrl, fileAgentUrl?, fileAgentToken?}` | Derives the site credential and posts it with `workerUrl` to the file-node cell-agent `/update-r2-config` (Worker mode), which writes `DOUBLEYOUP_MEDIA_WORKER_URL` and `DOUBLEYOUP_MEDIA_SITE_TOKEN` and removes `DOUBLEYOUP_R2_KEY` and `DOUBLEYOUP_R2_SECRET`. The answer never carries the credential. When the file node reports it (infra#35), the answer also carries `configSha256`, the sha256 of the `wp-config-real.php` it wrote (64 lowercase hex), for the caller to pass as `expectSha256` to `/revalidate-platform`. An older file node gives no field and the answer stays `ok: true`. A malformed value is a failure. Idempotent |
 | `media-site-key-revoke` | `{slug, bucket, tokenId}` | Deletes the site's old R2 key, only when its name shows `r2-site-key-install` minted it for this bucket. Missing: `already-absent` |
 | `media-trash-list` | `{bucket, prefix?, cursor?}` | One page (up to 1000) of `trash/<prefix>` objects: `entries` and `cursor` (null on the last page) |
 | `media-restore` | `{bucket, trashKey, targetKey?}` | Copies a trash object back (default target: the key without `trash/<day>/`). A target with other bytes is refused (`code: 409`); with the same bytes it is `already-restored` |
