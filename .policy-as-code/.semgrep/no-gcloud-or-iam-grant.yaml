@@ -64,10 +64,10 @@ rules:
       time pressure. Add or use a Worker GCP op instead. If this literal is operator-facing text
       rather than something the service runs, it is still pointing a human down the retired path
       — point them at the Worker op.
-    # WARNING, not ERROR, per the planning/45 rollout convention: a new rule lands reporting, not
-    # gating, so CI is not red on day one. This one is ERROR-worthy in principle — there is no
-    # legitimate gcloud call in a service — and should be raised once the single standing finding
-    # in orchestrator's agency-gcp-instance-proof.ts is resolved.
+    # Severity is a label only: scripts/policy-gate.sh runs semgrep scan --error, which exits 1
+    # on a WARNING finding too, so a WARNING blocks the policy gate like an ERROR does. This rule
+    # is ERROR-worthy in principle (no legitimate gcloud call in a service); it stays WARNING only
+    # because of the standing finding in orchestrator's agency-gcp-instance-proof.ts.
     severity: WARNING
     languages: [typescript, javascript]
     paths:
