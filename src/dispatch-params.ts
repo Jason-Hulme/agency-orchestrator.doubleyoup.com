@@ -5327,9 +5327,11 @@ export function isSessionsFirewallRuleName(ruleName: string): boolean {
 
 /**
  * The exact sessions rule (hub#93 §2, decision D4; hub#940): from the session supernet to the cell's
- * node tag, with SESSIONS_FIREWALL_ALLOWED. It mirrors the probe's `<cell>-run-to-nodes` rule
- * (orchestrator cellRunIngressPolicy) with the supernet as its source, and is created with the
- * existing gcp-firewall-create. One rule per cell: every site needs the same ports on the same
+ * node tag, with SESSIONS_FIREWALL_ALLOWED. It started as a copy of the probe's `<cell>-run-to-nodes`
+ * rule (orchestrator cellRunIngressPolicy) with the supernet as its source. Since hub#940 the two
+ * differ on purpose: only this rule has the Redis range, because terminals run on the per-site
+ * subnets and only the premise probe (NFS and MariaDB) runs on the probe range. It is created with
+ * the existing gcp-firewall-create. One rule per cell: every site needs the same ports on the same
  * hosts, so a per-site rule would add no isolation — the per-site exports, grants and Redis ACL
  * users are the isolation layer.
  */
