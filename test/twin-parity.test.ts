@@ -6,7 +6,7 @@ import workerSource from "../src/dispatch-params.ts?raw";
 
 const BLOCK_START = "// ── planning/49: the agency-side ephemeral-compute ops";
 const APP_BLOCK_SHA256 = "2c36fe3fdf86b3067dfa6112b5d0ea176d1759431898439a449e806043b0a916";
-const WORKER_BLOCK_SHA256 = "e6d8c709c7bcb8398101c221d4fb5405f5bdd8df31a496e6649606034b72df07";
+const WORKER_BLOCK_SHA256 = "66fa991ae42022abdead745ea0faedd5cb24e71a169e8741408ab08d61d24389";
 const cell = { project: "agency-example", region: "europe-west1" };
 const site = { ...cell, siteSlug: "docs-example", slot: 3 };
 const network = "dy-cell-europe-west1";
