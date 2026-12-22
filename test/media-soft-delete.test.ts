@@ -1274,6 +1274,40 @@ describe("hub#222 media-site-credential-install", () => {
     expect(JSON.stringify(result)).not.toContain(await mediaSiteCredential(SITE_SECRET, BUCKET));
   });
 
+  it("returns the configSha256 of the file node when it is 64 lowercase hex", async () => {
+    const fake = new FakeCloud().install();
+    const configSha256 = "ab12".repeat(16);
+    fake.agentReply = { status: 200, body: { ok: true, configSha256 } };
+    const result = await actuateMediaSiteCredentialInstall({ slug: "acme", bucket: BUCKET, workerUrl: WORKER_URL }, env());
+    expect(result).toMatchObject({ ok: true, configSha256 });
+    await expectNoSecrets(result);
+  });
+
+  it("returns ok with no configSha256 field when an older file node sends none", async () => {
+    new FakeCloud().install();
+    const result = await actuateMediaSiteCredentialInstall({ slug: "acme", bucket: BUCKET, workerUrl: WORKER_URL }, env());
+    expect(result.ok).toBe(true);
+    expect("configSha256" in result).toBe(false);
+  });
+
+  it("fails on a malformed configSha256 without echoing it", async () => {
+    const fake = new FakeCloud().install();
+    const malformedValues: unknown[] = ["AB12".repeat(16), "ab12".repeat(15), `${"ab12".repeat(16)}0`, "zz".repeat(32), "", null, 42, ["ab12".repeat(16)]];
+    for (const malformed of malformedValues) {
+      fake.agentReply = { status: 200, body: { ok: true, configSha256: malformed } };
+      const result = await actuateMediaSiteCredentialInstall({ slug: "acme", bucket: BUCKET, workerUrl: WORKER_URL }, env());
+      expect(result.ok).toBe(false);
+      if (!result.ok) {
+        expect(result.detail).toContain("configSha256");
+        if (typeof malformed === "string" && malformed !== "") {
+          expect(result.detail).not.toContain(malformed);
+        }
+      }
+      expect("configSha256" in result).toBe(false);
+      await expectNoSecrets(result);
+    }
+  });
+
   it("refuses to follow a redirect", async () => {
     const fake = new FakeCloud().install();
     fake.agentReply = { status: 302, body: {} };
