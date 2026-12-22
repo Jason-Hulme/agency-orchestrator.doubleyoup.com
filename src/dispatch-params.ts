@@ -103,6 +103,14 @@ const DNS_ZONE_RE = new RegExp(`^${DNS_LABEL}(\\.${DNS_LABEL})+$`);
 // A record name: labels like a zone, optionally with a leading "*." wildcard label.
 const DNS_RECORD_NAME_RE = new RegExp(`^(\\*\\.)?${DNS_LABEL}(\\.${DNS_LABEL})*$`);
 const DNS_NAME_MAX_LENGTH = 253;
+
+/** True for a lowercase DNS zone apex (two or more labels), the same rule every zone op applies. */
+export function isDnsZoneName(value: unknown): value is string {
+  if (typeof value !== "string" || value.length > DNS_NAME_MAX_LENGTH) {
+    return false;
+  }
+  return DNS_ZONE_RE.test(value);
+}
 // Cloudflare: 1 = automatic; otherwise 60-86400 (30 on Enterprise zones). We admit the
 // Enterprise floor and let Cloudflare reject 30-59 on a non-Enterprise zone (surfaced as a
 // clean ok:false detail).
@@ -1002,6 +1010,13 @@ export interface WafEdgeSyncParams {
    * job) leaves the rule as it is; an empty array removes it.
    */
   asnChallenge?: number[];
+  /**
+   * agency-orchestrator#220: true appends ` and not ip.src in $doubleyoup_cell_egress` to every
+   * platform rule that challenges or blocks generic traffic, so a cell's own outbound calls (loopback,
+   * WP-Cron, site-move checks) pass. Present only as `true`; absent builds the same rules as before.
+   * The app sends it only after `ip-lock-egress-list-set` has made the list.
+   */
+  cellEgressList?: true;
 }
 
 /** agency-orchestrator#132: the two app-owned IP lists. Each value is the list's full item set. */
@@ -1022,6 +1037,7 @@ const WAF_EDGE_SYNC_KEYS: readonly string[] = [
   "lists",
   "ownInfraSkipRuleId",
   "asnChallenge",
+  "cellEgressList",
 ];
 // Only two app lists exist: a third key is refused (agency-orchestrator#132).
 const WAF_EDGE_SYNC_LIST_KEYS: readonly string[] = ["block", "challenge"];
@@ -2183,7 +2199,20 @@ export function validateWafEdgeSyncParams(raw: unknown): ParamsVerdict<WafEdgeSy
   if (unknownTopKey !== null) {
     return { ok: false, reason: unknownTopKey };
   }
-  const { zone, baseline, block, challenge, reservedSlots, retireLegacy, rateLimit, platformCheckIps, lists, ownInfraSkipRuleId, asnChallenge } = raw;
+  const {
+    zone,
+    baseline,
+    block,
+    challenge,
+    reservedSlots,
+    retireLegacy,
+    rateLimit,
+    platformCheckIps,
+    lists,
+    ownInfraSkipRuleId,
+    asnChallenge,
+    cellEgressList,
+  } = raw;
 
   if (typeof zone !== "string" || zone.length > DNS_NAME_MAX_LENGTH || !DNS_ZONE_RE.test(zone)) {
     return { ok: false, reason: "zone must be a lowercase DNS zone name (e.g. example.com)" };
@@ -2333,6 +2362,10 @@ export function validateWafEdgeSyncParams(raw: unknown): ParamsVerdict<WafEdgeSy
       return { ok: false, reason: "ownInfraSkipRuleId, when present, must be a Cloudflare rule id (1-64 letters, digits, - or _)" };
     }
   }
+  // Only `true`, like baseline.probePaths: the app leaves the key out when the switch is off.
+  if (cellEgressList !== undefined && cellEgressList !== true) {
+    return { ok: false, reason: "cellEgressList, when present, must be true (leave the key out for no cell egress exemption)" };
+  }
 
   // FRESH objects holding only the known keys, so nothing extra can ride along into the actuator.
   const blockEntries: WafEdgeSyncBlockEntry[] = [];
@@ -2408,6 +2441,9 @@ export function validateWafEdgeSyncParams(raw: unknown): ParamsVerdict<WafEdgeSy
   }
   if (asnChallengeVerdict.asns !== undefined) {
     cleanParams.asnChallenge = asnChallengeVerdict.asns;
+  }
+  if (cellEgressList === true) {
+    cleanParams.cellEgressList = true;
   }
   return { ok: true, params: cleanParams };
 }
