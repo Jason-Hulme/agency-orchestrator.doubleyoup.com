@@ -5,7 +5,7 @@ import appSource from "./fixtures/app-planning49-block.test.ts?raw";
 import workerSource from "../src/dispatch-params.ts?raw";
 
 const BLOCK_START = "// ── planning/49: the agency-side ephemeral-compute ops";
-const APP_BLOCK_SHA256 = "d50788d97087aeb76ccf6577442df854c2c2108724391cacfb437a70003d7c0d";
+const APP_BLOCK_SHA256 = "2c36fe3fdf86b3067dfa6112b5d0ea176d1759431898439a449e806043b0a916";
 const WORKER_BLOCK_SHA256 = "e6d8c709c7bcb8398101c221d4fb5405f5bdd8df31a496e6649606034b72df07";
 const cell = { project: "agency-example", region: "europe-west1" };
 const site = { ...cell, siteSlug: "docs-example", slot: 3 };
@@ -244,26 +244,24 @@ describe("planning/49 per-repo pins and accepted-shape parity (hub#1177)", () =>
     }
   });
 
-  it("documents the reserved-slug gate as Worker-local, not byte or raw-validator parity", () => {
-    // App reserves these at its naming/binding layer. The Worker also refuses them without trusting app.
+  it("refuses the reserved slot slugs in both repos", () => {
+    // Since app 7dfc014 the app block carries the same in-block reserved-slug gate as the Worker
+    // (isReservedSlotSlug / derivedSlotNameFor), so a slug in a derived slot's name space is refused on
+    // both sides of the signature, not only by the Worker.
     for (const siteSlug of ["sg-docs", "docs-staging", "docs-dev1", "docs-dev2", "docs-dev3"]) {
-      expect(app.isSiteSlug(siteSlug)).toBe(true);
+      expect(app.isSiteSlug(siteSlug)).toBe(false);
       expect(worker.isSiteSlug(siteSlug)).toBe(false);
       for (const validatorName of ["validateGcpSubnetCreateParams", "validateGcpSubnetGetParams", "validateGcpSubnetDeleteParams"] as const) {
-        expect(app[validatorName]({ ...site, siteSlug }).ok).toBe(true);
-        expect(worker[validatorName]({ ...site, siteSlug }).ok).toBe(false);
+        expectParity(worker[validatorName], app[validatorName], { ...site, siteSlug }, false);
       }
       for (const validatorName of ["validateCloudRunServiceGetParams", "validateCloudRunServiceDeleteParams"] as const) {
         const ref = { ...cell, serviceName: `term-${siteSlug}` };
-        expect(app[validatorName](ref).ok).toBe(true);
-        expect(worker[validatorName](ref).ok).toBe(false);
+        expectParity(worker[validatorName], app[validatorName], ref, false);
       }
       const params = { ...sessionParams("term"), serviceName: `term-${siteSlug}` };
-      expect(app.validateCloudRunServiceUpsertParams(params).ok).toBe(true);
-      expect(worker.validateCloudRunServiceUpsertParams(params).ok).toBe(false);
+      expectParity(worker.validateCloudRunServiceUpsertParams, app.validateCloudRunServiceUpsertParams, params, false);
       const route = { ...cell, zone: "example.com", host: `term-${siteSlug}.example.com` };
-      expect(app.validateWorkersRouteUpsertParams(route).ok).toBe(true);
-      expect(worker.validateWorkersRouteUpsertParams(route).ok).toBe(false);
+      expectParity(worker.validateWorkersRouteUpsertParams, app.validateWorkersRouteUpsertParams, route, false);
     }
   });
 
