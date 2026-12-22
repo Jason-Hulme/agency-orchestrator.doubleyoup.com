@@ -44,6 +44,18 @@ describe("GET / setup page", () => {
     expect(html).not.toMatch(/doubleyoup/i);
   });
 
+  it("says what IP_LOCK_MODE does with a caller outside the admin list", async () => {
+    const response = await worker.fetch(request("GET", "/"), baseEnv);
+    const html = await response.text();
+    // The old sentence claimed a refusal in every mode. Only enforce refuses; log only logs.
+    expect(html).not.toContain("answers only the");
+    expect(html).toContain("IP_LOCK_MODE");
+    expect(html).toContain("<code>log</code>");
+    expect(html).toContain("<code>enforce</code>");
+    expect(html).toContain("only logged");
+    expect(html).toContain("is refused");
+  });
+
   it("builds the onboarding link from APP_BASE_URL", async () => {
     const response = await worker.fetch(request("GET", "/"), baseEnv);
     const html = await response.text();
