@@ -4585,9 +4585,10 @@ export function validateCfTunnelGetParams(raw: unknown): ParamsVerdict<CfTunnelG
 //   1. `project`  — the project id (the Worker pins it to the SA key's own project);
 //   2. `zone`     — the zone of the VM (a URL path segment);
 //   3. `instance` — the VM, PINNED to the cell-node name shape dy-<web|file|data|gw|gateway>-<cell>-<n>.
-//                   syd shares its project with the control plane, so the project pin alone does not
-//                   keep this op away from the control-plane VM. The name pin does (dy-cp-1 does not
-//                   match), and app signs the op only for a CellNode of one of the account's own cells;
+//                   In a project that also holds a platform VM (syd's, until the hub#1218 move) the
+//                   project pin alone does not keep this op away from the platform control-plane VM.
+//                   The name pin does (aireply-platform-1 and, until move-plan Part D, the legacy dy-cp-1
+//                   do not match), and app signs the op only for a CellNode of one of the account's own cells;
 //   4. `label`    — 1-16 lowercase letters and digits, e.g. the window date "20261020".
 //
 // THE SNAPSHOT NAME IS DERIVED, never free-form: `<instance>-boot-<label>` (diskSnapshotNameFor). So a
@@ -4612,7 +4613,8 @@ export interface GcpDiskSnapshotCreateParams {
 /**
  * A cell node's VM name: `dy-` + a node role + `-` + the cell part + `-` + an index. The role list
  * covers both naming schemes in use: the saga's `dy-gateway-<region>-1` and syd's `dy-gw-syd-1`. The
- * control-plane VM (`dy-cp-1`) does not match, by design.
+ * platform control-plane VM (`aireply-platform-1`; the legacy `dy-cp-1` until move-plan Part D) does not match,
+ * by design.
  */
 const CELL_NODE_INSTANCE_NAME_RE = /^dy-(?:web|file|data|gw|gateway)-[a-z0-9](?:[a-z0-9-]{0,48}[a-z0-9])?-[0-9]{1,3}$/;
 const DISK_SNAPSHOT_LABEL_RE = /^[a-z0-9]{1,16}$/;
@@ -4668,8 +4670,9 @@ export function validateGcpDiskSnapshotCreateParams(raw: unknown): ParamsVerdict
 // It can only REMOVE: the request names no account and no scope, so no signed job can attach one.
 //
 // Three REQUIRED strings, the same grammars as gcp-instance-restart, with the name PINNED to the
-// cell-node shape (as gcp-disk-snapshot-create): the control-plane VM dy-cp-1 shares syd's project,
-// and its name does not match. app signs the op only for a CellNode of one of the account's own cells.
+// cell-node shape (as gcp-disk-snapshot-create): a platform control-plane VM can sit in the project of a
+// hand-built cell (the legacy dy-cp-1 does, in syd's, until move-plan Part D), and no platform VM name matches.
+// app signs the op only for a CellNode of one of the account's own cells.
 //
 // NOT IDEMPOTENT for a retry: the first call stops a running VM. A VM that already runs as no account
 // is reported "already-none" and nothing is changed.
