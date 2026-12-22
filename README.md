@@ -267,6 +267,34 @@ The platform uses three signed ops for the lock:
 - `gcp-router-nat-ips-get` `{project, region, routerName}`: the egress IPs of the
   cell's Cloud NAT (`routers.getRouterStatus`), read with your service account.
 
+### Cell egress list and stale cell IPs (agency-orchestrator#220)
+
+A cell calls your sites from its own egress IPs (loopback calls, the cell agent,
+cron). Two signed ops keep the platform's WAF rules from challenging those calls,
+and one op finds your own rules that still name an old cell IP:
+
+- `ip-lock-egress-list-set` `{ips, version}`: make the account IP list
+  `doubleyoup_cell_egress` hold exactly `ips` (same checks as `ip-lock-cell-ips-set`;
+  `[]` empties it). The Worker creates the list with the description
+  `doubleyoup cell egress list; kept by ip-lock-egress-list-set` and writes only a
+  list that carries it: a list of the same name that you made by hand is never
+  changed, and the op is refused. It removes the extra entries and adds the missing
+  ones; a second run with the same IPs writes nothing. A version older than the
+  stored one is refused. The token needs **Account → Account Filter Lists → Edit**.
+- `waf-edge-sync` with `cellEgressList: true`: these rules get
+  ` and not ip.src in $doubleyoup_cell_egress`: `doubleyoup-wpadmin-geo`,
+  `doubleyoup-login-gate`, `doubleyoup-frontend-geo`, `doubleyoup-edge-asn-challenge`,
+  and in the ban chunks every whole-host (`all`) clause and every per-site country
+  deny. IP, User-Agent and query bans, the ban list rules, the country block,
+  the xmlrpc and probe-path rules and the rate limits are not exempted. Without the
+  key, every rule text is the same as before. Send the key only after the list exists.
+- `waf-cell-ip-audit` `{zone, currentIps, retiredIps}`: read-only. It reads the
+  zone's custom rules and, for each rule that the platform did not write, reports
+  an `ip.src` set or comparison that holds a retired IP (or a CIDR that covers one)
+  and does not cover every current IP, and each `$list` reference, by list name
+  (the Worker does not read your lists). It changes nothing. The token needs
+  **Zone → Zone WAF → Read**.
+
 ### Per-IP rate limit (hub#840)
 
 After the IP lock and before any handler, the Worker counts each request against
