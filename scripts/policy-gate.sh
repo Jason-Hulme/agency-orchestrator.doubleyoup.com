@@ -74,6 +74,17 @@ while IFS= read -r ignore_line; do
   fi
 done < "$GATE_ROOT/.semgrepignore"
 
+# A symlink or a Yarn PnP manifest (.pnp.cjs, .pnp.loader.mjs, ...) maps a scanned path or a package name
+# to any file, so `import "./link/x"` in src/ can reach a fixture that the scan skips without naming it
+# (Jason-Hulme/doubleyoup#772). The repo tracks neither, so the gate refuses both.
+echo "--- no symlink and no Yarn PnP manifest in the target"
+linked_files=$(find "$TARGET_ROOT" -path "$TARGET_ROOT/.git" -prune -o \( -type l -o -name '.pnp.*' \) -print | head -n 5)
+if [ -n "$linked_files" ]; then
+  echo "Symlinks or Yarn PnP manifests, which can map a scanned path to a file the scan skips:" >&2
+  echo "$linked_files" >&2
+  WORST_STATUS=1
+fi
+
 # The scan reads the GATE's ignore list only. semgrep reads every .semgrepignore under the project root
 # (nested ones too), so each one in the target is removed, then the gate's is put at the target's root.
 echo "--- semgrep scan (gate rules and gate ignore list, against the target)"
