@@ -59,6 +59,14 @@
 // as an `excludedHosts` entry. Rules 1-3 run first, so it never opens the login surface. With no
 // exemptions the rule text is byte-identical to the text before hub#598.
 //
+// THE AGENCY IP LIST (agency-orchestrator#176, #206). When the agency's account holds the IP list
+// `doubleyoup_wpadmin_allow_ips`, the four protective rules AND our Managed Ruleset execute rule end
+// with ` and not (ip.src in $doubleyoup_wpadmin_allow_ips)` (WPADMIN_ALLOW_IP_LIST_EXEMPTION), so the
+// agency's own office or VPN IPs pass every platform edge rule. An IP cannot be forged the way a cookie
+// or a user agent can, so this exemption is safe on the login gate too. It is a clause, never an extra
+// skip rule: a Free zone has no spare custom-rule slot. With no list the rule texts are byte-identical
+// to the text before #206 (Cloudflare refuses a rule that names a list that does not exist).
+//
 // THE LIVE syd RULES. doubleyoup.com carries these five rules today (applied with the orchestrator's
 // own token). The descriptions here are IDENTICAL, so this op finds them and PATCHes them in place.
 // For syd-equivalent hosts the rendered text is byte-identical to the live rules EXCEPT these
@@ -89,7 +97,7 @@
 // quoted Rules-language string (escapeRulesString is defense in depth).
 
 import { jsonValuesEqual } from "./edge-cache-rule.js";
-import { WPADMIN_ALLOW_IP_LIST_NAME } from "./edge-wpadmin-access.js";
+import { WPADMIN_ALLOW_IP_LIST_EXEMPTION } from "./edge-wpadmin-access.js";
 
 /**
  * agency-orchestrator#220: the platform-owned account IP list of the agency's cell egress IPs
@@ -277,8 +285,9 @@ export interface WafRuleInput {
    */
   wpAdminCountryAdditions?: readonly string[];
   /**
-   * agency-orchestrator#176: true when the agency's account list `doubleyoup_wpadmin_allow_ips`
-   * exists, so the wp-admin geo rule exempts its IPs. Absent or false => no list clause.
+   * agency-orchestrator#176/#206: true when the agency's account list `doubleyoup_wpadmin_allow_ips`
+   * exists, so the four protective rules exempt its IPs. Absent or false => no list clause, and
+   * every rule text is byte-identical to the text before #206.
    */
   wpAdminIpListReferenced?: boolean;
   /**
@@ -393,12 +402,17 @@ function siteCountryExceptionClauses(
 }
 
 /** The uniform country-BLOCK expression. Null for an empty set (CF rejects `{}`; it means "block nothing"). */
-export function wafCountryBlockExpression(codes: readonly string[]): string | null {
+export function wafCountryBlockExpression(codes: readonly string[], ipListReferenced = false): string | null {
   const normalized = normalizeWafCountryCodes(codes);
   if (normalized.length === 0) {
     return null;
   }
-  return countrySetExpression(normalized);
+  let expression = countrySetExpression(normalized);
+  // agency-orchestrator#206: the agency's own IP list is exempt from every platform rule.
+  if (ipListReferenced) {
+    expression += WPADMIN_ALLOW_IP_LIST_EXEMPTION;
+  }
+  return expression;
 }
 
 /**
@@ -438,7 +452,7 @@ export function wafWpAdminGeoExpression(
   // agency-orchestrator#176: the agency's own IP list, only when the account holds it (Cloudflare
   // refuses a rule that names a list that does not exist).
   if (ipListReferenced) {
-    expression += ` and not (ip.src in $${WPADMIN_ALLOW_IP_LIST_NAME})`;
+    expression += WPADMIN_ALLOW_IP_LIST_EXEMPTION;
   }
   expression += siteCountryExceptionClauses(siteCountryExceptions, "wpadmin");
   // A chain of `and` terms, so the exemption can be appended as it is.
@@ -470,7 +484,10 @@ export function wpAdminAllowCountries(baselineCountries: readonly string[], addi
  * — Cloudflare cannot validate a WordPress session, so ANY cookie/query-based exemption there is
  * forgeable by an attacker and would defeat the whole gate. So:
  *
- *  - /wp-login.php  -> challenge with NO exemptions (the unbypassable brute-force gate).
+ *  - /wp-login.php  -> challenge with NO forgeable exemptions (the unbypassable brute-force gate).
+ *    The one exemption (agency-orchestrator#206) is the agency's own account IP list
+ *    `doubleyoup_wpadmin_allow_ips`, when it exists: a source IP cannot be forged the way a cookie,
+ *    a header or a user agent can, so it does not reopen the gate to an attacker.
  *  - /wp-admin/*    -> challenge, EXCEPT admin-ajax.php (front-end AJAX for most themes and plugins) and the
  *    password-strength-meter static files (front-end plugins enqueue them; see WP_ADMIN_EXEMPT_PATHS).
  *    There is NO logged-in-cookie exemption any more (doubleyoup#759): anyone can send a
@@ -482,8 +499,12 @@ export function wpAdminAllowCountries(baselineCountries: readonly string[], addi
  * admin geo rule above, which uses `"/wp-admin"` WITHOUT it. Do NOT "harmonise" them: this rule
  * gates the admin AREA, and bare `/wp-admin` is only a 301 to `/wp-admin/`, which IS gated. The geo
  * rule needs the bare path too, because there the redirect itself must not be reachable.
+ *
+ * With the IP list referenced, the whole `A or B` is wrapped in parentheses before the exemption is
+ * appended: the Rules language binds `and` tighter than `or`, so a bare ` and not (...)` would exempt
+ * the listed IPs from the /wp-admin/ branch only and leave /wp-login.php challenged.
  */
-export function wafLoginGateExpression(cellEgressList = false): string {
+export function wafLoginGateExpression(ipListReferenced = false, cellEgressList = false): string {
   const surfaceTest = [
     // The login endpoint itself: challenged unconditionally (no forgeable exemption).
     '(http.request.uri.path eq "/wp-login.php")',
@@ -493,13 +514,21 @@ export function wafLoginGateExpression(cellEgressList = false): string {
     '(starts_with(http.request.uri.path, "/wp-admin/")',
     `and ${wpAdminExemptPathsClause()})`,
   ].join(" ");
-  if (!cellEgressList) {
+  if (!ipListReferenced && !cellEgressList) {
     return surfaceTest;
   }
-  // agency-orchestrator#220: the test is `A or B`, and `and` binds tighter than `or`, so it is wrapped
-  // first. Without the parentheses the exemption would spare the cell on /wp-admin/ only. The cell is
-  // exempt by its IP (a list the platform keeps), never by a forgeable cookie or header.
-  return `(${surfaceTest})${CELL_EGRESS_EXEMPTION}`;
+  // agency-orchestrator#206 and #220: the test is `A or B`, and `and` binds tighter than `or`, so it
+  // is wrapped once, first. Without the parentheses an exemption would spare /wp-admin/ only. Both
+  // exemptions are by IP (an account list), never by a forgeable cookie or header. The agency list
+  // comes before the cell egress list, the same order as in the wp-admin geo rule.
+  let expression = `(${surfaceTest})`;
+  if (ipListReferenced) {
+    expression += WPADMIN_ALLOW_IP_LIST_EXEMPTION;
+  }
+  if (cellEgressList) {
+    expression += CELL_EGRESS_EXEMPTION;
+  }
+  return expression;
 }
 
 /**
@@ -515,6 +544,7 @@ export function wafLoginGateExpression(cellEgressList = false): string {
  * After the media clause comes one clause per per-zone exemption (hub#598), in the GIVEN order: the
  * validator already demands a strictly ascending list, so sorting here would hide a caller bug.
  * With no exemptions nothing is appended. The cookie test is not authentication (see the header).
+ * The agency IP list exemption (agency-orchestrator#206) comes last, only when the list exists.
  */
 export function wafFrontendGeoExpression(
   allowCountries: readonly string[],
@@ -522,6 +552,7 @@ export function wafFrontendGeoExpression(
   zone: string,
   exemptions: readonly WafFrontendGeoExemption[] = [],
   siteCountryExceptions: readonly WafSiteCountryException[] = [],
+  ipListReferenced = false,
   cellEgressList = false,
 ): string {
   let expression =
@@ -537,6 +568,9 @@ export function wafFrontendGeoExpression(
     expression += ` and not (http.host eq "${host}" and http.cookie contains "${cookie}=")`;
   }
   expression += siteCountryExceptionClauses(siteCountryExceptions, "frontend");
+  if (ipListReferenced) {
+    expression += WPADMIN_ALLOW_IP_LIST_EXEMPTION;
+  }
   // A chain of `and` terms, so the exemption can be appended as it is.
   if (cellEgressList) {
     expression += CELL_EGRESS_EXEMPTION;
@@ -556,12 +590,14 @@ export function wafExecSkipExpression(agentHosts: readonly string[]): string {
 
 /** Build all five rule bodies. `enabled:false` keeps every rule but switches the four protections off. */
 export function buildEdgeWafRules(input: WafRuleInput): WafRulesVerdict {
-  const countryBlockExpression = wafCountryBlockExpression(WAF_BLOCK_COUNTRIES);
+  const ipListReferenced = input.wpAdminIpListReferenced === true;
+  const countryBlockExpression = wafCountryBlockExpression(WAF_BLOCK_COUNTRIES, ipListReferenced);
   if (countryBlockExpression === null) {
     return { ok: false, reason: "the country-block list resolved to an empty set" };
   }
   const allowCountries = normalizeWafCountryCodes(WAF_ALLOW_COUNTRIES);
-  // The additions and the IP list reach the wp-admin rule ONLY; the front-end rule keeps `allowCountries`.
+  // The country additions reach the wp-admin rule ONLY; the front-end rule keeps `allowCountries`.
+  // The IP list (agency-orchestrator#206) reaches all four protective rules.
   const wpAdminCountries = wpAdminAllowCountries(allowCountries, input.wpAdminCountryAdditions ?? []);
   const siteCountryExceptions = input.siteCountryExceptions ?? [];
   // agency-orchestrator#220: the country block (RU/CN/KP) and the agent skip never get it: a cell never
@@ -569,7 +605,7 @@ export function buildEdgeWafRules(input: WafRuleInput): WafRulesVerdict {
   const cellEgressList = input.cellEgressList === true;
   const wpAdminGeoExpression = wafWpAdminGeoExpression(
     wpAdminCountries,
-    input.wpAdminIpListReferenced === true,
+    ipListReferenced,
     siteCountryExceptions,
     cellEgressList,
   );
@@ -602,7 +638,7 @@ export function buildEdgeWafRules(input: WafRuleInput): WafRulesVerdict {
     },
     loginGate: {
       description: WAF_LOGIN_GATE_DESCRIPTION,
-      expression: wafLoginGateExpression(cellEgressList),
+      expression: wafLoginGateExpression(ipListReferenced, cellEgressList),
       action: "managed_challenge",
       enabled: input.enabled,
     },
@@ -614,6 +650,7 @@ export function buildEdgeWafRules(input: WafRuleInput): WafRulesVerdict {
         input.zone,
         frontendGeoExemptions,
         siteCountryExceptions,
+        ipListReferenced,
         cellEgressList,
       ),
       action: "managed_challenge",
@@ -647,11 +684,22 @@ export function edgeWafRulesInOrder(rules: WafRuleSet): WafRule[] {
   return [rules.countryBlock, rules.wpAdminGeo, rules.loginGate, rules.frontendGeo, rules.execSkip];
 }
 
+/**
+ * The expression of our Managed Ruleset execute rule: every request (`true`), or, when the agency's
+ * IP list exists, every request except the listed IPs (agency-orchestrator#206).
+ */
+export function managedRulesetExecuteExpression(ipListReferenced = false): string {
+  if (!ipListReferenced) {
+    return "true";
+  }
+  return `true${WPADMIN_ALLOW_IP_LIST_EXEMPTION}`;
+}
+
 /** The execute rule that deploys the Cloudflare Managed Ruleset zone-wide with its default actions. */
-export function buildManagedRulesetExecuteRule(): Record<string, unknown> {
+export function buildManagedRulesetExecuteRule(ipListReferenced = false): Record<string, unknown> {
   return {
     description: MANAGED_RULESET_RULE_DESCRIPTION,
-    expression: "true",
+    expression: managedRulesetExecuteExpression(ipListReferenced),
     action: "execute",
     action_parameters: { id: CLOUDFLARE_MANAGED_RULESET_ID },
     enabled: true,

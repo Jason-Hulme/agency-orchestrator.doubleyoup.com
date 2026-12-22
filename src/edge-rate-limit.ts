@@ -30,7 +30,14 @@
 //   mitigation timeout   Pro up to 1 h, Business and Enterprise up to 1 day
 // A clause whose field the zone's plan does not allow is LEFT OUT — never replaced by a wider or a
 // narrower test — and named in `omittedClauses`. On Pro and Business no clause is left out; on Free the
-// host and query clauses are.
+// host and query clauses are. The agency IP-list exclusion (below) is the one exception: it needs
+// Source IP, so on Free and Pro it is left out and named `agencyIpList`.
+//
+// THE AGENCY IP LIST (agency-orchestrator#206). When the agency's account holds the IP list
+// `doubleyoup_wpadmin_allow_ips`, both rules exclude it as their LAST exclusion, so the expression ends
+// with ` and not (ip.src in $doubleyoup_wpadmin_allow_ips)` — the same text as every custom rule
+// (WPADMIN_ALLOW_IP_LIST_EXEMPTION). `ip.src` is Source IP, allowed on Business and Enterprise only.
+// With no list the clause is not built at all, so the expressions and `omittedClauses` are as before.
 //
 // FIELD CHOICES, kept to the fields the availability table names for the plan:
 //   - verified bots: `cf.client.bot`. The table links "Verified Bot" to cf.bot_management.verified_bot,
@@ -48,6 +55,8 @@
 //
 // CANONICAL TEXT. Hosts are sorted and de-duplicated, so a re-ordered host list renders the same rule
 // and a re-run writes nothing.
+
+import { WPADMIN_ALLOW_IP_LIST_NAME } from "./edge-wpadmin-access.js";
 
 /** The stable identities of our two rate-limit rules. */
 export const RATE_LIMIT_ORIGIN_DESCRIPTION = "doubleyoup-ratelimit-origin";
@@ -82,7 +91,7 @@ export const RATE_LIMIT_REQUESTS_MAX = 1_000_000;
 export const RATE_LIMIT_STATIC_EXTENSIONS: readonly string[] = ["css", "js", "jpg", "jpeg", "gif", "png", "webp", "svg", "woff", "woff2"];
 
 /** Cloudflare's rule-expression field groups this module uses (labels as in the availability table). */
-export type RateLimitField = "host" | "path" | "query" | "verifiedBot";
+export type RateLimitField = "host" | "path" | "query" | "verifiedBot" | "sourceIp";
 
 interface RateLimitPlanLimits {
   rules: number;
@@ -95,12 +104,17 @@ interface RateLimitPlanLimits {
 const RATE_LIMIT_PLAN_LIMITS: Readonly<Record<string, RateLimitPlanLimits>> = {
   free: { rules: 1, maxPeriodSeconds: 10, maxMitigationSeconds: 10, fields: ["path", "verifiedBot"] },
   pro: { rules: 2, maxPeriodSeconds: 60, maxMitigationSeconds: 3600, fields: ["host", "path", "query", "verifiedBot"] },
-  business: { rules: 5, maxPeriodSeconds: 600, maxMitigationSeconds: 86400, fields: ["host", "path", "query", "verifiedBot"] },
+  business: {
+    rules: 5,
+    maxPeriodSeconds: 600,
+    maxMitigationSeconds: 86400,
+    fields: ["host", "path", "query", "verifiedBot", "sourceIp"],
+  },
   enterprise: {
     rules: 100,
     maxPeriodSeconds: 65535,
     maxMitigationSeconds: 86400,
-    fields: ["host", "path", "query", "verifiedBot"],
+    fields: ["host", "path", "query", "verifiedBot", "sourceIp"],
   },
 };
 
@@ -147,6 +161,11 @@ export interface RateLimitRuleInput {
   enabled: boolean;
   origin: RateLimitThreshold;
   expensive: RateLimitThreshold;
+  /**
+   * agency-orchestrator#206: true when the agency's account list `doubleyoup_wpadmin_allow_ips` exists,
+   * so both rules exclude its IPs (Business and up; omitted as `agencyIpList` below). Absent => no clause.
+   */
+  ipListReferenced?: boolean;
 }
 
 export type RateLimitRulesVerdict =
@@ -176,9 +195,9 @@ function queryArgumentTest(name: string): string {
 }
 
 /** The exclusions both rules share, in a fixed order. */
-function commonExclusionClauses(zone: string, excludedHosts: readonly string[]): RateLimitClause[] {
+function commonExclusionClauses(zone: string, excludedHosts: readonly string[], ipListReferenced: boolean): RateLimitClause[] {
   const staticTests = RATE_LIMIT_STATIC_EXTENSIONS.map((extension) => `ends_with(http.request.uri.path, ".${extension}")`);
-  return [
+  const clauses: RateLimitClause[] = [
     // The host exclusions compare the Host header as sent (Cloudflare does not lowercase it). That
     // fails closed: a mixed-case Host is not excluded, so its requests are counted.
     { name: "excludedHosts", field: "host", text: `http.host in ${quotedSortedSet(excludedHosts)}` },
@@ -188,6 +207,11 @@ function commonExclusionClauses(zone: string, excludedHosts: readonly string[]):
     { name: "verifiedBots", field: "verifiedBot", text: "cf.client.bot" },
     { name: "staticFiles", field: "path", text: staticTests.join(" or ") },
   ];
+  // agency-orchestrator#206: LAST, so `exclusionText` ends with exactly WPADMIN_ALLOW_IP_LIST_EXEMPTION.
+  if (ipListReferenced) {
+    clauses.push({ name: "agencyIpList", field: "sourceIp", text: `ip.src in $${WPADMIN_ALLOW_IP_LIST_NAME}` });
+  }
+  return clauses;
 }
 
 /** What makes a request "expensive", in a fixed order. */
@@ -269,7 +293,7 @@ export function buildRateLimitRules(input: RateLimitRuleInput): RateLimitRulesVe
   };
   // Path is on every plan, so the static-file exclusion and the two path inclusions always remain:
   // neither expression can come out empty, and the expensive rule never widens to every request.
-  const exclusions = commonExclusionClauses(input.zone, input.excludedHosts).filter(allowed);
+  const exclusions = commonExclusionClauses(input.zone, input.excludedHosts, input.ipListReferenced === true).filter(allowed);
   const inclusions = expensiveInclusionClauses().filter(allowed);
   const originExpression = exclusionText(exclusions);
   const inclusionText = inclusions.map((clause) => clause.text).join(" or ");

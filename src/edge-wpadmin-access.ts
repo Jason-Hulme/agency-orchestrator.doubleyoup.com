@@ -16,11 +16,25 @@
 //    exist. Every other read outcome (denied, failed, malformed, incomplete, wrong kind) refuses the op
 //    before any rule write: guessing "absent" would silently remove the agency's IP exception.
 //
+//    agency-orchestrator#206 (hub#1118): despite its name, the list now exempts its IPs from EVERY
+//    platform edge rule, not only the wp-admin one: the country block, the login gate, the front-end
+//    geo, the block/challenge chunks, the list rules, the ASN challenge, xmlrpc, the probe paths, the
+//    Managed Ruleset execute rule and (Business and up only, where `ip.src` is allowed) both rate-limit
+//    rules. The agency's office or VPN IPs must reach its sites whatever the edge rules say. The
+//    exemption is the IP list only: an IP cannot be forged the way a UA, a cookie or a header can.
+//    The name stays, because agencies already own lists with it.
+//
 // The app (twin) validates the same field before it signs. The orchestrator twin builder renders the
 // same wp-admin text from the same inputs (see README: "wp-admin exceptions").
 
 /** The Cloudflare IP list the agency owns. A Rules-language list name: lowercase letters, digits, `_`. */
 export const WPADMIN_ALLOW_IP_LIST_NAME = "doubleyoup_wpadmin_allow_ips";
+
+/**
+ * The text every platform edge rule appends when the agency's IP list exists (agency-orchestrator#206).
+ * One constant, so every rule carries byte-identical text and the chunk parser can strip it exactly.
+ */
+export const WPADMIN_ALLOW_IP_LIST_EXEMPTION = ` and not (ip.src in $${WPADMIN_ALLOW_IP_LIST_NAME})`;
 
 /** At most this many wp-admin country additions in one job. */
 export const WPADMIN_COUNTRY_ADDITIONS_MAX = 20;

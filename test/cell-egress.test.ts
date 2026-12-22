@@ -19,6 +19,7 @@ import {
   CELL_EGRESS_LIST_DESCRIPTION,
   CELL_EGRESS_LIST_NAME,
   buildEdgeWafRules,
+  wafLoginGateExpression,
   type WafRuleInput,
 } from "../src/edge-waf-rule.js";
 import {
@@ -278,8 +279,10 @@ describe("waf-edge-sync rule texts with and without cellEgressList", () => {
     const asn = buildEdgeAsnChallengeRule(ASNS);
     const snapshot = JSON.stringify({ rules, clauses, asn });
     expect(snapshot).not.toContain(CELL_EGRESS_LIST_NAME);
-    // Recorded by running the same three builders on origin/dev 09a628e (before #220).
-    expect(await sha256Hex(snapshot)).toBe("15ee6288c0e68726cfd2255b60e5519ec4eff15eefa851dda4c646cc327a186e");
+    // Recorded by running the same three builders on origin/dev 09a628e (before #220), then again after
+    // agency-orchestrator#206: the fixture references the agency IP list, so the country block and the
+    // front-end geo rule now end with the list exemption, and the login gate is `(A or B)` plus it.
+    expect(await sha256Hex(snapshot)).toBe("293d097ebedfbf73a790c782aadcd5174ebe0d1694a35f939b125ad8dc093095");
   });
 
   it("with the key, the wp-admin geo, login gate, front-end geo and ASN rules end with the exemption", () => {
@@ -290,8 +293,12 @@ describe("waf-edge-sync rule texts with and without cellEgressList", () => {
     }
     expect(built.rules.wpAdminGeo.expression).toBe(`${plain.rules.wpAdminGeo.expression}${CELL_EGRESS_EXEMPTION}`);
     expect(built.rules.frontendGeo.expression).toBe(`${plain.rules.frontendGeo.expression}${CELL_EGRESS_EXEMPTION}`);
-    // The login gate is `A or B`: wrapped first, so the exemption covers /wp-login.php too.
-    expect(built.rules.loginGate.expression).toBe(`(${plain.rules.loginGate.expression})${CELL_EGRESS_EXEMPTION}`);
+    // The login gate is `A or B`: wrapped first, so the exemption covers /wp-login.php too. The fixture
+    // references the agency IP list, so the plain gate is already wrapped (agency-orchestrator#206); the
+    // cell egress exemption follows the agency list exemption, inside no second pair of parentheses.
+    expect(plain.rules.loginGate.expression.startsWith("((")).toBe(true);
+    expect(built.rules.loginGate.expression).toBe(`${plain.rules.loginGate.expression}${CELL_EGRESS_EXEMPTION}`);
+    expect(wafLoginGateExpression(false, true)).toBe(`(${wafLoginGateExpression()})${CELL_EGRESS_EXEMPTION}`);
     // The country block and the agent skip rule are left as they are.
     expect(built.rules.countryBlock).toEqual(plain.rules.countryBlock);
     expect(built.rules.execSkip).toEqual(plain.rules.execSkip);
