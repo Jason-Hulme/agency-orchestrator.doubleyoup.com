@@ -155,6 +155,10 @@ export const DISPATCH_OPS = [
   "gcp-instance-disks-get",
   "gcp-disk-quota-get",
   "gcp-disk-resize",
+  // hub#1253 (planning/gateway-rebuild-cutover.md §4) — move ONE reserved external address from a cell's old
+  // gateway VM to its replacement, then stop the old VM. Bound to one address and two instances of the key's
+  // own project; `compareOnly` reads and tests permissions and writes nothing.
+  "gcp-gateway-address-move",
   // hub#43 — agency-owned media. READ one media bucket and the keys minted for it; MINT one bucket-scoped
   // key and stage it straight onto the site's file node (no answer to the platform carries it); DELETE one such key.
   "r2-media-buckets",
