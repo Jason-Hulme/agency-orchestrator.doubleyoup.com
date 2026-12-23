@@ -30,7 +30,9 @@ const REGION = "australia-southeast2";
 // A test client secret of the length app issues (43 base64url characters).
 const CLIENT_SECRET = "unit-test-client-secret-not-a-real-one-0001";
 const OTHER_CLIENT_SECRET = "unit-test-client-secret-not-a-real-one-0002";
-const GATE_V1_SHA256 = "cd5b6e3a661747e5fb4b40713a1fa4b2206cbb6b40ccf35016b54cb04623b5f7";
+// The released v1 differs from this fixture in one comment line only (doubleyoup#158 replaced a customer zone in the
+// DY_ZONE_SUFFIX example with example.com); the released v1 hash stays pinned as GATE_VERSIONS[1] in session-gate.test.ts.
+const GATE_V1_SHA256 = "401eb4668fafc3fa92db8e75b0550cc884be2e3bcbde76e1001242a17df60cc6";
 
 // Vectors from an independent HKDF (RFC 5869) and HMAC implementation (Python's hmac + hashlib), for
 // CLIENT_SECRET and the gate script dy-gate-dy-agency-proof-australia-southeast2.
@@ -525,7 +527,7 @@ describe("SessionGateMinter (the named entrypoint)", () => {
 // ── The gates against this minter: the released v1 (still live until updated) and v2 ──────────────────
 
 const GATE_SESSION_SECRET = "603807493e9f841f3f587631aad45bc075fa1cc8ec73adba4872405dc05ba367";
-const GATE_ZONE = "sbmstudio.com.au";
+const GATE_ZONE = "example.com";
 
 /** A v1 session token for `host`, written out here from the hub#76 recipe. */
 async function signSessionToken(host: string, slug: string, purpose: string): Promise<string> {
@@ -547,7 +549,7 @@ async function gateBindings(projectId: string, env: Env): Promise<Record<string,
 }
 
 describe("the released gate v1 against this minter (the transition)", () => {
-  it("the fixture is the released v1, byte for byte", async () => {
+  it("the fixture is the released v1 (one example comment scrubbed), otherwise byte for byte", async () => {
     const digest = Buffer.from(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(GATE_V1_SOURCE))).toString("hex");
     expect(digest).toBe(GATE_V1_SHA256);
     expect(GATE_V1_SOURCE.split("\n")[0]).toBe("// dy-session-gate v1");

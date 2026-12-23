@@ -120,7 +120,7 @@ describe("r2-media-state params", () => {
   });
 
   it("refuses every other bucket, so a backup or dump bucket can never be named", () => {
-    for (const bucket of ["sbmstudio", "sbmstudio-backups-tier1", "doubleyoup-media", "doubleyoup-media-", "doubleyoup-media--x", "DOUBLEYOUP-MEDIA-ACME", "doubleyoup-media-acme/../x", "doubleyoup-media-" + "a".repeat(47), 42, null]) {
+    for (const bucket of ["example-agency", "example-agency-backups-tier1", "doubleyoup-media", "doubleyoup-media-", "doubleyoup-media--x", "DOUBLEYOUP-MEDIA-ACME", "doubleyoup-media-acme/../x", "doubleyoup-media-" + "a".repeat(47), 42, null]) {
       expect(errorText(validateR2MediaStateParams({ bucket }))).toMatch(/^bucket must be doubleyoup-media-<prefix>/);
     }
     expect(validateR2MediaStateParams("x").ok).toBe(false);
@@ -138,7 +138,7 @@ describe("r2-site-key-install params", () => {
 
   it("refuses a bucket that is not exactly doubleyoup-media-<prefix> for this prefix", () => {
     expect(errorText(validateR2SiteKeyInstallParams({ ...good, bucket: "doubleyoup-media-other" }))).toMatch(/exactly doubleyoup-media-<prefix>/);
-    expect(errorText(validateR2SiteKeyInstallParams({ ...good, bucket: "sbmstudio" }))).toMatch(/^bucket must be doubleyoup-media-<prefix>/);
+    expect(errorText(validateR2SiteKeyInstallParams({ ...good, bucket: "example-agency" }))).toMatch(/^bucket must be doubleyoup-media-<prefix>/);
   });
 
   it("refuses a bad slug, prefix, host and label, field by field", () => {
@@ -224,7 +224,7 @@ describe("r2-site-key-revoke params", () => {
     for (const tokenId of ["", "ABCDEF0123456789abcdef0123456789", "0123456789abcdef", `${TOKEN_ID}/x`, TOKEN_ID + "0", 5]) {
       expect(errorText(validateR2SiteKeyRevokeParams({ bucket: BUCKET, tokenId }))).toMatch(/^tokenId must be a 32-character lowercase-hex/);
     }
-    expect(errorText(validateR2SiteKeyRevokeParams({ bucket: "sbmstudio", tokenId: TOKEN_ID }))).toMatch(/^bucket must be/);
+    expect(errorText(validateR2SiteKeyRevokeParams({ bucket: "example-agency", tokenId: TOKEN_ID }))).toMatch(/^bucket must be/);
   });
 
   it("the key name is dy-media-<bucket>-<label>", () => {
@@ -244,7 +244,7 @@ describe("readR2MediaState", () => {
             result: [
               { id: TOKEN_ID, name: `dy-media-${BUCKET}-k1abc`, issued_on: "2026-10-16T01:02:03Z" },
               { id: "ffffffffffffffffffffffffffffffff", name: "dy-media-doubleyoup-media-other-k1", issued_on: "x" },
-              { id: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", name: "sbmstudio-backup-key" },
+              { id: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee", name: "example-agency-backup-key" },
             ],
           },
         };
@@ -583,7 +583,7 @@ describe("actuateR2SiteKeyRevoke", () => {
   });
 
   it("REFUSES to delete a key of another name (the Worker's own token, a backup key, another bucket's key)", async () => {
-    for (const name of ["sbmstudio-backup-key", "R2_PROVISION_API_TOKEN", "dy-media-doubleyoup-media-other-k1", `dy-media-${BUCKET}`]) {
+    for (const name of ["example-agency-backup-key", "R2_PROVISION_API_TOKEN", "dy-media-doubleyoup-media-other-k1", `dy-media-${BUCKET}`]) {
       vi.restoreAllMocks();
       const calls = mockFetch((call) => {
         if (call.url === ACCOUNTS_URL) return { body: { success: true, result: [{ id: ACCOUNT_ID }] } };
@@ -615,7 +615,7 @@ describe("r2-media-buckets", () => {
     const calls = mockFetch((call) => {
       if (call.url === ACCOUNTS_URL) return { body: { success: true, result: [{ id: ACCOUNT_ID }] } };
       if (call.url.startsWith(`${CF}/accounts/${ACCOUNT_ID}/r2/buckets?`)) {
-        return { body: { success: true, result: { buckets: [{ name: "sbmstudio", creation_date: "x" }, { name: BUCKET }, { name: BUCKET }, { nope: 1 }] } } };
+        return { body: { success: true, result: { buckets: [{ name: "example-agency", creation_date: "x" }, { name: BUCKET }, { name: BUCKET }, { nope: 1 }] } } };
       }
       return { status: 500, body: { success: false } };
     });
@@ -625,7 +625,7 @@ describe("r2-media-buckets", () => {
       op: "r2-media-buckets",
       accountId: ACCOUNT_ID,
       endpointHost: `${ACCOUNT_ID}.r2.cloudflarestorage.com`,
-      buckets: [BUCKET, "sbmstudio"],
+      buckets: [BUCKET, "example-agency"],
       truncated: false,
     });
     expect(JSON.stringify(result)).not.toContain(R2_TOKEN);
@@ -650,11 +650,11 @@ describe("r2-media-buckets", () => {
 });
 
 describe("M3: a key name belongs to a bucket only when the rest is the exact label shape", () => {
-  it("separates docs from docs-892769 and rareepicgamer from rareepicgamer-19f933", () => {
+  it("separates docs from docs-892769 and examplegamer from examplegamer-19f933", () => {
     expect(keyNameBelongsToBucket("dy-media-doubleyoup-media-docs-k1abc", "doubleyoup-media-docs")).toBe(true);
     expect(keyNameBelongsToBucket("dy-media-doubleyoup-media-docs-892769-k1abc", "doubleyoup-media-docs")).toBe(false);
     expect(keyNameBelongsToBucket("dy-media-doubleyoup-media-docs-892769-k1abc", "doubleyoup-media-docs-892769")).toBe(true);
-    expect(keyNameBelongsToBucket("dy-media-doubleyoup-media-rareepicgamer-19f933-n1", "doubleyoup-media-rareepicgamer")).toBe(false);
+    expect(keyNameBelongsToBucket("dy-media-doubleyoup-media-examplegamer-19f933-n1", "doubleyoup-media-examplegamer")).toBe(false);
     expect(keyNameBelongsToBucket("dy-media-doubleyoup-media-acme-", "doubleyoup-media-acme")).toBe(false);
     expect(keyNameBelongsToBucket("dy-media-doubleyoup-media-acme-" + "a".repeat(17), "doubleyoup-media-acme")).toBe(false);
     expect(keyNameBelongsToBucket("dy-media-doubleyoup-media-acme-K1", "doubleyoup-media-acme")).toBe(false);

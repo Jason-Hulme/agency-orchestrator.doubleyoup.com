@@ -606,7 +606,7 @@ export function validateTrackingParamRuleUpsertParams(raw: unknown): ParamsVerdi
 // it — the same "restricted to its own zone" rule dns-record-upsert follows.
 
 export interface WafRuleUpsertParams {
-  /** The agency zone NAME (e.g. "sbmstudio.com.au"); the actuator resolves it to a zone id. */
+  /** The agency zone NAME (e.g. "example.com"); the actuator resolves it to a zone id. */
   zone: string;
   /** false switches the four protective rules off in place (rollback). Absent in the job => true. */
   enabled: boolean;
@@ -7003,7 +7003,7 @@ export function isGcpRegionName(value: unknown): value is string {
 }
 
 export interface WorkersRouteParams {
-  /** The agency's Cloudflare zone NAME, e.g. "sbmstudio.com.au". */
+  /** The agency's Cloudflare zone NAME, e.g. "example.com". */
   zone: string;
   /** EXACTLY `<prefix>-<slug>.<zone>`. */
   host: string;
@@ -7098,7 +7098,7 @@ export interface EdgeGateDeployParams {
   project: string;
   /** The cell's Compute region. */
   region: string;
-  /** The cell's Cloudflare zone NAME, e.g. "sbmstudio.com.au". */
+  /** The cell's Cloudflare zone NAME, e.g. "example.com". */
   zone: string;
   /** The cell's session secret, 64 lowercase hex. A LIVE KEY: never log, store or echo it. */
   sessionSecret: string;

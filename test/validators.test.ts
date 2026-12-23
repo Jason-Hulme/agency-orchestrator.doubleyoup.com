@@ -514,7 +514,7 @@ describe("validateCfDns", () => {
       },
     ]);
     vi.stubGlobal("fetch", fetchMock);
-    const result = await validateCfDns({ ...baseEnv, CF_DNS_API_TOKEN: "cf-dns-token", DY_WORKER_NAME: "sbmstudio" });
+    const result = await validateCfDns({ ...baseEnv, CF_DNS_API_TOKEN: "cf-dns-token", DY_WORKER_NAME: "example-agency" });
     expect(result.ok).toBe(true);
     expect(result.detail).toContain("jasonhulme.com");
     expect(result.analytics).toMatchObject({ canReadAnalytics: true });
@@ -532,7 +532,7 @@ describe("validateCfDns", () => {
     expect(result.detail).toMatch(/A read cannot prove Workers Scripts: Edit or Workers Routes: Edit/);
     expect(result.workersScope).toEqual({ scripts: "read-ok", routes: "read-ok", workerName: "set" });
     // planning/49 Phase 3 (I4): DY_WORKER_NAME is reported with its value (a script name, not a secret).
-    expect(result.detail).toContain('DY_WORKER_NAME: set ("sbmstudio")');
+    expect(result.detail).toContain('DY_WORKER_NAME: set ("example-agency")');
 
     // hub#133: the branded-media row. No CF_CUSTOM_HOSTNAME_ZONE here, so the SSL scope is not checked.
     expect(result.detail).toMatch(/Branded media \(advisory, does not affect this check\)/);
@@ -1274,7 +1274,7 @@ describe("validateCfDns: the session gates' minter caller keys (advisory)", () =
   const gateEnv: Env = {
     ...baseEnv,
     CF_DNS_API_TOKEN: "cf-dns-token",
-    DY_WORKER_NAME: "sbmstudio",
+    DY_WORKER_NAME: "example-agency",
     DY_CLIENT_SECRET: clientSecret,
     // Only project_id is read for this row.
     GCP_SERVICE_ACCOUNT_KEY: JSON.stringify({ project_id: "dy-agency-proof" }),
@@ -1287,7 +1287,7 @@ describe("validateCfDns: the session gates' minter caller keys (advisory)", () =
 
   function baseRoutes(scriptsList: unknown[]): Route[] {
     return [
-      { match: (u) => u === "https://api.cloudflare.com/client/v4/zones?per_page=1", respond: () => jsonResponse({ success: true, result: [{ id: "z1", name: "sbmstudio.com.au" }] }) },
+      { match: (u) => u === "https://api.cloudflare.com/client/v4/zones?per_page=1", respond: () => jsonResponse({ success: true, result: [{ id: "z1", name: "example.com" }] }) },
       { match: (u) => u === "https://api.cloudflare.com/client/v4/accounts?per_page=1", respond: () => jsonResponse({ success: true, result: [{ id: "acc1" }] }) },
       { match: (u) => u.startsWith("https://api.cloudflare.com/client/v4/accounts/acc1/cfd_tunnel"), respond: () => jsonResponse({ success: true, result: [] }) },
       { match: (u) => u.includes("/rulesets/phases/"), respond: () => jsonResponse({ success: false, errors: [{ code: 10003 }] }, 404) },
@@ -1303,7 +1303,7 @@ describe("validateCfDns: the session gates' minter caller keys (advisory)", () =
       { match: (u) => u === `${scriptsUrl}/dy-gate-dy-agency-proof-us-central1/settings`, respond: () => settingsWith([{ type: "plain_text", name: "DY_SESSION_KEY_FINGERPRINT", text: "0123456789abcdef" }]) },
       { match: (u) => u === `${scriptsUrl}/dy-gate-dy-agency-proof-asia-east1/settings`, respond: () => jsonResponse({ success: false }, 500) },
       ...baseRoutes([
-        { id: "sbmstudio" },
+        { id: "example-agency" },
         { id: "dy-edge-gate" },
         { id: "dy-gate-dy-agency-proof-australia-southeast2" },
         { id: "dy-gate-dy-agency-proof-australia-southeast1" },
@@ -1339,7 +1339,7 @@ describe("validateCfDns: the session gates' minter caller keys (advisory)", () =
   });
 
   it("says when there is no gate yet, and does not check without a usable DY_CLIENT_SECRET or service-account key", async () => {
-    vi.stubGlobal("fetch", routedFetch(baseRoutes([{ id: "sbmstudio" }])));
+    vi.stubGlobal("fetch", routedFetch(baseRoutes([{ id: "example-agency" }])));
     const noGate = await validateCfDns(gateEnv);
     expect(noGate.workersScope?.gateCallerKeys).toEqual([]);
     expect(noGate.detail).toContain('Session gate minter caller key: no session gate of project "dy-agency-proof" in the account yet');

@@ -624,7 +624,7 @@ const CLOUD_RUN_PROBE_REF_PARAMS = { project: "dy-agency-proof", region: "austra
 // including, the next section rule after it). What must not drift is the ACCEPTED PARAMS SHAPES:
 // test/twin-parity.test.ts runs both blocks over the same inputs and asserts the same verdicts.
 const TWIN_BLOCK_START_MARKER = "// ── planning/49: the agency-side ephemeral-compute ops";
-const TWIN_BLOCK_SHA256 = "66fa991ae42022abdead745ea0faedd5cb24e71a169e8741408ab08d61d24389";
+const TWIN_BLOCK_SHA256 = "04e3c8a76840cf954ecbcb89abffee257ddac213ebd8bcb138766321981c2ff2";
 
 function planning49Job(op: DispatchJob["op"], params: unknown, nonce: string): DispatchJob {
   return sampleJob({ op, params: JSON.stringify(params), nonce });
@@ -1492,8 +1492,8 @@ describe("per-op params validation (Worker side — twin of the app's rules)", (
       validateCacheRuleUpsertParams({ hostSuffix: "-production.example.com", edgeTtlSeconds: 600, extra: "x" }),
     ).toEqual({ ok: true, params: { hostSuffix: "-production.example.com", edgeTtlSeconds: 600, enabled: true } });
     expect(
-      validateCacheRuleUpsertParams({ hostSuffix: "-production.sbmstudio.com.au", edgeTtlSeconds: 60, enabled: false }),
-    ).toEqual({ ok: true, params: { hostSuffix: "-production.sbmstudio.com.au", edgeTtlSeconds: 60, enabled: false } });
+      validateCacheRuleUpsertParams({ hostSuffix: "-production.example.com", edgeTtlSeconds: 60, enabled: false }),
+    ).toEqual({ ok: true, params: { hostSuffix: "-production.example.com", edgeTtlSeconds: 60, enabled: false } });
     expect(validateCacheRuleUpsertParams({ hostSuffix: "-production.example.com", edgeTtlSeconds: 3600 }).ok).toBe(true);
     // NEVER a raw rule: an expression / action_parameters smuggled into the job is dropped.
     const smuggled = validateCacheRuleUpsertParams({
@@ -1537,7 +1537,7 @@ describe("per-op params validation (Worker side — twin of the app's rules)", (
 
   it("cache-rule-upsert: the zone is exactly the suffix minus the -production. prefix", () => {
     expect(edgeCacheZoneFromHostSuffix("-production.example.com")).toBe("example.com");
-    expect(edgeCacheZoneFromHostSuffix("-production.sbmstudio.com.au")).toBe("sbmstudio.com.au");
+    expect(edgeCacheZoneFromHostSuffix("-production.example.com")).toBe("example.com");
     expect(edgeCacheZoneFromHostSuffix("-production.com")).toBeNull();
     expect(edgeCacheZoneFromHostSuffix("x-production.example.com")).toBeNull();
   });
@@ -1929,9 +1929,9 @@ describe("per-op params validation (Worker side — twin of the app's rules)", (
       '(http.host in {"cell-australia-southeast2.example.com" "cell-australia-southeast2-file.example.com" "cell-australia-southeast2-gw.example.com"})',
     );
     expect(wafExecSkipExpression(["cell-syd.doubleyoup.com"])).toBe(EXPECTED_SYD_AGENT_SKIP_EXPRESSION);
-    expect(wafFrontendGeoExpression(["AU"], ["cell-x.sbmstudio.com.au"], "sbmstudio.com.au")).toBe(
+    expect(wafFrontendGeoExpression(["AU"], ["cell-x.example.com"], "example.com")).toBe(
       `not (ip.geoip.country in {"AU"}) ${AI_EXEMPT_CATEGORY_CLAUSE} ` +
-        'and not (http.host in {"cell-x.sbmstudio.com.au"}) and not ends_with(http.host, "-media.sbmstudio.com.au")',
+        'and not (http.host in {"cell-x.example.com"}) and not ends_with(http.host, "-media.example.com")',
     );
   });
 
@@ -2535,7 +2535,7 @@ describe("per-op params validation (Worker side — twin of the app's rules)", (
     // Storage-tier /sites/<slug>/public form — the live cell layout, incl. real dogfood slugs.
     expect(validateWpCliParams({ docroot: "/sites/geelongns/public", args: ["option", "get", "siteurl"] }).ok).toBe(true);
     expect(validateWpCliParams({ docroot: "/sites/docs-892769/public", args: ["cache"] }).ok).toBe(true);
-    expect(validateWpCliParams({ docroot: "/sites/rareepicgamer-19f933/public", args: ["cache"] }).ok).toBe(true);
+    expect(validateWpCliParams({ docroot: "/sites/examplegamer-19f933/public", args: ["cache"] }).ok).toBe(true);
     // A 30-arg list is the max.
     expect(
       validateWpCliParams({ docroot: "/var/www/a", args: Array.from({ length: 30 }, (_, i) => `a${i}`) }).ok,
@@ -4738,50 +4738,50 @@ describe("per-op params validation (Worker side — twin of the app's rules)", (
   });
 
   it("workers-route-upsert/-delete: EXACTLY <session service>.<zone>; no wildcard, no bare zone, no extra label", () => {
-    const params = { zone: "sbmstudio.com.au", host: "term-docs-892769.sbmstudio.com.au", project: "sbm-website-272023", region: "australia-southeast2" };
+    const params = { zone: "example.com", host: "term-docs-892769.example.com", project: "example-project-123456", region: "australia-southeast2" };
     for (const validate of [validateWorkersRouteUpsertParams, validateWorkersRouteDeleteParams]) {
-      expect(validate({ ...params, script: "evil", pattern: "*.sbmstudio.com.au/*" })).toEqual({ ok: true, params });
+      expect(validate({ ...params, script: "evil", pattern: "*.example.com/*" })).toEqual({ ok: true, params });
       // hub#473: the dev-branch preview hosts dev<N>-<slug>.<zone>.
-      for (const host of ["dev1-docs-892769.sbmstudio.com.au", "dev2-docs-892769.sbmstudio.com.au", "dev3-docs-892769.sbmstudio.com.au"]) {
+      for (const host of ["dev1-docs-892769.example.com", "dev2-docs-892769.example.com", "dev3-docs-892769.example.com"]) {
         expect(validate({ ...params, host })).toEqual({ ok: true, params: { ...params, host } });
       }
       for (const host of [
-        "dev0-docs-892769.sbmstudio.com.au",
-        "dev4-docs-892769.sbmstudio.com.au",
-        "dev-docs-892769.sbmstudio.com.au",
+        "dev0-docs-892769.example.com",
+        "dev4-docs-892769.example.com",
+        "dev-docs-892769.example.com",
         "dev1-docs-892769.other.com",
-        "a.dev1-docs-892769.sbmstudio.com.au",
-        "sbmstudio.com.au",
-        "*.sbmstudio.com.au",
-        "*-docs.sbmstudio.com.au",
-        "term-*.sbmstudio.com.au",
-        "a.term-docs-892769.sbmstudio.com.au",
-        "www.sbmstudio.com.au",
-        "dy-run-probe.sbmstudio.com.au",
+        "a.dev1-docs-892769.example.com",
+        "example.com",
+        "*.example.com",
+        "*-docs.example.com",
+        "term-*.example.com",
+        "a.term-docs-892769.example.com",
+        "www.example.com",
+        "dy-run-probe.example.com",
         "term-docs-892769.other.com",
-        "TERM-docs.sbmstudio.com.au",
-        "term-docs-892769.sbmstudio.com.au/*",
+        "TERM-docs.example.com",
+        "term-docs-892769.example.com/*",
       ]) {
-        expectRefused(validate({ ...params, host }), /^host must be exactly <session service name>\.sbmstudio\.com\.au/);
+        expectRefused(validate({ ...params, host }), /^host must be exactly <session service name>\.example\.com/);
       }
-      expectRefused(validate({ ...params, zone: "*.sbmstudio.com.au" }), /^zone must be a lowercase DNS zone name/);
+      expectRefused(validate({ ...params, zone: "*.example.com" }), /^zone must be a lowercase DNS zone name/);
       // planning/49 Phase 3: project and region are REQUIRED and grammar-checked.
       expectRefused(validate({ zone: params.zone, host: params.host, region: params.region }), /^project must be/);
       expectRefused(validate({ ...params, project: "Bad" }), /^project must be/);
       expectRefused(validate({ zone: params.zone, host: params.host, project: params.project }), /^region must be a Compute Engine region name/);
       expectRefused(validate({ ...params, region: "australia-southeast2-a" }), /^region must be a Compute Engine region name/);
     }
-    expect(workersRoutePatternFor("term-docs-892769.sbmstudio.com.au")).toBe("term-docs-892769.sbmstudio.com.au/*");
+    expect(workersRoutePatternFor("term-docs-892769.example.com")).toBe("term-docs-892769.example.com/*");
   });
 
   it("workers-route ops (planning/49 Phase 3): the script is DERIVED per cell, dy-gate-<project>-<region>, capped at 63 characters", () => {
-    expect(edgeGateScriptNameFor("sbm-website-272023", "australia-southeast2")).toBe("dy-gate-sbm-website-272023-australia-southeast2");
+    expect(edgeGateScriptNameFor("example-project-123456", "australia-southeast2")).toBe("dy-gate-example-project-123456-australia-southeast2");
     expect(edgeGateScriptNameFor("doubleyoup", "australia-southeast1")).toBe("dy-gate-doubleyoup-australia-southeast1");
     expect(EDGE_GATE_SCRIPT_NAME_MAX_LENGTH).toBe(63);
     // The longest real pair: a 30-character project and northamerica-northeast1 (23) give 62 characters.
     const longestProject = "a" + "b".repeat(28) + "c";
     expect(edgeGateScriptNameFor(longestProject, "northamerica-northeast1")).toHaveLength(62);
-    const base = { zone: "sbmstudio.com.au", host: "term-docs-892769.sbmstudio.com.au" };
+    const base = { zone: "example.com", host: "term-docs-892769.example.com" };
     expect(validateWorkersRouteUpsertParams({ ...base, project: longestProject, region: "northamerica-northeast1" }).ok).toBe(true);
     // Exactly 63 still passes; a grammar-valid region long enough to push the name to 64 is refused,
     // naming the derived script.
@@ -4796,9 +4796,9 @@ describe("per-op params validation (Worker side — twin of the app's rules)", (
 
   // ── planning/49 Phase 3 (I4): edge-gate-deploy (twin of the app's rules) ──────────────────────
   const EDGE_GATE_PARAMS = {
-    project: "sbm-website-272023",
+    project: "example-project-123456",
     region: "australia-southeast2",
-    zone: "sbmstudio.com.au",
+    zone: "example.com",
     sessionSecret: "603807493e9f841f3f587631aad45bc075fa1cc8ec73adba4872405dc05ba367",
     keyVersion: 1,
   };
@@ -4820,8 +4820,8 @@ describe("per-op params validation (Worker side — twin of the app's rules)", (
       [{ ...EDGE_GATE_PARAMS, project: undefined }, /^project must be/],
       [{ ...EDGE_GATE_PARAMS, region: "australia-southeast2-a" }, /^region must be a Compute Engine region name/],
       [{ ...EDGE_GATE_PARAMS, region: undefined }, /^region must be a Compute Engine region name/],
-      [{ ...EDGE_GATE_PARAMS, zone: "*.sbmstudio.com.au" }, /^zone must be a lowercase DNS zone name/],
-      [{ ...EDGE_GATE_PARAMS, zone: "SBMstudio.com.au" }, /^zone must be a lowercase DNS zone name/],
+      [{ ...EDGE_GATE_PARAMS, zone: "*.example.com" }, /^zone must be a lowercase DNS zone name/],
+      [{ ...EDGE_GATE_PARAMS, zone: "Example.com" }, /^zone must be a lowercase DNS zone name/],
       [{ ...EDGE_GATE_PARAMS, sessionSecret: secret.toUpperCase() }, /^sessionSecret must be exactly 64 lowercase hex characters/],
       [{ ...EDGE_GATE_PARAMS, sessionSecret: secret.slice(1) }, /^sessionSecret must be exactly 64 lowercase hex characters/],
       [{ ...EDGE_GATE_PARAMS, sessionSecret: `${secret}0` }, /^sessionSecret must be exactly 64 lowercase hex characters/],
@@ -11062,8 +11062,8 @@ describe("POST /actuate route", () => {
   // ── planning/49 §8 + hub#93: workers-route-upsert / workers-route-delete ─────────────────────────
 
   // The project is the Worker's own (the SA key fixture's project); the region names the cell.
-  const ROUTE_PARAMS = { zone: "sbmstudio.com.au", host: "term-docs-892769.sbmstudio.com.au", project: "dy-agency-proof", region: "australia-southeast2" };
-  const ROUTE_PATTERN = "term-docs-892769.sbmstudio.com.au/*";
+  const ROUTE_PARAMS = { zone: "example.com", host: "term-docs-892769.example.com", project: "dy-agency-proof", region: "australia-southeast2" };
+  const ROUTE_PATTERN = "term-docs-892769.example.com/*";
   const ROUTE_SCRIPT = "dy-gate-dy-agency-proof-australia-southeast2";
 
   /** A routed Cloudflare mock: the zone lookup, the route list, then the write. Records every call. */
@@ -11075,9 +11075,9 @@ describe("POST /actuate route", () => {
       const auth = new Headers(init?.headers).get("authorization");
       calls.push({ method, url: url.toString(), body: init?.body ? JSON.parse(String(init.body)) : undefined, auth });
       if (url.pathname === "/client/v4/zones") {
-        return jsonResponse({ success: true, result: [{ id: "zone-sbm", name: "sbmstudio.com.au" }] });
+        return jsonResponse({ success: true, result: [{ id: "zone-example", name: "example.com" }] });
       }
-      if (url.pathname === "/client/v4/zones/zone-sbm/workers/routes" && method === "GET") {
+      if (url.pathname === "/client/v4/zones/zone-example/workers/routes" && method === "GET") {
         return jsonResponse({ success: true, result: existingRoutes });
       }
       return jsonResponse(writeReply.body, writeReply.status ?? 200);
@@ -11100,7 +11100,7 @@ describe("POST /actuate route", () => {
 
   it("workers-route-upsert: POSTs the DERIVED exact-host pattern to the edge gate script with the agency's own token", async () => {
     vi.setSystemTime(new Date(FREEZE_MS));
-    const calls = mockWorkersRoutesApi([{ id: "r-other", pattern: "other.sbmstudio.com.au/*", script: ROUTE_SCRIPT }], { body: { success: true, result: { id: "r-new" } } });
+    const calls = mockWorkersRoutesApi([{ id: "r-other", pattern: "other.example.com/*", script: ROUTE_SCRIPT }], { body: { success: true, result: { id: "r-new" } } });
     expect(await actuateRoute("workers-route-upsert", "f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2")).toEqual({
       ok: true,
       op: "workers-route-upsert",
@@ -11110,7 +11110,7 @@ describe("POST /actuate route", () => {
       status: "created",
     });
     const post = calls.find((call) => call.method === "POST");
-    expect(post?.url).toBe("https://api.cloudflare.com/client/v4/zones/zone-sbm/workers/routes");
+    expect(post?.url).toBe("https://api.cloudflare.com/client/v4/zones/zone-example/workers/routes");
     expect(post?.body).toEqual({ pattern: ROUTE_PATTERN, script: ROUTE_SCRIPT });
     for (const call of calls) {
       expect(call.auth).toBe("Bearer cf-dns-token-abc");
@@ -11164,7 +11164,7 @@ describe("POST /actuate route", () => {
       script: ROUTE_SCRIPT,
       status: "deleted",
     });
-    expect(calls.find((call) => call.method === "DELETE")?.url).toBe("https://api.cloudflare.com/client/v4/zones/zone-sbm/workers/routes/r-1");
+    expect(calls.find((call) => call.method === "DELETE")?.url).toBe("https://api.cloudflare.com/client/v4/zones/zone-example/workers/routes/r-1");
     vi.restoreAllMocks();
 
     mockWorkersRoutesApi([], { status: 500, body: {} });
@@ -11214,9 +11214,9 @@ describe("POST /actuate route", () => {
       const method = init?.method ?? "GET";
       calls.push({ method, url: url.toString() });
       if (url.pathname === "/client/v4/zones") {
-        return jsonResponse({ success: true, result: [{ id: "zone-sbm", name: "sbmstudio.com.au" }] });
+        return jsonResponse({ success: true, result: [{ id: "zone-example", name: "example.com" }] });
       }
-      if (url.pathname === "/client/v4/zones/zone-sbm/workers/routes" && method === "GET") {
+      if (url.pathname === "/client/v4/zones/zone-example/workers/routes" && method === "GET") {
         return jsonResponse({ success: true, result: [] });
       }
       const status = writeStatuses[writesSeen] ?? 200;
@@ -11249,7 +11249,7 @@ describe("POST /actuate route", () => {
       const method = init?.method ?? "GET";
       calls.push({ method });
       if (url.pathname === "/client/v4/zones") {
-        return jsonResponse({ success: true, result: [{ id: "zone-sbm", name: "sbmstudio.com.au" }] });
+        return jsonResponse({ success: true, result: [{ id: "zone-example", name: "example.com" }] });
       }
       if (method === "GET") {
         listsSeen += 1;
@@ -11400,7 +11400,7 @@ describe("POST /actuate route", () => {
 
   // ── planning/49 Phase 3 (I4): edge-gate-deploy through POST /actuate ────────────────────────────
   const EDGE_GATE_SECRET = "603807493e9f841f3f587631aad45bc075fa1cc8ec73adba4872405dc05ba367";
-  const EDGE_GATE_JOB_PARAMS = { project: "dy-agency-proof", region: "australia-southeast2", zone: "sbmstudio.com.au", sessionSecret: EDGE_GATE_SECRET, keyVersion: 1 };
+  const EDGE_GATE_JOB_PARAMS = { project: "dy-agency-proof", region: "australia-southeast2", zone: "example.com", sessionSecret: EDGE_GATE_SECRET, keyVersion: 1 };
   const EDGE_GATE_SCRIPT = "dy-gate-dy-agency-proof-australia-southeast2";
 
   /** A minimal Cloudflare + Google for one gate deploy: no gate yet, the minter Worker present. */
@@ -11418,10 +11418,10 @@ describe("POST /actuate route", () => {
         return jsonResponse({ projectId: "dy-agency-proof", projectNumber: "123456789012" });
       }
       if (url.startsWith("https://api.cloudflare.com/client/v4/zones?")) {
-        return jsonResponse({ success: true, result: [{ id: "zone-sbm", name: "sbmstudio.com.au", account: { id: "acct-sbm" } }] });
+        return jsonResponse({ success: true, result: [{ id: "zone-example", name: "example.com", account: { id: "acct-example" } }] });
       }
-      const scripts = "https://api.cloudflare.com/client/v4/accounts/acct-sbm/workers/scripts";
-      if (url === `${scripts}/sbmstudio/settings`) {
+      const scripts = "https://api.cloudflare.com/client/v4/accounts/acct-example/workers/scripts";
+      if (url === `${scripts}/example-agency/settings`) {
         return jsonResponse({ success: true, result: { bindings: [] } });
       }
       if (url === `${scripts}/${EDGE_GATE_SCRIPT}/settings`) {
@@ -11469,7 +11469,7 @@ describe("POST /actuate route", () => {
     const clientSecret = "unit-test-client-secret-not-a-real-one-0001";
     const response = await worker.fetch(
       actuateRequest({ job, signature }),
-      envWith({ GCP_SERVICE_ACCOUNT_KEY: serviceAccountKey, DY_WORKER_NAME: "sbmstudio", DY_CLIENT_SECRET: clientSecret }),
+      envWith({ GCP_SERVICE_ACCOUNT_KEY: serviceAccountKey, DY_WORKER_NAME: "example-agency", DY_CLIENT_SECRET: clientSecret }),
     );
 
     expect(response.status).toBe(200);
@@ -11481,10 +11481,10 @@ describe("POST /actuate route", () => {
       op: "edge-gate-deploy",
       script: EDGE_GATE_SCRIPT,
       status: "created",
-      gateVersion: 4,
+      gateVersion: 5,
       keyVersion: 1,
       runUrlSuffix: "-123456789012.australia-southeast2.run.app",
-      minterWorker: "sbmstudio",
+      minterWorker: "example-agency",
     });
     expect(calls.filter((call) => call.method === "PUT")).toHaveLength(1);
     for (const spy of consoleSpies) {
@@ -11505,7 +11505,7 @@ describe("POST /actuate route", () => {
       index += 1;
       const job = planning49Job("edge-gate-deploy", params, `ea${String(index).padStart(30, "0")}`);
       const signature = await signAsApp(job, privateKey);
-      const response = await worker.fetch(actuateRequest({ job, signature }), envWith({ GCP_SERVICE_ACCOUNT_KEY: serviceAccountKey, DY_WORKER_NAME: "sbmstudio" }));
+      const response = await worker.fetch(actuateRequest({ job, signature }), envWith({ GCP_SERVICE_ACCOUNT_KEY: serviceAccountKey, DY_WORKER_NAME: "example-agency" }));
       expect(response.status).toBe(400);
       const text = await response.text();
       expect(text).not.toContain(EDGE_GATE_SECRET);
@@ -13609,11 +13609,11 @@ describe("buildEdgeCacheRules: the Worker builds BOTH rules from three narrow in
     expect(built.rules.bypass.expression).toContain(EXPECTED_HOST_CLAUSE);
     // A real agency zone has a multi-label public suffix; the zone name lands in the clause four
     // times, so pin that shape too.
-    const agency = buildEdgeCacheRules({ hostSuffix: "-production.sbmstudio.com.au", edgeTtlSeconds: 600 });
+    const agency = buildEdgeCacheRules({ hostSuffix: "-production.example.com", edgeTtlSeconds: 600 });
     if (!agency.ok) throw new Error(agency.reason);
     expect(agency.rules.bypass.expression).toContain(
-      '(ends_with(http.host, "-production.sbmstudio.com.au") or (not http.host contains ".sbmstudio.com.au" ' +
-        'and http.host ne "sbmstudio.com.au" and not starts_with(http.host, "media.")))',
+      '(ends_with(http.host, "-production.example.com") or (not http.host contains ".example.com" ' +
+        'and http.host ne "example.com" and not starts_with(http.host, "media.")))',
     );
     // Cloudflare caps a rule expression at 4096 characters; the host clause must not push us near it.
     expect(agency.rules.cache.expression.length).toBeLessThan(2000);
@@ -13750,7 +13750,7 @@ function evaluateClause(clause: string, request: SimulatedRequest): boolean {
 }
 
 describe("the edge-cache host predicate, as requests against an agency zone", () => {
-  const built = buildEdgeCacheRules({ hostSuffix: "-production.sbmstudio.com.au", edgeTtlSeconds: 600 });
+  const built = buildEdgeCacheRules({ hostSuffix: "-production.example.com", edgeTtlSeconds: 600 });
   if (!built.ok) throw new Error(built.reason);
   const rules = built.rules;
 
@@ -13767,13 +13767,13 @@ describe("the edge-cache host predicate, as requests against an agency zone", ()
   }
 
   it("CACHES a customer domain onboarded as a custom hostname, and the internal -production hosts", () => {
-    for (const host of ["bsodigital.com.au", "www.bsodigital.com.au", "shop.example.net"]) {
+    for (const host of ["customer.example.org", "www.customer.example.org", "shop.example.net"]) {
       expect(selectedAction({ ...ANON_PAGE, host })).toBe("cache");
       expect(selectedAction({ ...ANON_PAGE, host, cookie: "woocommerce_cart_hash=deadbeef" })).toBe("bypass");
       expect(selectedAction({ ...ANON_PAGE, host, path: "/wp-admin/" })).toBe("none");
       expect(selectedAction({ ...ANON_PAGE, host, path: "/style.css" })).toBe("none");
     }
-    expect(selectedAction({ ...ANON_PAGE, host: "crownbedding-production.sbmstudio.com.au" })).toBe("cache");
+    expect(selectedAction({ ...ANON_PAGE, host: "example-shop-production.example.com" })).toBe("cache");
   });
 
   it("CACHES NOTHING on the agency's own zone — apex, www, the fallback origin and the cell origin", () => {
@@ -13781,16 +13781,16 @@ describe("the edge-cache host predicate, as requests against an agency zone", ()
     // hosts are how Cloudflare reaches the cell, so a cached copy there poisons every custom
     // hostname riding on it.
     for (const host of [
-      "sbmstudio.com.au",
-      "www.sbmstudio.com.au",
-      "host.sbmstudio.com.au",
-      "cell-australia-southeast2-origin.sbmstudio.com.au",
-      "sftp.sbmstudio.com.au",
-      "staging-crownbedding.sbmstudio.com.au",
-      "pma-crownbedding.sbmstudio.com.au",
+      "example.com",
+      "www.example.com",
+      "host.example.com",
+      "cell-australia-southeast2-origin.example.com",
+      "sftp.example.com",
+      "staging-example-shop.example.com",
+      "pma-example-shop.example.com",
       // A decorated form of an in-zone host still fails closed — that is why the clause is
       // `contains ".<zone>"` rather than `ends_with`.
-      "host.sbmstudio.com.au.",
+      "host.example.com.",
     ]) {
       expect(selectedAction({ ...ANON_PAGE, host })).toBe("none");
       expect(selectedAction({ ...ANON_PAGE, host, cookie: "wordpress_logged_in_x=admin" })).toBe("none");
@@ -13798,8 +13798,8 @@ describe("the edge-cache host predicate, as requests against an agency zone", ()
   });
 
   it("CACHES NOTHING on a branded media host (served by the media Worker from R2, not our WordPress origin)", () => {
-    expect(selectedAction({ ...ANON_PAGE, host: "media.bsodigital.com.au", path: "/crownbedding/2026/07/" })).toBe("none");
-    expect(selectedAction({ ...ANON_PAGE, host: "media.bsodigital.com.au", path: "/crownbedding/a.jpg" })).toBe("none");
+    expect(selectedAction({ ...ANON_PAGE, host: "media.customer.example.org", path: "/example-shop/2026/07/" })).toBe("none");
+    expect(selectedAction({ ...ANON_PAGE, host: "media.customer.example.org", path: "/example-shop/a.jpg" })).toBe("none");
     // The exclusion is the literal `media.` label, so a customer domain merely CONTAINING "media"
     // is unaffected.
     expect(selectedAction({ ...ANON_PAGE, host: "mediacompany.com.au" })).toBe("cache");
@@ -14427,7 +14427,7 @@ describe("substituteMetadataPlaceholders: fixed allowlist, fail-closed", () => {
   });
 
   it("hub#64: real bucket names PASS — dotted, hyphenated, digits, and the minimum length", () => {
-    const realBucketNames = ["sbmstudio", "sbmstudio-backups-tier1", "doubleyoup-agency-backups", "my.bucket.name", "a1b", "123bucket"];
+    const realBucketNames = ["example-agency", "example-agency-backups-tier1", "doubleyoup-agency-backups", "my.bucket.name", "a1b", "123bucket"];
     for (const value of realBucketNames) {
       const verdict = substituteMetadataPlaceholders("T1='@@DY_T1_S3_BUCKET@@'", s3Env({ S3_BACKUP_BUCKET: value }));
       expect(verdict.ok, value).toBe(true);
@@ -14440,12 +14440,12 @@ describe("substituteMetadataPlaceholders: fixed allowlist, fail-closed", () => {
   it("hub#64: an S3_ENDPOINT carrying a PATH is refused — the node joins it to the bucket name", () => {
     // The opposite-direction mistake: an endpoint SHOULD be a URL, but `https://host/<bucket>` makes
     // the bucket appear twice in the repository path file.sh composes.
-    const verdict = substituteMetadataPlaceholders("E='@@DY_T2_S3_ENDPOINT@@'", s3Env({ S3_ENDPOINT: "https://acct123.r2.example.test/sbmstudio" }));
+    const verdict = substituteMetadataPlaceholders("E='@@DY_T2_S3_ENDPOINT@@'", s3Env({ S3_ENDPOINT: "https://acct123.r2.example.test/example-agency" }));
     expect(verdict.ok).toBe(false);
     if (verdict.ok) return;
     expect(verdict.detail).toMatch(/^S3_ENDPOINT is not a bare endpoint URL/);
     expect(verdict.detail).toMatch(/scheme:\/\/host with an optional port and NOTHING after it/);
-    expect(verdict.detail).not.toContain("sbmstudio");
+    expect(verdict.detail).not.toContain("example-agency");
     // A bare host, a host with a port, and the trailing-slash form all still pass.
     for (const endpoint of ["https://acct123.r2.example.test", "https://acct123.r2.example.test/", "http://minio.internal:9000"]) {
       expect(substituteMetadataPlaceholders("E='@@DY_T2_S3_ENDPOINT@@'", s3Env({ S3_ENDPOINT: endpoint })).ok, endpoint).toBe(true);
