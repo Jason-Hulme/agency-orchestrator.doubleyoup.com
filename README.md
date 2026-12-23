@@ -456,6 +456,7 @@ jobs use the existing HTTP 401 response. A verified collection returns HTTP 200:
   "windowEnd": "2026-12-04T10:00:00.000Z",
   "hosts": [{
     "host": "www.customer.example", "pages200": 1250, "cached200": 1000,
+    "cacheStatusCounts": { "hit": 900, "stale": 60, "updating": 40, "miss": 120, "expired": 80, "revalidated": 0, "dynamic": 40, "bypass": 10, "other": 0 },
     "originRequests": 3100, "originSecondsByHour": [12.5, 8.25, 0, "… 24 values in all"]
   }]
 }
@@ -468,12 +469,25 @@ It queries `httpRequestsAdaptiveGroups` on `[windowStart, windowEnd)` with
 `requestSource: eyeball`, `edgeResponseContentTypeName: html` and
 `edgeResponseStatus: 200`, `clientRequestPath_notlike: /wp-admin/%` (editor requests
 are left out) and `userAgent_notlike: %Uptime-Kuma%` (the uptime monitor is left out),
-grouped only by `clientRequestHTTPHost`. `pages200` sums
+grouped by `clientRequestHTTPHost` and `cacheStatus`. `pages200` sums
 request counts; `cached200` uses the same filters plus exactly `hit`, `stale` and
 `updating`. These are Cloudflare adaptive counts, potentially sampled estimates,
 not row counts or percentages. Empty cached results mean zero cached requests;
 a successful empty `hosts` means no matching requests. No synthetic zero rows
 are added for hosts absent from analytics.
+
+Each host row also has an optional `cacheStatusCounts` (hub#53): the same population as
+`pages200`, split by Cloudflare `cacheStatus`. Its keys are `hit`, `stale`, `updating`,
+`miss`, `expired`, `revalidated`, `dynamic`, `bypass` and `other`, each a finite,
+non-negative number. A status that Cloudflare returns but that is not in this list is
+counted under `other`. The keys sum to `pages200`, and `hit + stale + updating` equals
+`cached200`, each within the rounding of the adaptive counts (half a request for each
+summed key). The breakdown is not an extra query: `cacheStatus` is a second dimension of
+the `all` alias, which now pages by (host, cacheStatus) the way `origin` pages by
+(host, hour), so a host that spans pages is summed once. A host with only origin rows has
+an all-zero breakdown. A sum that does not match fails the whole measurement
+(`collection-failed`), never a partial breakdown. A consumer must accept a host row
+without the field. No path, IP or user agent is read for it.
 
 A third alias, `origin`, reports the web node time that each host's requests used.
 It queries the same window with only `originResponseDurationMs_gt: 0` (no source,
@@ -489,8 +503,7 @@ rows has `pages200: 0` and `cached200: 0`, and a host with no origin rows has
 `originRequests: 0` and 24 zeros. The host limit applies to that union. An origin hour
 outside the window, or a negative or non-finite value, fails the whole measurement.
 
-Total and cached aliases page independently in ascending host order using internal
-host cursors. The origin alias pages in ascending (host, hour) order: a page that
+The total alias pages in ascending (host, cacheStatus) order (a page that ends in the middle of a host makes the next page start at that host again, `clientRequestHTTPHost_geq`, and skip the rows it has counted). The cached alias pages in ascending host order. Both use internal cursors and page independently. The origin alias pages in ascending (host, hour) order: a page that
 ends in the middle of a host makes the next page start at that host again
 (`clientRequestHTTPHost_geq`) and skip the rows at or before the last (host, hour)
 it has counted; a page that makes no progress fails the measurement. All three

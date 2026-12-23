@@ -28,10 +28,26 @@ interface CollectionFailure {
   detail: string;
 }
 
+// Cloudflare cacheStatus values the breakdown reports on their own. Any other status goes into `other`.
+export const CACHE_STATUS_KEYS = ["hit", "stale", "updating", "miss", "expired", "revalidated", "dynamic", "bypass", "other"] as const;
+export type CacheStatusKey = (typeof CACHE_STATUS_KEYS)[number];
+// The cached statuses: their sum is cached200.
+const CACHED_STATUS_KEYS: readonly CacheStatusKey[] = ["hit", "stale", "updating"];
+// Cloudflare adaptive counts are estimates, so a sum of several rows can differ from the count of one row that
+// covers the same requests. Each summed key may be off by half a request.
+const ROUNDING_TOLERANCE_PER_KEY = 0.5;
+
+// Provisional schema (hub#53). Every key is a finite, non-negative adaptive count.
+export type CacheStatusCounts = Record<CacheStatusKey, number>;
+
 export interface HostCacheStats {
   host: string;
   pages200: number;
   cached200: number;
+  // Optional: a consumer must accept a Worker that does not send it. Same population as pages200, split by
+  // Cloudflare cacheStatus. The sum of all keys equals pages200 and hit + stale + updating equals cached200,
+  // each within the rounding of the adaptive counts. A status that is not listed is counted under `other`.
+  cacheStatusCounts?: CacheStatusCounts;
   // Origin (web node) work of every request to the host, not only counted pages.
   originRequests: number;
   // Exactly CACHE_STATS_HOURS values, hour 0 is the first hour of the window.
@@ -172,10 +188,22 @@ async function selectedZones(env: Env, token: string, budget: RequestBudget): Pr
   return { ok: true, ids };
 }
 
-type HostAlias = "all" | "cached";
+// The cached alias pages by host only.
 interface HostPage {
   counts: Map<string, number>;
   nextCursor: string | null;
+}
+
+// The all alias has one row for each (host, cacheStatus), so it pages by that pair. Like OriginCursor, the
+// raw values are kept as Cloudflare returned them, because Cloudflare orders on the raw value.
+interface AllCursor {
+  host: string;
+  cacheStatus: string;
+}
+
+interface AllPage {
+  totals: Map<string, CacheStatusCounts>;
+  nextCursor: AllCursor | null;
 }
 
 interface OriginTotals {
@@ -197,19 +225,75 @@ interface OriginPage {
 
 // An alias that is absent has finished. "first" asks for the first page of the origin alias.
 interface PageCursors {
-  all?: string;
+  all?: "first" | AllCursor;
   cached?: string;
   origin?: "first" | OriginCursor;
 }
 
 interface AnalyticsPages {
-  all?: HostPage;
+  all?: AllPage;
   cached?: HostPage;
   origin?: OriginPage;
 }
 
 function emptyOriginTotals(): OriginTotals {
   return { requests: 0, secondsByHour: new Array<number>(CACHE_STATS_HOURS).fill(0) };
+}
+
+function emptyCacheStatusCounts(): CacheStatusCounts {
+  return { hit: 0, stale: 0, updating: 0, miss: 0, expired: 0, revalidated: 0, dynamic: 0, bypass: 0, other: 0 };
+}
+
+function isListedCacheStatus(status: string): status is CacheStatusKey {
+  return status !== "other" && (CACHE_STATUS_KEYS as readonly string[]).includes(status);
+}
+
+// A status that Cloudflare returns but the breakdown does not list is counted under `other`.
+function cacheStatusKeyFor(status: string): CacheStatusKey {
+  if (isListedCacheStatus(status)) {
+    return status;
+  }
+  return "other";
+}
+
+function sumCacheStatusCounts(counts: CacheStatusCounts, keys: readonly CacheStatusKey[] = CACHE_STATUS_KEYS): number {
+  let total = 0;
+  for (const key of keys) {
+    total += counts[key];
+  }
+  return total;
+}
+
+// Adds one breakdown to another. Returns false when a key or the sum is not a usable count.
+function addCacheStatusCounts(target: CacheStatusCounts, addition: CacheStatusCounts): boolean {
+  for (const key of CACHE_STATUS_KEYS) {
+    target[key] += addition[key];
+    if (!Number.isFinite(target[key]) || target[key] > Number.MAX_SAFE_INTEGER) {
+      return false;
+    }
+  }
+  const total = sumCacheStatusCounts(target);
+  return Number.isFinite(total) && total <= Number.MAX_SAFE_INTEGER;
+}
+
+// Checks the documented shape of a host row. A host without the field is valid (a Worker that predates it).
+function hasConsistentCacheStatusCounts(host: HostCacheStats): boolean {
+  const counts = host.cacheStatusCounts;
+  if (counts === undefined) {
+    return true;
+  }
+  for (const key of CACHE_STATUS_KEYS) {
+    const value = counts[key];
+    if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+      return false;
+    }
+  }
+  const totalDifference = Math.abs(sumCacheStatusCounts(counts) - host.pages200);
+  if (totalDifference > ROUNDING_TOLERANCE_PER_KEY * CACHE_STATUS_KEYS.length) {
+    return false;
+  }
+  const cachedDifference = Math.abs(sumCacheStatusCounts(counts, CACHED_STATUS_KEYS) - host.cached200);
+  return cachedDifference <= ROUNDING_TOLERANCE_PER_KEY * CACHED_STATUS_KEYS.length;
 }
 
 // Adds one origin total to another. Returns false when the sum is not a usable measurement.
@@ -257,11 +341,24 @@ function analyticsQuery(
     if (alias === "cached") {
       filter.cacheStatus_in = ["hit", "stale", "updating"];
     }
+    variables[`${alias}Filter`] = filter;
+    if (alias === "all") {
+      // The cache status is a dimension of the same query, so the breakdown costs no extra request.
+      // A page can end in the middle of a host, so the next page starts at that host again
+      // and readAllPage skips the rows it has already counted.
+      if (typeof cursor === "object") {
+        filter.clientRequestHTTPHost_geq = cursor.host;
+      }
+      fields.push(`all: httpRequestsAdaptiveGroups(limit: ${limit}, orderBy: [clientRequestHTTPHost_ASC, cacheStatus_ASC], filter: $allFilter) {
+      count
+      dimensions { clientRequestHTTPHost cacheStatus }
+    }`);
+      continue;
+    }
     if (cursor !== "") {
       filter.clientRequestHTTPHost_gt = cursor;
     }
-    variables[`${alias}Filter`] = filter;
-    fields.push(`${alias}: httpRequestsAdaptiveGroups(limit: ${limit}, orderBy: [clientRequestHTTPHost_ASC], filter: $${alias}Filter) {
+    fields.push(`cached: httpRequestsAdaptiveGroups(limit: ${limit}, orderBy: [clientRequestHTTPHost_ASC], filter: $cachedFilter) {
       count
       dimensions { clientRequestHTTPHost }
     }`);
@@ -331,6 +428,84 @@ function readHostPage(raw: unknown, cursor: string, limit: number): HostPage | C
     nextCursor = previousHost;
   }
   return { counts, nextCursor };
+}
+
+// Orders two (host, cacheStatus) positions: negative when left is first, 0 when equal, positive when left is later.
+function compareAllPosition(left: AllCursor, right: AllCursor): number {
+  if (left.host < right.host) {
+    return -1;
+  }
+  if (left.host > right.host) {
+    return 1;
+  }
+  if (left.cacheStatus < right.cacheStatus) {
+    return -1;
+  }
+  if (left.cacheStatus > right.cacheStatus) {
+    return 1;
+  }
+  return 0;
+}
+
+function readAllPage(raw: unknown, cursor: "first" | AllCursor, limit: number): AllPage | CollectionFailure {
+  if (!Array.isArray(raw) || raw.length > limit) {
+    return failure("Cloudflare returned an invalid analytics host page.");
+  }
+  const totals = new Map<string, CacheStatusCounts>();
+  let previousPosition: AllCursor | null = null;
+  for (const row of raw) {
+    if (!isRecord(row) || !isRecord(row.dimensions) || typeof row.dimensions.clientRequestHTTPHost !== "string" ||
+        typeof row.dimensions.cacheStatus !== "string" ||
+        typeof row.count !== "number" || !Number.isFinite(row.count) || row.count < 0 || row.count > Number.MAX_SAFE_INTEGER) {
+      return failure("Cloudflare returned a malformed host or request count.");
+    }
+    const host = row.dimensions.clientRequestHTTPHost;
+    const cacheStatus = row.dimensions.cacheStatus;
+    if (host.length === 0 || host.length > 320 || cacheStatus.length > 64) {
+      return failure("Cloudflare analytics host pagination did not progress.");
+    }
+    const position: AllCursor = { host, cacheStatus };
+    if (previousPosition !== null && compareAllPosition(position, previousPosition) <= 0) {
+      return failure("Cloudflare analytics host pagination did not progress.");
+    }
+    previousPosition = position;
+    if (cursor !== "first") {
+      if (host < cursor.host) {
+        return failure("Cloudflare analytics host pagination did not progress.");
+      }
+      // The page starts at the cursor host again. Rows at or before the cursor are already counted.
+      if (compareAllPosition(position, cursor) <= 0) {
+        continue;
+      }
+    }
+    // Bot probes can carry ports or IP literals. They are not site hosts and must not leave the Worker.
+    if (host.includes(":") || /^\d+(?:\.\d+){3}$/.test(host)) {
+      continue;
+    }
+    if (!isCustomHostnameFqdn(host.toLowerCase())) {
+      return failure("Cloudflare returned an invalid analytics hostname.");
+    }
+    const normalizedHost = host.toLowerCase();
+    let hostTotals = totals.get(normalizedHost);
+    if (hostTotals === undefined) {
+      hostTotals = emptyCacheStatusCounts();
+      totals.set(normalizedHost, hostTotals);
+    }
+    const key = cacheStatusKeyFor(cacheStatus);
+    hostTotals[key] += row.count;
+    if (!Number.isFinite(hostTotals[key]) || hostTotals[key] > Number.MAX_SAFE_INTEGER) {
+      return failure("Normalized request counts are unusable.");
+    }
+  }
+  let nextCursor: AllCursor | null = null;
+  if (raw.length === limit && previousPosition !== null) {
+    // A full page that ends at or before the cursor would ask for the same page again.
+    if (cursor !== "first" && compareAllPosition(previousPosition, cursor) <= 0) {
+      return failure("Cloudflare analytics host pagination did not progress.");
+    }
+    nextCursor = previousPosition;
+  }
+  return { totals, nextCursor };
 }
 
 // Orders two (host, hour) positions: negative when left is first, 0 when equal, positive when left is later.
@@ -457,16 +632,21 @@ async function analyticsPage(
     return failure("Cloudflare returned an invalid analytics zone.");
   }
   const pages: AnalyticsPages = {};
-  for (const alias of ["all", "cached"] as const) {
-    const cursor = cursors[alias];
-    if (cursor === undefined) {
-      continue;
+  const allCursor = cursors.all;
+  if (allCursor !== undefined) {
+    const allPage = readAllPage(zone.all, allCursor, limit);
+    if ("ok" in allPage) {
+      return allPage;
     }
-    const page = readHostPage(zone[alias], cursor, limit);
-    if ("ok" in page) {
-      return page;
+    pages.all = allPage;
+  }
+  const cachedCursor = cursors.cached;
+  if (cachedCursor !== undefined) {
+    const cachedPage = readHostPage(zone.cached, cachedCursor, limit);
+    if ("ok" in cachedPage) {
+      return cachedPage;
     }
-    pages[alias] = page;
+    pages.cached = cachedPage;
   }
   const originCursor = cursors.origin;
   if (originCursor !== undefined) {
@@ -487,8 +667,9 @@ async function zoneCounts(
   windowEnd: string,
   budget: RequestBudget,
 ): Promise<{ ok: true; hosts: HostCacheStats[] } | CollectionFailure> {
-  const cursors: PageCursors = { all: "", cached: "", origin: "first" };
-  const counts = { all: new Map<string, number>(), cached: new Map<string, number>() };
+  const cursors: PageCursors = { all: "first", cached: "", origin: "first" };
+  const statusCounts = new Map<string, CacheStatusCounts>();
+  const cachedCounts = new Map<string, number>();
   const originTotals = new Map<string, OriginTotals>();
   // MAX_HOSTS applies to the union of the hosts of all three aliases.
   const knownHosts = new Set<string>();
@@ -497,26 +678,45 @@ async function zoneCounts(
     if (!response.ok) {
       return response;
     }
-    for (const alias of ["all", "cached"] as const) {
-      const page = response.pages[alias];
-      if (page === undefined) {
-        continue;
-      }
-      for (const [host, count] of page.counts) {
-        const total = (counts[alias].get(host) ?? 0) + count;
-        if (!Number.isFinite(total) || total > Number.MAX_SAFE_INTEGER) {
+    const allPage = response.pages.all;
+    if (allPage !== undefined) {
+      for (const [host, pageCounts] of allPage.totals) {
+        let hostCounts = statusCounts.get(host);
+        if (hostCounts === undefined) {
+          hostCounts = emptyCacheStatusCounts();
+          statusCounts.set(host, hostCounts);
+        }
+        if (!addCacheStatusCounts(hostCounts, pageCounts)) {
           return failure("Accumulated request counts are unusable.");
         }
-        counts[alias].set(host, total);
         knownHosts.add(host);
         if (knownHosts.size > MAX_HOSTS) {
           return failure("Analytics host limit exceeded; collection is incomplete.");
         }
       }
-      if (page.nextCursor === null) {
-        delete cursors[alias];
+      if (allPage.nextCursor === null) {
+        delete cursors.all;
       } else {
-        cursors[alias] = page.nextCursor;
+        cursors.all = allPage.nextCursor;
+      }
+    }
+    const cachedPage = response.pages.cached;
+    if (cachedPage !== undefined) {
+      for (const [host, count] of cachedPage.counts) {
+        const total = (cachedCounts.get(host) ?? 0) + count;
+        if (!Number.isFinite(total) || total > Number.MAX_SAFE_INTEGER) {
+          return failure("Accumulated request counts are unusable.");
+        }
+        cachedCounts.set(host, total);
+        knownHosts.add(host);
+        if (knownHosts.size > MAX_HOSTS) {
+          return failure("Analytics host limit exceeded; collection is incomplete.");
+        }
+      }
+      if (cachedPage.nextCursor === null) {
+        delete cursors.cached;
+      } else {
+        cursors.cached = cachedPage.nextCursor;
       }
     }
     const originPage = response.pages.origin;
@@ -542,22 +742,31 @@ async function zoneCounts(
       }
     }
   }
-  for (const [host, cachedCount] of counts.cached) {
-    const pageCount = counts.all.get(host);
-    if (pageCount === undefined || cachedCount > pageCount) {
+  for (const [host, cachedCount] of cachedCounts) {
+    const hostCounts = statusCounts.get(host);
+    if (hostCounts === undefined || cachedCount > sumCacheStatusCounts(hostCounts)) {
       return failure("Cloudflare returned inconsistent cached and total request counts.");
     }
   }
   const hosts: HostCacheStats[] = [];
   for (const host of knownHosts) {
     const origin = originTotals.get(host) ?? emptyOriginTotals();
-    hosts.push({
+    // A host with only origin rows has no page rows: it reports zero pages and an all-zero breakdown.
+    const hostCounts = statusCounts.get(host) ?? emptyCacheStatusCounts();
+    const hostStats: HostCacheStats = {
       host,
-      pages200: counts.all.get(host) ?? 0,
-      cached200: counts.cached.get(host) ?? 0,
+      pages200: sumCacheStatusCounts(hostCounts),
+      cached200: cachedCounts.get(host) ?? 0,
+      cacheStatusCounts: hostCounts,
       originRequests: origin.requests,
       originSecondsByHour: origin.secondsByHour,
-    });
+    };
+    // The cached alias is a separate query. Its total must match hit + stale + updating of the breakdown,
+    // else the measurement is not trustworthy and is never returned in part.
+    if (!hasConsistentCacheStatusCounts(hostStats)) {
+      return failure("Cloudflare returned a cache status breakdown that does not match the cached total.");
+    }
+    hosts.push(hostStats);
   }
   return { ok: true, hosts };
 }
@@ -584,7 +793,12 @@ export async function actuateZoneCacheStats(params: ZoneCacheStatsParams, env: E
     for (const contribution of result.hosts) {
       const existing = hosts.get(contribution.host);
       if (existing === undefined) {
-        hosts.set(contribution.host, { ...contribution });
+        // Copy the breakdown too: the zone result must not share its object with the aggregate.
+        const copy: HostCacheStats = { ...contribution };
+        if (contribution.cacheStatusCounts !== undefined) {
+          copy.cacheStatusCounts = { ...contribution.cacheStatusCounts };
+        }
+        hosts.set(contribution.host, copy);
         if (hosts.size > MAX_HOSTS) {
           return { ...failure("Analytics host limit exceeded; collection is incomplete."), op };
         }
@@ -592,6 +806,10 @@ export async function actuateZoneCacheStats(params: ZoneCacheStatsParams, env: E
       }
       existing.pages200 += contribution.pages200;
       existing.cached200 += contribution.cached200;
+      if (existing.cacheStatusCounts !== undefined && contribution.cacheStatusCounts !== undefined &&
+          !addCacheStatusCounts(existing.cacheStatusCounts, contribution.cacheStatusCounts)) {
+        return { ...failure("Aggregated request counts are unusable."), op };
+      }
       if (!Number.isFinite(existing.pages200) || existing.pages200 > Number.MAX_SAFE_INTEGER ||
           !Number.isFinite(existing.cached200) || existing.cached200 > existing.pages200) {
         return { ...failure("Aggregated request counts are unusable."), op };
@@ -623,7 +841,7 @@ export async function probeAnalyticsScope(env: Env): Promise<AnalyticsScopeRepor
     const windowStart = new Date(Date.parse(windowEnd) - CACHE_STATS_WINDOW_MS).toISOString();
     for (const zoneId of zones.ids) {
       // A single row per alias, origin included, proves read access without collecting every host during onboarding.
-      const result = await analyticsPage(token, zoneId, windowStart, windowEnd, { all: "", cached: "", origin: "first" }, 1, budget);
+      const result = await analyticsPage(token, zoneId, windowStart, windowEnd, { all: "first", cached: "", origin: "first" }, 1, budget);
       if (!result.ok) {
         failed = result;
         break;
