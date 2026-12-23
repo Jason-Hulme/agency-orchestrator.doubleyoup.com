@@ -1031,6 +1031,30 @@ nothing; the agency's role must already hold them.
 Cost: no new per-site resource. A grow adds disk spend that the agency pays in
 its own project.
 
+## Gateway address move (hub#1253)
+
+`gcp-gateway-address-move {project, zone, address, addressName, from, to, compareOnly?}`
+is the address step of the gateway rebuild (`planning/gateway-rebuild-cutover.md` in the hub). It detaches the
+reserved external address from `from`, attaches it to `to`, and stops `from`. It is bound to one address and two
+instances of the key's own project and zone.
+
+- **Reserved-address guard.** It reads the address by `addressName` first and requires an `EXTERNAL` reservation
+  whose IP equals `address`, held by `from` (a move is due), by `to` (already moved), or by nothing (an earlier run
+  stopped between the detach and the attach). Any other holder, an ephemeral address (no reservation) or another IP
+  is refused with nothing written (`outcome: "refused"`), because detaching an ephemeral address releases it.
+- **Converges.** The address already on `to` with `from` stopped answers `outcome: "already-done"`. A run that
+  stopped half-way resumes from the live state; the address stays reserved between steps.
+- **`compareOnly: true`** reads and calls `instances.testIamPermissions` for each write a real run would make, and
+  answers `would-move`, `already-done` or `refused` (with `missingPermissions`). It writes nothing. A `to` that
+  does not exist yet is reported as `toState: "absent"` (not a refusal), so the platform can run it before it builds
+  the replacement. An older Worker refuses the unknown param, so a dry run can never move an address.
+- **IAM** the agency's service account needs: `compute.addresses.get`, `compute.instances.get`,
+  `compute.instances.deleteAccessConfig`, `compute.instances.addAccessConfig`, `compute.instances.stop`,
+  `compute.subnetworks.useExternalIp` and `compute.zoneOperations.get`. This Worker grants nothing.
+
+`gcp-instance-get` also answers `tags`: the VM's network tags in Google's order, `[]` for none, `null` when not
+found or when Google's answer is not a shape the Worker understands. It is read-only and takes no new param.
+
 ## Local dev
 
 ```

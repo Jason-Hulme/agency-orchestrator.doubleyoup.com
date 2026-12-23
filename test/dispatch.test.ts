@@ -1309,6 +1309,7 @@ describe("per-op params validation (Worker side — twin of the app's rules)", (
       "gcp-firewall-create",
       "gcp-firewall-delete",
       "gcp-firewall-get",
+      "gcp-gateway-address-move",
       "gcp-instance-create",
       "gcp-instance-delete",
       "gcp-instance-disks-get",
@@ -10314,6 +10315,8 @@ describe("POST /actuate route", () => {
       lastStartTimestamp: "2026-10-17T03:05:12.345-07:00",
       // Only the short name of Google's machineType URL, never the URL itself.
       machineType: "e2-standard-2",
+      // No tags field in Google's answer = the VM has no network tags (hub#1253).
+      tags: [],
     });
 
     const [getCall] = computeCalls(calls);
@@ -10345,6 +10348,7 @@ describe("POST /actuate route", () => {
       externalIp: null,
       lastStartTimestamp: null,
       machineType: null,
+      tags: null,
     });
   });
 
@@ -10371,6 +10375,7 @@ describe("POST /actuate route", () => {
         lastStartTimestamp: null,
         // No machineType in Google's answer = null.
         machineType: null,
+        tags: [],
       });
       vi.restoreAllMocks();
     }
@@ -10395,6 +10400,31 @@ describe("POST /actuate route", () => {
       const body = (await response.json()) as { ok: boolean; serviceAccounts: string[] | null };
       expect(body.ok).toBe(true);
       expect(body.serviceAccounts).toEqual(expected);
+      vi.restoreAllMocks();
+    }
+  });
+
+  it("gcp-instance-get: reports the network tags in Google's order, [] for none, and null for a shape it does not understand (hub#1253)", async () => {
+    vi.setSystemTime(new Date(FREEZE_MS));
+    const cases: Array<{ tags: unknown; expected: string[] | null }> = [
+      { tags: { items: ["example-cell-node", "example-public-ssh"], fingerprint: "abc=" }, expected: ["example-cell-node", "example-public-ssh"] },
+      { tags: undefined, expected: [] },
+      { tags: { fingerprint: "abc=" }, expected: [] },
+      { tags: { items: [] }, expected: [] },
+      { tags: "not-an-object", expected: null },
+      { tags: ["example-cell-node"], expected: null },
+      { tags: { items: "example-cell-node" }, expected: null },
+      { tags: { items: [7] }, expected: null },
+      { tags: { items: ["Not A Tag"] }, expected: null },
+    ];
+    for (const { tags, expected } of cases) {
+      const job = gcpInstanceGetJob();
+      const signature = await signAsApp(job, privateKey);
+      mockGcpApiQueue([{ body: { name: "dy-file-australia-southeast1-1", status: "RUNNING", networkInterfaces: [], tags } }]);
+      const response = await worker.fetch(actuateRequest({ job, signature }), envWith({ GCP_SERVICE_ACCOUNT_KEY: serviceAccountKey }));
+      const body = (await response.json()) as { ok: boolean; tags: string[] | null };
+      expect(body.ok).toBe(true);
+      expect(body.tags).toEqual(expected);
       vi.restoreAllMocks();
     }
   });

@@ -71,6 +71,7 @@ export default defineConfig({
             "test/media-store-identity.test.ts",
             "test/software-inventory.test.ts",
             "test/disk-ops.test.ts",
+            "test/gateway-address-move.test.ts",
             "test/md-policies.test.ts",
             "test/cell-egress.test.ts",
           ],
