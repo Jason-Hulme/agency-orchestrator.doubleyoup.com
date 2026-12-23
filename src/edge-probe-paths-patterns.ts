@@ -4,7 +4,7 @@
 // text lives in the builder. A later job may propose additions here (hub#835 Part B, item 6), so the
 // list stays a plain reviewable diff.
 //
-// Every pattern had a clean false-positive check on the SBM zone (7 days; 30 days for the root files).
+// Every pattern had a clean false-positive check on a production agency zone (7 days; 30 days for the root files).
 // Tier 2 patterns (autodiscover, other software stacks, `.php` outside `/wp-*`) are NOT here: each needs
 // its 30-day check first. Left out on purpose, because a real site can use them: `/api/`, `/graphql`,
 // `/_next/`, `/wordpress`, `/wp`, `/old`, `/backup`, `/admin`, `/.well-known/*`,

@@ -691,7 +691,7 @@ async function convergedHostGateBindings(): Promise<unknown[]> {
 }
 
 describe("host-session-gate-deploy", () => {
-  it("creates dy-gate-h-<cellId> with the embedded v4 gate and the host-mode bindings, and reports sessionOrigin and keyFingerprint", async () => {
+  it("creates dy-gate-h-<cellId> with the embedded v5 gate and the host-mode bindings, and reports sessionOrigin and keyFingerprint", async () => {
     const { calls } = fakeCloudflare();
     const result = await actuateHostSessionGateDeploy(GATE_PARAMS, env());
     const keyFingerprint = await sessionKeyFingerprint(SESSION_SECRET);
@@ -700,7 +700,7 @@ describe("host-session-gate-deploy", () => {
       op: "host-session-gate-deploy",
       script: GATE_SCRIPT,
       status: "created",
-      gateVersion: 4,
+      gateVersion: 5,
       keyVersion: 2,
       keyFingerprint,
       sessionOrigin: SESSION_ORIGIN,
@@ -725,7 +725,7 @@ describe("host-session-gate-deploy", () => {
 
   it("is unchanged when the deployed gate is the embedded one with the same bindings: no write", async () => {
     const { calls } = fakeCloudflare({ scripts: { [GATE_SCRIPT]: { source: SESSION_GATE_SOURCE, bindings: await convergedHostGateBindings() } } });
-    expect(await actuateHostSessionGateDeploy(GATE_PARAMS, env())).toMatchObject({ ok: true, status: "unchanged", gateVersion: 4, sessionOrigin: SESSION_ORIGIN });
+    expect(await actuateHostSessionGateDeploy(GATE_PARAMS, env())).toMatchObject({ ok: true, status: "unchanged", gateVersion: 5, sessionOrigin: SESSION_ORIGIN });
     expect(calls.filter((call) => call.method !== "GET")).toHaveLength(0);
   });
 
@@ -753,7 +753,7 @@ describe("host-session-gate-deploy", () => {
     const { calls } = fakeCloudflare({ scripts: { [GATE_SCRIPT]: { source: "// dy-session-gate v9\nexport default {}", bindings: [] } } });
     const newer = await actuateHostSessionGateDeploy(GATE_PARAMS, env());
     expect(newer.ok).toBe(false);
-    expect((newer as { detail: string }).detail).toContain("newer than this Worker's v4");
+    expect((newer as { detail: string }).detail).toContain("newer than this Worker's v5");
     expect(calls.filter((call) => call.method !== "GET")).toHaveLength(0);
     vi.unstubAllGlobals();
     const noTokenCalls = fakeCloudflare();

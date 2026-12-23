@@ -11,7 +11,7 @@
 // them with its own CF_DNS_API_TOKEN (Workers Scripts: Edit, Workers Routes: Edit), as edge-gate-deploy and
 // workers-route-* do. Both derive the script name `dy-gate-h-<cellId>` from the job's cellId, so a signed job can
 // never point a route at another script or write another script.
-//   - The gate deploy uploads THIS Worker's embedded gate (v4, src/session-gate/gate.js) in host mode, with the
+//   - The gate deploy uploads THIS Worker's embedded gate (v5, src/session-gate/gate.js) in host mode, with the
 //     bindings of planning/62 §10.2. It never takes over a script whose source does not start with the gate's
 //     marker ("// dy-session-gate v"), and never puts an older gate over a newer one (the edge-gate-deploy rules).
 //   - The route ops never take over, and never delete, a route with the same pattern that points at another

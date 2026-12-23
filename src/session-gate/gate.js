@@ -1,4 +1,4 @@
-// dy-session-gate v4
+// dy-session-gate v5
 // The FIRST LINE above is the gate's marker and version. edge-gate-deploy (src/actuate-edge-gate.ts)
 // reads it back from the deployed script: a script whose source does not start with "// dy-session-gate v"
 // was not made by this platform, so it is never replaced. Raise the version whenever this file changes
@@ -22,7 +22,7 @@
 //
 // BINDINGS (set by edge-gate-deploy; a missing or malformed one is a 500 config error, never a proxy):
 //   DY_SESSION_SECRET   secret_text  the cell's session secret, 64 lowercase hex. Its only copy.
-//   DY_ZONE_SUFFIX      plain_text   "." + the cell's Cloudflare zone, e.g. ".sbmstudio.com.au".
+//   DY_ZONE_SUFFIX      plain_text   "." + the cell's Cloudflare zone, e.g. ".example.com".
 //   DY_RUN_URL_SUFFIX   plain_text   "-<projectNumber>.<region>.run.app". The Cloud Run service name IS the
 //                                    host label, so origin = "https://" + label + this suffix: no per-session
 //                                    state, nothing to clean up but the route.

@@ -45,7 +45,7 @@ const TWIN_BLOCK_END_MARKER = "\n// ── hub#58: syd through its Worker";
 // The app's src/server/services/agency-dispatch-params-p47.test.ts pins the SAME value.
 const TWIN_BLOCK_SHA256 = "b0c2abfe41bbb9e29435987416ab1133bd88b6cd8f1b62c5df78e09ca092eaff";
 
-const PROJECT = "sbm-website-272023";
+const PROJECT = "example-project-123456";
 const ZONE = "australia-southeast2-a";
 const NODE = "dy-web-australia-southeast2-1";
 const GCP_ACCESS_TOKEN = "ya29.must-not-be-echoed";
@@ -322,7 +322,7 @@ describe("readComputeInstanceAddress (gcp-instance-get) reports the boot-metadat
 
 const TUNNEL_ID = "df27359a-2314-466d-a031-3f7fa66c1abe";
 const OTHER_TUNNEL_ID = "025cb230-c588-43f3-ad76-cce2869aefdd";
-const CF_ACCOUNT_ID = "acct-cf-sbm";
+const CF_ACCOUNT_ID = "acct-cf-example";
 const CF_TOKEN = "cf-dns-token-must-not-be-echoed";
 const TUNNEL_SECRET = "c2VjcmV0LXRoYXQtbXVzdC1uZXZlci1sZWFr";
 

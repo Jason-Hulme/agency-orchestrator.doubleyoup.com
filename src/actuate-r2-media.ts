@@ -162,7 +162,7 @@ interface TokenRecord {
 
 /**
  * hub#43 M3: a key name belongs to a bucket only when what follows `dy-media-<bucket>-` is exactly the label
- * shape. Prefixes with hyphens exist (docs and docs-892769, rareepicgamer and rareepicgamer-19f933): a plain
+ * shape. Prefixes with hyphens exist (docs and docs-892769, examplegamer and examplegamer-19f933): a plain
  * startsWith would let the key of `docs-892769` count as a key of `docs`.
  */
 export function keyNameBelongsToBucket(name: string, bucket: string): boolean {
