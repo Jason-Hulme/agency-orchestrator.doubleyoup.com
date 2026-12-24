@@ -207,6 +207,7 @@ import type {
   MediaBackupReadCredentialResult,
   MediaBulkCredentialResult,
   MediaRestoreResult,
+  MediaRestoreWriteCredentialResult,
   MediaSiteCredentialInstallResult,
   MediaSiteKeyRevokeResult,
   MediaTrashListResult,
@@ -1022,6 +1023,8 @@ export type ActuateResult =
   | MediaBackupDriveTokenResult
   // agency-orchestrator#133: a presigned GET of one site's newest Tier-2 full archive.
   | MediaBackupFullArchiveReadResult
+  // agency-orchestrator#242: a restore token for one media bucket and one mode.
+  | MediaRestoreWriteCredentialResult
   // agency-orchestrator#169: read the lock and lifecycle rules of one R2 bucket.
   | R2BucketRulesReadResult
   // agency-orchestrator#181 (hub#987): create the Tier-2 backup bucket and set its owned lock rule.
