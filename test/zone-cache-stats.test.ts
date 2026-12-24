@@ -578,7 +578,8 @@ describe("origin alias", () => {
     });
     expect(await actuateZoneCacheStats(PARAMS, environment())).toMatchObject({ ok: false, reason: "collection-failed" });
     expect(JSON.stringify(vi.mocked(console.warn).mock.calls)).toContain("Analytics host limit exceeded");
-  });
+    // Several 10,000-row pages take 3-5 s alone, so the default 5 s limit fails under full-suite load.
+  }, 30_000);
 });
 
 describe("closed failures and privacy", () => {
