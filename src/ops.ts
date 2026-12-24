@@ -466,8 +466,9 @@ import {
 } from "./actuate-host-session.js";
 
 /**
- * agency-orchestrator#129: what an actuator may need from the request that carried the job. Only
- * agent-cli-event-key-install reads it (this Worker's own origin, for the gateway's event URL).
+ * agency-orchestrator#129: what an actuator may need from the request that carried the job.
+ * agent-cli-event-key-install reads it (this Worker's own origin, for the gateway's event URL), and
+ * waf-edge-sync reads it for the agent lock's Worker zone (doubleyoup#926).
  */
 export interface ActuateContext {
   /** This Worker's public origin as the platform reached it, `https://<host>`. */
@@ -538,7 +539,8 @@ export const DISPATCH_OP_REGISTRY: Record<DispatchOp, RegisteredOp> = {
   }),
   "waf-edge-sync": defineOp<WafEdgeSyncParams>({
     validateParams: validateWafEdgeSyncParams,
-    actuate: (params, env) => actuateWafEdgeSync(params, env),
+    // doubleyoup#926: the context gives the agent lock this Worker's own zone (cf.worker.upstream_zone).
+    actuate: (params, env, context) => actuateWafEdgeSync(params, env, undefined, context),
   }),
   "custom-hostname-upsert": defineOp<CustomHostnameUpsertParams>({
     validateParams: validateCustomHostnameUpsertParams,

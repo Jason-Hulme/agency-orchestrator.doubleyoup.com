@@ -35,6 +35,7 @@ import {
   EDGE_SYNC_LEASE_TTL_MS,
   actuateWafEdgeSync,
   actuateWafRuleUpsert,
+  agentEdgeLockRefusalDetail,
   type WafEdgeSyncResult,
 } from "../src/actuate.js";
 import {
@@ -90,8 +91,13 @@ import {
   buildEdgeAsnChallengeRule,
   edgeChunkClauseBudget,
   withIpListExemption,
+  WAF_AGENT_LOCK_DESCRIPTION,
+  agentLockExpression,
+  buildAgentLockRule,
+  workerZoneFromOrigin,
   type EdgeClauseEntry,
 } from "../src/edge-waf-sync.js";
+import { actuateAgentCliRemove } from "../src/actuate-agent-cli.js";
 import { PROBE_PATH_PATTERNS } from "../src/edge-probe-paths-patterns.js";
 import {
   CLOUDFLARE_MANAGED_RULESET_ID,
@@ -859,6 +865,7 @@ describe("waf-edge-sync: golden rule text", () => {
       "doubleyoup-edge-list-block",
       "doubleyoup-edge-list-challenge",
       "doubleyoup-edge-asn-challenge",
+      "doubleyoup-agent-lock",
     ]);
     expect(classifyWafRuleDescription("doubleyoup-edge-block:12")).toEqual({ owner: "chunk", kind: "block", chunkNumber: 12 });
     expect(classifyWafRuleDescription("doubleyoup-edge-challenge:1")).toEqual({ owner: "chunk", kind: "challenge", chunkNumber: 1 });
@@ -6404,5 +6411,265 @@ describe("waf-edge-sync: the agency IP list exempts every rule (agency-orchestra
     if (excluded === null) throw new Error("no fixture between the two lengths");
     const refused = buildProbePathsRule(excluded, true, PROBE_PATH_PATTERNS, true);
     expect(refused.ok).toBe(false);
+  });
+});
+
+// ── the agent lock (doubleyoup#926) ────────────────────────────────────────────────────
+
+describe("waf-edge-sync: the agent lock (doubleyoup#926)", () => {
+  const LOCK_EXCLUDED = ["cell-x-file.example.com", "cell-x.example.com", "host.example.com"];
+  const LOCK_AGENTS = ["cell-x-file.example.com", "cell-x.example.com"];
+  const PLATFORM_IPS = ["1.1.1.1", "8.8.8.8"];
+  const WORKERS_DEV_ORIGIN = "https://agencydoubleyoup.agency-sub.workers.dev";
+  const LOCK_GOLDEN =
+    'lower(http.host) in {"cell-x-file.example.com" "cell-x.example.com"} and not ip.src in {1.1.1.1 8.8.8.8} ' +
+    'and not cf.worker.upstream_zone eq "agency-sub.workers.dev"';
+
+  function lockBaseline(extra: Record<string, unknown> = {}): Record<string, unknown> {
+    return {
+      ...(rawParams().baseline as object),
+      excludedHosts: [...LOCK_EXCLUDED],
+      agentHosts: [...LOCK_AGENTS],
+      agentLockHosts: [...LOCK_AGENTS],
+      ...extra,
+    };
+  }
+
+  function lockParams(extra: Record<string, unknown> = {}): Record<string, unknown> {
+    return rawParams({ baseline: lockBaseline(), platformCheckIps: [...PLATFORM_IPS], ...extra });
+  }
+
+  function validLockParams(extra: Record<string, unknown> = {}): WafEdgeSyncParams {
+    const verdict = validateWafEdgeSyncParams(lockParams(extra));
+    if (!verdict.ok) throw new Error(verdict.reason);
+    return verdict.params;
+  }
+
+  /** The same baseline without the lock key, for the switch-off runs. */
+  function unlockedParams(): WafEdgeSyncParams {
+    const baseline = lockBaseline();
+    delete baseline.agentLockHosts;
+    const verdict = validateWafEdgeSyncParams(rawParams({ baseline, platformCheckIps: [...PLATFORM_IPS] }));
+    if (!verdict.ok) throw new Error(verdict.reason);
+    return verdict.params;
+  }
+
+  /** The zone after a run with the lock hosts' baseline (no lock), so each test starts settled. */
+  async function settledZone(): Promise<FakeCloudflare> {
+    const fake = new FakeCloudflare(agencyRulesOnly()).install();
+    const first = await actuateWafEdgeSync(unlockedParams(), envWithToken());
+    if (!first.ok) throw new Error(first.detail);
+    fake.writes = [];
+    return fake;
+  }
+
+  it("params: accepts 1-30 ascending agent hosts and keeps them; absent leaves the params as before", () => {
+    const accepted = validateWafEdgeSyncParams(lockParams());
+    if (!accepted.ok) throw new Error(accepted.reason);
+    expect(accepted.params.baseline.agentLockHosts).toEqual(LOCK_AGENTS);
+    expect(accepted.params.platformCheckIps).toEqual(PLATFORM_IPS);
+
+    const without = validateWafEdgeSyncParams(rawParams());
+    if (!without.ok) throw new Error(without.reason);
+    expect("agentLockHosts" in without.params.baseline).toBe(false);
+  });
+
+  it("params: refuses a list that is not ascending, a host not in agentHosts, over 30, empty, and upper case", () => {
+    const thirtyOne = Array.from({ length: 31 }, (_, index) => `cell-${String(index).padStart(2, "0")}.example.com`);
+    const cases: Array<{ baseline: Record<string, unknown>; reason: RegExp }> = [
+      { baseline: lockBaseline({ agentLockHosts: [...LOCK_AGENTS].reverse() }), reason: /strictly ascending/ },
+      { baseline: lockBaseline({ agentLockHosts: ["cell-x.example.com", "cell-x.example.com"] }), reason: /strictly ascending/ },
+      { baseline: lockBaseline({ agentLockHosts: ["host.example.com"] }), reason: /must also be in baseline.agentHosts/ },
+      {
+        baseline: lockBaseline({ excludedHosts: thirtyOne, agentHosts: thirtyOne.slice(0, 30), agentLockHosts: thirtyOne }),
+        reason: /agentLockHosts, when present, must be an array of 1-30/,
+      },
+      { baseline: lockBaseline({ agentLockHosts: [] }), reason: /agentLockHosts, when present/ },
+      { baseline: lockBaseline({ agentLockHosts: ["Cell-X.example.com"] }), reason: /lowercase hostname/ },
+      { baseline: lockBaseline({ agentLockHosts: "cell-x.example.com" }), reason: /agentLockHosts, when present/ },
+    ];
+    for (const testCase of cases) {
+      const verdict = validateWafEdgeSyncParams(rawParams({ baseline: testCase.baseline, platformCheckIps: [...PLATFORM_IPS] }));
+      expect(verdict.ok, JSON.stringify(testCase.baseline.agentLockHosts)).toBe(false);
+      if (!verdict.ok) expect(verdict.reason).toMatch(testCase.reason);
+    }
+  });
+
+  it("params: refuses the key without platformCheckIps, and with an empty platformCheckIps", () => {
+    const withoutIps = validateWafEdgeSyncParams(rawParams({ baseline: lockBaseline() }));
+    expect(withoutIps).toMatchObject({ ok: false });
+    if (!withoutIps.ok) expect(withoutIps.reason).toMatch(/agentLockHosts needs platformCheckIps/);
+    const emptyIps = validateWafEdgeSyncParams(rawParams({ baseline: lockBaseline(), platformCheckIps: [] }));
+    expect(emptyIps.ok).toBe(false);
+  });
+
+  it("golden text: lower(http.host), the platform IPs and this Worker's zone, and no other exemption", () => {
+    expect(agentLockExpression(LOCK_AGENTS, PLATFORM_IPS, "agency-sub.workers.dev")).toBe(LOCK_GOLDEN);
+    const built = buildAgentLockRule(LOCK_AGENTS, PLATFORM_IPS, "agency-sub.workers.dev");
+    if (!built.ok) throw new Error(built.reason);
+    expect(built.rule).toEqual({ description: WAF_AGENT_LOCK_DESCRIPTION, expression: LOCK_GOLDEN, action: "block", enabled: true });
+    expect(LOCK_GOLDEN).not.toContain("$doubleyoup_wpadmin_allow_ips");
+    expect(LOCK_GOLDEN).not.toContain("$doubleyoup_cell_egress");
+    expect(LOCK_GOLDEN).not.toContain('upstream_zone ne ""');
+    expect(WAF_SYNC_BASELINE_DESCRIPTIONS).toContain(WAF_AGENT_LOCK_DESCRIPTION);
+    expect(classifyWafRuleDescription(WAF_AGENT_LOCK_DESCRIPTION)).toEqual({ owner: "baseline" });
+  });
+
+  it("a mixed-case Host header still meets the lock: the rule compares lower(http.host) with lowercase hosts", () => {
+    // The validator refuses an upper-case host in the job (above), so every host in the set is lowercase.
+    // Cloudflare does not lowercase http.host, so the expression must, or "CELL-X.example.com" would pass.
+    const hostSet = LOCK_GOLDEN.slice(LOCK_GOLDEN.indexOf("{") + 1, LOCK_GOLDEN.indexOf("}")).split(" ").map((quoted) => quoted.slice(1, -1));
+    expect(LOCK_GOLDEN.startsWith("lower(http.host) in {")).toBe(true);
+    for (const mixedCase of ["CELL-X.example.com", "Cell-X-File.Example.Com"]) {
+      expect(hostSet).not.toContain(mixedCase);
+      expect(hostSet).toContain(mixedCase.toLowerCase());
+    }
+  });
+
+  it("workerZone: workers.dev gives its last three labels, the zone or a host in it gives the zone, else null", () => {
+    expect(workerZoneFromOrigin(WORKERS_DEV_ORIGIN, ZONE)).toBe("agency-sub.workers.dev");
+    expect(workerZoneFromOrigin("https://agency.example.com", ZONE)).toBe(ZONE);
+    expect(workerZoneFromOrigin("https://example.com", ZONE)).toBe(ZONE);
+    expect(workerZoneFromOrigin("https://agency.example.org", ZONE)).toBeNull();
+    expect(workerZoneFromOrigin("https://notexample.com", ZONE)).toBeNull();
+    expect(workerZoneFromOrigin(undefined, ZONE)).toBeNull();
+    expect(workerZoneFromOrigin("not a url", ZONE)).toBeNull();
+  });
+
+  it("workers.dev origin: creates the lock after the block chunks and before the country block; a re-run writes nothing", async () => {
+    const fake = await settledZone();
+    const params = validLockParams({ block: [{ key: "ban1", hosts: ["a.example.com"], ips: ["192.0.2.7"], uas: [] }] });
+    const result = await actuateWafEdgeSync(params, envWithToken(), undefined, { workerOrigin: WORKERS_DEV_ORIGIN });
+    if (!result.ok) throw new Error(result.detail);
+    expect(result.agentLock).toEqual({ ok: true, workerZone: "agency-sub.workers.dev" });
+    expect(result.created).toContain(WAF_AGENT_LOCK_DESCRIPTION);
+    const order = fake.customDescriptions();
+    const lockIndex = order.indexOf(WAF_AGENT_LOCK_DESCRIPTION);
+    expect(lockIndex).toBeGreaterThan(order.indexOf("doubleyoup-edge-block:1"));
+    expect(order[lockIndex + 1]).toBe(WAF_COUNTRY_BLOCK_DESCRIPTION);
+    expect(fake.customRules?.[lockIndex]).toMatchObject({ expression: LOCK_GOLDEN, action: "block", enabled: true });
+
+    fake.writes = [];
+    const again = await actuateWafEdgeSync(params, envWithToken(), undefined, { workerOrigin: WORKERS_DEV_ORIGIN });
+    expect(again.ok).toBe(true);
+    expect(fake.writes).toEqual([]);
+  });
+
+  it("in-zone origin: the lock lets the zone's own Worker through", async () => {
+    const fake = await settledZone();
+    const result = await actuateWafEdgeSync(validLockParams(), envWithToken(), undefined, { workerOrigin: "https://agency.example.com" });
+    if (!result.ok) throw new Error(result.detail);
+    expect(result.agentLock).toEqual({ ok: true, workerZone: ZONE });
+    const lock = fake.customRules?.find((rule) => rule.description === WAF_AGENT_LOCK_DESCRIPTION);
+    expect(lock?.expression).toBe(agentLockExpression(LOCK_AGENTS, PLATFORM_IPS, ZONE));
+    expect(lock?.expression?.endsWith(`and not cf.worker.upstream_zone eq "${ZONE}"`)).toBe(true);
+  });
+
+  it("other origin: worker-identity-unknown, no lock written, and the rest of the sync still applies", async () => {
+    const fake = await settledZone();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const params = validLockParams({ block: [{ key: "ban1", hosts: ["a.example.com"], ips: ["192.0.2.7"], uas: [] }] });
+    const result = await actuateWafEdgeSync(params, envWithToken(), undefined, { workerOrigin: "https://agency.example.org" });
+    if (!result.ok) throw new Error(result.detail);
+    expect(result.agentLock).toMatchObject({ ok: false, code: "worker-identity-unknown" });
+    expect(fake.customDescriptions()).not.toContain(WAF_AGENT_LOCK_DESCRIPTION);
+    expect(writeLog(fake)).toEqual(["POST doubleyoup-edge-block:1"]);
+    expect(warn.mock.calls.some((call) => String(call[0]).includes("worker-identity-unknown"))).toBe(true);
+  });
+
+  it("key absent: an existing lock is disabled IN PLACE, never deleted; with no lock, nothing is created", async () => {
+    const fake = await settledZone();
+    await actuateWafEdgeSync(validLockParams(), envWithToken(), undefined, { workerOrigin: WORKERS_DEV_ORIGIN });
+    const orderWithLock = fake.customDescriptions();
+    fake.writes = [];
+
+    const off = await actuateWafEdgeSync(unlockedParams(), envWithToken(), undefined, { workerOrigin: WORKERS_DEV_ORIGIN });
+    if (!off.ok) throw new Error(off.detail);
+    expect("agentLock" in off).toBe(false);
+    expect(writeLog(fake)).toEqual([`PATCH ${WAF_AGENT_LOCK_DESCRIPTION}`]);
+    expect(off.deleted).toEqual([]);
+    expect(fake.customDescriptions()).toEqual(orderWithLock);
+    expect(fake.customRules?.find((rule) => rule.description === WAF_AGENT_LOCK_DESCRIPTION)).toMatchObject({
+      enabled: false,
+      expression: LOCK_GOLDEN,
+    });
+
+    vi.restoreAllMocks();
+    const fresh = await settledZone();
+    const nothing = await actuateWafEdgeSync(unlockedParams(), envWithToken(), undefined, { workerOrigin: WORKERS_DEV_ORIGIN });
+    expect(nothing.ok).toBe(true);
+    expect(fresh.writes).toEqual([]);
+    expect(fresh.customDescriptions()).not.toContain(WAF_AGENT_LOCK_DESCRIPTION);
+  });
+
+  it("the cap maths count the lock: a zone that fits without it refuses capExceeded with it, writing nothing", async () => {
+    // Pro: 20 rules, 3 reserved => 17 usable. 1 settled foreign + 6 baseline = 7; 10 more foreign => 17.
+    const fake = await settledZone();
+    for (let index = 0; index < 10; index += 1) {
+      fake.customRules?.unshift({ id: `f-cap-${index}`, description: `agency-rule-${index}`, expression: "true", action: "log", enabled: true });
+    }
+    const fitsWithoutLock = await actuateWafEdgeSync(unlockedParams(), envWithToken(), undefined, { workerOrigin: WORKERS_DEV_ORIGIN });
+    expect(fitsWithoutLock.ok).toBe(true);
+    expect(fake.writes).toEqual([]);
+
+    const refused = await actuateWafEdgeSync(validLockParams(), envWithToken(), undefined, { workerOrigin: WORKERS_DEV_ORIGIN });
+    expect(refused).toMatchObject({ ok: false, code: "capExceeded" });
+    if (!refused.ok) expect(refused.detail).toContain("7 baseline");
+    expect(fake.writes).toEqual([]);
+  });
+
+  it("a Free zone refuses the lock as an addition (planTooSmall), writing nothing", async () => {
+    const fake = await settledZone();
+    fake.plan = "free";
+    const refused = await actuateWafEdgeSync(validLockParams(), envWithToken(), undefined, { workerOrigin: WORKERS_DEV_ORIGIN });
+    expect(refused).toMatchObject({ ok: false, code: "planTooSmall" });
+    if (!refused.ok) expect(refused.detail).toContain(`create ${WAF_AGENT_LOCK_DESCRIPTION}`);
+    expect(fake.writes).toEqual([]);
+  });
+
+  it("the registry passes the request's origin to the op", async () => {
+    const fake = await settledZone();
+    const result = (await DISPATCH_OP_REGISTRY["waf-edge-sync"].actuate(validLockParams(), envWithToken(), {
+      workerOrigin: WORKERS_DEV_ORIGIN,
+    })) as WafEdgeSyncResult;
+    expect(result).toMatchObject({ ok: true, agentLock: { ok: true, workerZone: "agency-sub.workers.dev" } });
+    expect(fake.customDescriptions()).toContain(WAF_AGENT_LOCK_DESCRIPTION);
+  });
+
+  it("GET /health advertises agentLockHosts", async () => {
+    const response = await worker.fetch(new Request("https://orchestrator.example.com/health"), envWithToken());
+    const body = (await response.json()) as { baselineKeys: string[] };
+    expect(body.baselineKeys).toContain("agentLockHosts");
+  });
+
+  it("agent callers: a 403 that is not the agent's JSON is reported as the edge lock, with one log line", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const htmlBlock = new Response("<!DOCTYPE html><title>Attention Required! | Cloudflare</title>", { status: 403 });
+    const detail = await agentEdgeLockRefusalDetail(htmlBlock, "the cell-agent /exec");
+    expect(detail).toMatch(/Cloudflare edge lock refused the call to the cell-agent \/exec/);
+    expect(detail).toContain(WAF_AGENT_LOCK_DESCRIPTION);
+    expect(warn).toHaveBeenCalledTimes(1);
+    // The caller can still read or cancel the original body.
+    expect(await htmlBlock.text()).toContain("Cloudflare");
+
+    const structuredBlock = jsonResponse({ status: 403, error_code: 1020, cloudflare_error: true }, 403);
+    expect(await agentEdgeLockRefusalDetail(structuredBlock, "x")).not.toBeNull();
+
+    warn.mockClear();
+    expect(await agentEdgeLockRefusalDetail(jsonResponse({ error: "forbidden" }, 403), "x")).toBeNull();
+    expect(await agentEdgeLockRefusalDetail(new Response("<html>", { status: 401 }), "x")).toBeNull();
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it("agent callers: the gateway agent-cli call returns the edge-lock detail, not a bearer failure", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    vi.spyOn(globalThis, "fetch").mockImplementation(async () => new Response("<html>error code: 1020</html>", { status: 403 }));
+    const env = { CELL_GATEWAY_AGENT_URL: "https://cell-x-gw.example.com", CELL_GATEWAY_AGENT_TOKEN: "gw-token" } as unknown as Env;
+    const result = await actuateAgentCliRemove({ slug: "site", sessionId: "s1" }, env);
+    expect(result.ok).toBe(false);
+    if (!result.ok) {
+      expect(result.detail).toMatch(/Cloudflare edge lock refused the call/);
+      expect(result.detail).not.toMatch(/bearer auth failed/);
+    }
   });
 });

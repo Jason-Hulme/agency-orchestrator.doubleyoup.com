@@ -38,6 +38,7 @@
 
 import type { Env } from "./env.js";
 import {
+  agentEdgeLockRefusalDetail,
   CF_API,
   cloudflareErrorMessage,
   cloudflareHeaders,
@@ -477,6 +478,11 @@ export async function actuateMediaSiteCredentialInstall(
   if (response.status === 0 || (response.status >= 300 && response.status < 400)) {
     await response.body?.cancel().catch(() => {});
     return failure(`the file-node cell-agent redirected (HTTP ${response.status}): refusing to follow.`);
+  }
+  const edgeRefusal = await agentEdgeLockRefusalDetail(response, "the file-node cell-agent /update-r2-config");
+  if (edgeRefusal !== null) {
+    await response.body?.cancel().catch(() => {});
+    return failure(edgeRefusal);
   }
   if (response.status === 401 || response.status === 403) {
     await response.body?.cancel().catch(() => {});

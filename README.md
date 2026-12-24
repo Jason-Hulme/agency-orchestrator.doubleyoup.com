@@ -402,6 +402,33 @@ empties it. The platform never sends a list name; the names are constants in the
   The first sync after this change rewrites each zone's ban rules once; later syncs write nothing. The result
   carries `botGuard: true`.
 
+## Agent lock (`waf-edge-sync` `baseline.agentLockHosts`)
+
+doubleyoup#926. The cell-agent hosts run commands on your cell behind a bearer token. The agent lock closes
+them at the Cloudflare edge to everyone but two callers: the platform's egress IPs and this Worker. It is one
+custom rule, `doubleyoup-agent-lock` (action `block`), that `waf-edge-sync` owns:
+
+```
+lower(http.host) in {<agentLockHosts>} and not ip.src in {<platformCheckIps>} and not cf.worker.upstream_zone eq "<workerZone>"
+```
+
+- **Off by default.** The lock is on only when the job carries `baseline.agentLockHosts`: 1-30 lowercase hosts,
+  strictly ascending, each also in `baseline.agentHosts`. A job with the key must also carry `platformCheckIps`,
+  or it is refused (the platform would lock itself out). With the key absent, an existing lock is switched off
+  in place (never deleted), and none is created.
+- **No other exemption.** The agency IP list and the cell egress list do not pass the lock, and "any Worker"
+  never does: anyone can deploy a Worker.
+- **Worker zone.** The Worker reads its own origin (the host the platform reached it on). On
+  `<name>.<subdomain>.workers.dev` the zone is `<subdomain>.workers.dev`. On the job's zone, or a host inside
+  it, the zone is the job's zone. On any other host the Worker writes no lock (an existing one is left as it
+  is), reports `agentLock: { ok: false, code: "worker-identity-unknown" }`, and applies the rest of the sync.
+  A good run reports `agentLock: { ok: true, workerZone }`.
+- **Place and plan.** The rule goes after the block chunks and before `doubleyoup-country-block`. It counts as
+  a rule in the cap maths, and its creation counts as an addition, so a Free zone refuses it with `planTooSmall`.
+- **When the lock refuses this Worker.** An agent call (wp-cli, db export and import, SSH keys, branded media,
+  R2 site keys, agent CLI, software inventory) that gets an HTTP 403 that is not the agent's own JSON reports
+  "the Cloudflare edge lock refused the call" and writes one log line, so it is not mistaken for a bad token.
+
 ## Backup runner route
 
 agency-orchestrator#122: each cell has a backup VM in your GCP project

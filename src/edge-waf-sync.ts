@@ -105,7 +105,83 @@ export const WAF_SYNC_BASELINE_DESCRIPTIONS: readonly string[] = [
   // doubleyoup#903: the ASN challenge rule. Ours, so never foreign; unlike the others, the op deletes
   // it when the job carries an empty asnChallenge.
   "doubleyoup-edge-asn-challenge",
+  // doubleyoup#926: the agent lock. Like the probe-path rule, created only when the job switches it on,
+  // and switched off in place (never deleted) when the switch goes.
+  "doubleyoup-agent-lock",
 ];
+
+// ── the agent lock (doubleyoup#926) ───────────────────────────────────────────────────
+// The cell-agent hosts run commands on the cell behind a bearer token. This rule closes them at the
+// edge to everyone but two callers: the platform's egress IPs (`platformCheckIps`, where the platform
+// orchestrator calls from) and this agency's own Worker (`cf.worker.upstream_zone`, the zone of the
+// Worker that sent a subrequest; empty for a request that no Worker sent).
+//
+// NO OTHER EXEMPTION. The agency IP list and the cell egress list are NOT appended: an office IP or a
+// cell's own outbound address has no business on the agent API. Never `cf.worker.upstream_zone ne ""`:
+// anyone can deploy a Worker, so "any Worker" is the open internet.
+//
+// `lower(http.host)`: Cloudflare does not lowercase http.host, so a mixed-case Host header would
+// otherwise miss the host set and pass the lock. The validator keeps the hosts themselves lowercase.
+
+export const WAF_AGENT_LOCK_DESCRIPTION = "doubleyoup-agent-lock";
+
+/** The agent lock expression. Hosts and IPs come in validated, ascending order, so the text is canonical. */
+export function agentLockExpression(hosts: readonly string[], platformIps: readonly string[], workerZone: string): string {
+  const hostSet = quotedHostSet(sortedUnique(hosts));
+  const ipSet = `{${sortedUnique(platformIps).join(" ")}}`;
+  return `lower(http.host) in ${hostSet} and not ip.src in ${ipSet} and not cf.worker.upstream_zone eq "${workerZone}"`;
+}
+
+export type AgentLockRuleVerdict = { ok: true; rule: WafRule } | { ok: false; reason: string };
+
+/** The enabled agent lock rule, refused when it would not fit Cloudflare's expression limit. */
+export function buildAgentLockRule(hosts: readonly string[], platformIps: readonly string[], workerZone: string): AgentLockRuleVerdict {
+  const expression = agentLockExpression(hosts, platformIps, workerZone);
+  if (expression.length > WAF_EXPRESSION_MAX_LENGTH) {
+    return {
+      ok: false,
+      reason:
+        `rule "${WAF_AGENT_LOCK_DESCRIPTION}" would be ${expression.length} characters, over Cloudflare's ` +
+        `${WAF_EXPRESSION_MAX_LENGTH}-character expression limit — shorten baseline.agentLockHosts`,
+    };
+  }
+  return { ok: true, rule: { description: WAF_AGENT_LOCK_DESCRIPTION, expression, action: "block", enabled: true } };
+}
+
+// What a Worker zone name may hold before it goes inside the rule's quotes. A URL hostname is already
+// lowercase; this also keeps a quote or a backslash out of the expression.
+const WORKER_ZONE_RE = /^[a-z0-9-]+(\.[a-z0-9-]+)+$/;
+
+/**
+ * The value `cf.worker.upstream_zone` holds for a subrequest of this Worker, from the origin the
+ * platform reached it on, or null when it cannot be told:
+ *   - `<name>.<subdomain>.workers.dev` => `<subdomain>.workers.dev` (its last three labels);
+ *   - the job's zone, or a host inside it (a custom domain or a route) => the zone;
+ *   - anything else (a custom domain on another zone of the account, no origin) => null.
+ * With null the caller writes no lock: a wrong value would lock this Worker out of its own agents.
+ */
+export function workerZoneFromOrigin(workerOrigin: string | undefined, zone: string): string | null {
+  if (workerOrigin === undefined) {
+    return null;
+  }
+  let host: string;
+  try {
+    host = new URL(workerOrigin).hostname;
+  } catch {
+    return null;
+  }
+  if (!WORKER_ZONE_RE.test(host)) {
+    return null;
+  }
+  if (host.endsWith(".workers.dev")) {
+    const labels = host.split(".");
+    return labels.slice(-3).join(".");
+  }
+  if (host === zone || host.endsWith(`.${zone}`)) {
+    return zone;
+  }
+  return null;
+}
 
 // ── the ASN challenge rule (doubleyoup#903, mode 3) ───────────────────────────────────
 // The human-approved ASNs are challenged by ONE managed_challenge rule, bot-guarded like every ban.
