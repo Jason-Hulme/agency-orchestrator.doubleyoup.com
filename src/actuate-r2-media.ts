@@ -47,7 +47,15 @@ import {
   type R2SiteKeyInstallParams,
   type R2SiteKeyRevokeParams,
 } from "./dispatch-params.js";
-import { CF_API, cloudflareErrorMessage, cloudflareHeaders, readBodyCapped, resolveAccountId, type CloudflareEnvelope } from "./actuate.js";
+import {
+  agentEdgeLockRefusalDetail,
+  CF_API,
+  cloudflareErrorMessage,
+  cloudflareHeaders,
+  readBodyCapped,
+  resolveAccountId,
+  type CloudflareEnvelope,
+} from "./actuate.js";
 import { errorMessage, stripTrailingSlash } from "./util.js";
 
 /** "Workers R2 Storage Bucket Item Write": read, write and list objects within ONE bucket. */
@@ -399,16 +407,21 @@ export async function actuateR2SiteKeyInstall(params: R2SiteKeyInstallParams, en
     stageDetail = `the file-node cell-agent redirected (HTTP ${response.status}): refusing to follow.`;
     definiteRefusal = true;
   } else if (response.status >= 400 && response.status < 500) {
+    // doubleyoup#926: a 403 from the edge lock never reached the agent, so it is a definite refusal too.
+    const edgeRefusal = await agentEdgeLockRefusalDetail(response, "the file-node cell-agent /set-r2-target");
     await response.body?.cancel().catch(() => {});
     // Name the token by its SOURCE, never by its value.
     let rejectedTokenName = "CELL_FILE_AGENT_TOKEN";
     if (fileAgent.source === "job") {
       rejectedTokenName = "the fileAgentToken of the signed job";
     }
-    stageDetail =
-      response.status === 401 || response.status === 403
-        ? `the file-node cell-agent rejected ${rejectedTokenName} (bearer auth failed).`
-        : `the file-node cell-agent refused the request (HTTP ${response.status}).`;
+    if (edgeRefusal !== null) {
+      stageDetail = edgeRefusal;
+    } else if (response.status === 401 || response.status === 403) {
+      stageDetail = `the file-node cell-agent rejected ${rejectedTokenName} (bearer auth failed).`;
+    } else {
+      stageDetail = `the file-node cell-agent refused the request (HTTP ${response.status}).`;
+    }
     definiteRefusal = true;
   } else {
     const read = await readBodyCapped(response, AGENT_REPLY_MAX_BYTES);
