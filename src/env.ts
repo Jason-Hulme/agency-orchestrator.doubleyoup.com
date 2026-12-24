@@ -231,10 +231,10 @@ export interface Env {
   MEDIA_SITE_SECRET?: string;
 
   // planning/49 Phase 3 (I4): THIS Worker's own script name, as Cloudflare knows it (the name in the
-  // dashboard, e.g. "sbmstudio"). edge-gate-deploy binds the session gate's DY_MINTER service binding to it,
+  // dashboard, e.g. "example-agency"). edge-gate-deploy binds the session gate's DY_MINTER service binding to it,
   // so the gate can call this Worker's SessionGateMinter entrypoint. It cannot come from wrangler.toml: a
   // fork deployed by Workers Builds runs under the name of the Worker it is connected to, not the `name`
-  // in its wrangler.toml (I0: SBM's script is "sbmstudio", its fork says "agencydoubleyoup"). Unset =>
+  // in its wrangler.toml (I0: an agency's Worker can be named "example-agency" in the dashboard while its fork's wrangler.toml says "agencydoubleyoup"). Unset =>
   // edge-gate-deploy refuses and says what to set. Not a secret, but set it with `wrangler secret put
   // DY_WORKER_NAME` for the CF_CUSTOM_HOSTNAME_ZONE reason: a redeploy removes plain variables that are not
   // in wrangler.toml.

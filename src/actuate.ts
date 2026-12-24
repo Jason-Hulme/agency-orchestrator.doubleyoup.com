@@ -195,6 +195,7 @@ import type { CfTunnelConnectionsGetResult, CfTunnelTokenGetResult, GcpInstanceM
 import type { EdgeGateDeployResult } from "./actuate-edge-gate.js";
 import type { GcpInstanceStartupScriptPinResult } from "./actuate-startup-script-pin.js";
 import type { GcpDiskQuotaGetResult, GcpDiskResizeResult, GcpInstanceDisksGetResult } from "./actuate-disks.js";
+import type { GcpGatewayAddressMoveResult } from "./actuate-gateway-address-move.js";
 import type {
   MediaBucketProtectResult,
   MediaBackupDriveTokenResult,
@@ -678,6 +679,12 @@ export type GcpInstanceGetResult =
        * malformed, or not found. The platform records it, so a resize shows in the cell registry.
        */
       machineType: string | null;
+      /**
+       * hub#1253: the VM's network tags in Google's order, [] when it has none, or null when not found or when
+       * Google answered a shape this op does not understand (the caller then treats the tags as UNKNOWN, never
+       * as "none"). Non-secret. The gateway replace job gives its replacement exactly these tags.
+       */
+      tags: string[] | null;
     }
   | { ok: false; op: "gcp-instance-get"; instanceName: string; detail: string };
 
@@ -988,6 +995,8 @@ export type ActuateResult =
   | GcpInstanceDisksGetResult
   | GcpDiskQuotaGetResult
   | GcpDiskResizeResult
+  // hub#1253 (actuate-gateway-address-move.ts): move a cell gateway's reserved address to its replacement.
+  | GcpGatewayAddressMoveResult
   // hub#43 (actuate-r2-media.ts): agency-owned media.
   | R2MediaBucketsResult
   | R2MediaStateResult
@@ -8920,7 +8929,41 @@ interface ComputeInstanceAddressResponse {
   lastStartTimestamp?: unknown;
   /** The machine type as a URL, e.g. .../zones/<zone>/machineTypes/e2-standard-2; checked by machineTypeShortNameOf. */
   machineType?: unknown;
+  /** hub#1253: Google's `tags` object (`{ items: [...], fingerprint }`); read by networkTagsOf for `items` only. */
+  tags?: unknown;
   error?: ComputeInsertResponse["error"];
+}
+
+/** A network tag as Compute Engine writes one: a resource name (1-63 chars, lowercase letter first). */
+const NETWORK_TAG_RE = /^[a-z]([-a-z0-9]{0,61}[a-z0-9])?$/;
+
+/**
+ * hub#1253: the network tags of an instance, in Google's order. [] when the instance has none (Google leaves
+ * `tags` or `tags.items` out), null when the field is present in any shape this code does not understand.
+ * FAIL CLOSED: a null is never read as "none". PURE and exported for the unit tests.
+ */
+export function networkTagsOf(value: unknown): string[] | null {
+  if (value === undefined) {
+    return [];
+  }
+  if (value === null || typeof value !== "object" || Array.isArray(value)) {
+    return null;
+  }
+  const items = (value as { items?: unknown }).items;
+  if (items === undefined) {
+    return [];
+  }
+  if (!Array.isArray(items)) {
+    return null;
+  }
+  const tags: string[] = [];
+  for (const item of items) {
+    if (typeof item !== "string" || !NETWORK_TAG_RE.test(item)) {
+      return null;
+    }
+    tags.push(item);
+  }
+  return tags;
 }
 
 /** An RFC 3339 date-time as Google writes one: `2026-10-17T03:05:12.345-07:00` (or a `Z` offset). */
@@ -9112,6 +9155,7 @@ export async function readComputeInstanceAddress(params: GcpInstanceGetParams, e
       externalIp: null,
       lastStartTimestamp: null,
       machineType: null,
+      tags: null,
     };
   }
   if (response.status === 401 || response.status === 403) {
@@ -9144,6 +9188,7 @@ export async function readComputeInstanceAddress(params: GcpInstanceGetParams, e
     externalIp: firstInterfaceExternalIp(body),
     lastStartTimestamp: rfc3339TimestampOf(body?.lastStartTimestamp),
     machineType: machineTypeShortNameOf(body?.machineType),
+    tags: networkTagsOf(body?.tags),
   };
 }
 

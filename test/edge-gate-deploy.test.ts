@@ -20,11 +20,11 @@ import { SESSION_GATE_SOURCE } from "../src/session-gate/gate-source.js";
 
 const PROJECT = "dy-agency-proof";
 const REGION = "australia-southeast2";
-const ZONE = "sbmstudio.com.au";
-const ACCOUNT_ID = "acct-sbm";
+const ZONE = "example.com";
+const ACCOUNT_ID = "acct-example";
 const PROJECT_NUMBER = "123456789012";
 const GATE_SCRIPT = "dy-gate-dy-agency-proof-australia-southeast2";
-const WORKER_NAME = "sbmstudio";
+const WORKER_NAME = "example-agency";
 const CF_TOKEN = "cf-dns-token-abc";
 const SECRET_V1 = "603807493e9f841f3f587631aad45bc075fa1cc8ec73adba4872405dc05ba367";
 const SECRET_V2 = "46d993d0738e210e275c771df8fe78ef9e98c6cf3b1faa2ed222a7d93f51b572";
@@ -237,7 +237,7 @@ function fakeCloudflare(options: FakeCloudflareOptions = {}) {
       }
 
       if (parsed.pathname === "/client/v4/zones") {
-        const zone: Record<string, unknown> = { id: "zone-sbm", name: ZONE };
+        const zone: Record<string, unknown> = { id: "zone-example", name: ZONE };
         if (options.zoneAccountId !== null) {
           zone.account = { id: options.zoneAccountId ?? ACCOUNT_ID };
         }
@@ -348,7 +348,7 @@ describe("edge-gate-deploy helpers", () => {
   });
 
   it("sessionGateVersionOf reads the marker of the FIRST line only", () => {
-    expect(sessionGateVersionOf(SESSION_GATE_SOURCE)).toBe(4);
+    expect(sessionGateVersionOf(SESSION_GATE_SOURCE)).toBe(5);
     expect(sessionGateVersionOf("// dy-session-gate v12\nexport default {}")).toBe(12);
     expect(sessionGateVersionOf("// dy-session-gate v3")).toBe(3);
     expect(sessionGateVersionOf("// dy-session-gate v3\r\nx")).toBe(3);
@@ -372,7 +372,7 @@ describe("actuateEdgeGateDeploy", () => {
       op: "edge-gate-deploy",
       script: GATE_SCRIPT,
       status: "created",
-      gateVersion: 4,
+      gateVersion: 5,
       keyVersion: 1,
       keyFingerprint: fingerprint,
       runUrlSuffix: `-${PROJECT_NUMBER}.${REGION}.run.app`,
@@ -473,7 +473,7 @@ describe("actuateEdgeGateDeploy", () => {
   });
 
   it("refuses a DOWNGRADE: a deployed gate with a higher marker version is never overwritten", async () => {
-    for (const version of [5, 99]) {
+    for (const version of [6, 99]) {
       const { calls } = fakeCloudflare({
         scripts: { [WORKER_NAME]: minterWorkerScript(), [GATE_SCRIPT]: await convergedGateScript({ source: `// dy-session-gate v${version}\nexport default {}` }) },
       });
@@ -483,7 +483,7 @@ describe("actuateEdgeGateDeploy", () => {
         op: "edge-gate-deploy",
         script: GATE_SCRIPT,
         detail:
-          `the deployed "${GATE_SCRIPT}" is session gate v${version}, newer than this Worker's v4: this fork is older than the deployed gate, ` +
+          `the deployed "${GATE_SCRIPT}" is session gate v${version}, newer than this Worker's v5: this fork is older than the deployed gate, ` +
           "so it does not overwrite it. Sync the fork, then deploy again.",
       });
       expect(calls.filter((call) => call.method !== "GET")).toHaveLength(0);
@@ -541,7 +541,7 @@ describe("actuateEdgeGateDeploy", () => {
   });
 
   it("treats a settings 404 as absent ONLY with Cloudflare's \"Worker not found\" code 10007; any other 404 is a refusal", async () => {
-    for (const notFoundBody of [{ success: false, errors: [{ code: 7003, message: "Could not route to /accounts/acct-sbm/workers" }] }, { success: false }, "not json"]) {
+    for (const notFoundBody of [{ success: false, errors: [{ code: 7003, message: "Could not route to /accounts/acct-example/workers" }] }, { success: false }, "not json"]) {
       const { calls } = fakeCloudflare({ scripts: { [WORKER_NAME]: minterWorkerScript() }, notFoundBody });
       const result = await actuateEdgeGateDeploy(PARAMS, envWith());
       expect(result).toMatchObject({ ok: false, script: GATE_SCRIPT });
@@ -556,8 +556,8 @@ describe("actuateEdgeGateDeploy", () => {
   it("refuses BEFORE any network call without DY_WORKER_NAME, with a malformed one (not echoed), or for another project", async () => {
     const refusals: Array<{ env: Env; params: EdgeGateDeployParams; detail: RegExp; mustNotContain?: string }> = [
       { env: envWith({ DY_WORKER_NAME: undefined }), params: PARAMS, detail: /^DY_WORKER_NAME is not set on this Worker\. .*wrangler secret put DY_WORKER_NAME/ },
-      { env: envWith({ DY_WORKER_NAME: "Sbm Studio" }), params: PARAMS, detail: /^DY_WORKER_NAME is not a Worker script name/, mustNotContain: "Sbm Studio" },
-      { env: envWith({ DY_WORKER_NAME: "<script>-sbm" }), params: PARAMS, detail: /^DY_WORKER_NAME is not a Worker script name/, mustNotContain: "<script>" },
+      { env: envWith({ DY_WORKER_NAME: "Example Agency" }), params: PARAMS, detail: /^DY_WORKER_NAME is not a Worker script name/, mustNotContain: "Example Agency" },
+      { env: envWith({ DY_WORKER_NAME: "<script>-example" }), params: PARAMS, detail: /^DY_WORKER_NAME is not a Worker script name/, mustNotContain: "<script>" },
       { env: envWith(), params: { ...PARAMS, project: "someone-else-1" }, detail: /dy-agency-proof/ },
       { env: envWith({ CF_DNS_API_TOKEN: undefined }), params: PARAMS, detail: /^CF_DNS_API_TOKEN is not configured/ },
       // Gate v2: DY_CLIENT_SECRET is the caller key's root. Missing or short: refused, and never echoed.
@@ -589,7 +589,7 @@ describe("actuateEdgeGateDeploy", () => {
     const { calls } = fakeCloudflare({ scripts: {} });
     const result = await actuateEdgeGateDeploy(PARAMS, envWith());
     expect(result).toMatchObject({ ok: false, script: GATE_SCRIPT });
-    expect((result as { detail: string }).detail).toMatch(/^DY_WORKER_NAME \("sbmstudio"\) names no Worker script in the Cloudflare account that holds zone "sbmstudio\.com\.au"/);
+    expect((result as { detail: string }).detail).toMatch(/^DY_WORKER_NAME \("example-agency"\) names no Worker script in the Cloudflare account that holds zone "example\.com"/);
     expect(calls.filter((call) => call.method === "PUT")).toHaveLength(0);
   });
 
@@ -641,12 +641,12 @@ describe("actuateEdgeGateDeploy", () => {
     expectNoSecretIn(result);
   });
 
-  it("updates a deployed v1 gate to v4: the v4 source, the eight bindings, and gateVersion 4", async () => {
+  it("updates a deployed v1 gate to v5: the v5 source, the eight bindings, and gateVersion 5", async () => {
     // A v1 gate as Phase 3 left it: another source (v1), six bindings, no caller key.
     const v1Gate: FakeScript = { format: "module", source: "// dy-session-gate v1\nexport default {}", bindings: await reportedV1GateBindings(SECRET_V1) };
     const { calls } = fakeCloudflare({ scripts: { [WORKER_NAME]: minterWorkerScript(), [GATE_SCRIPT]: v1Gate } });
     const result = await actuateEdgeGateDeploy(PARAMS, envWith());
-    expect(result).toMatchObject({ ok: true, status: "updated", gateVersion: 4, keyVersion: 1, keyFingerprint: await sessionKeyFingerprint(SECRET_V1) });
+    expect(result).toMatchObject({ ok: true, status: "updated", gateVersion: 5, keyVersion: 1, keyFingerprint: await sessionKeyFingerprint(SECRET_V1) });
     expectNoSecretIn(result);
     const puts = calls.filter((call) => call.method === "PUT");
     expect(puts).toHaveLength(1);
@@ -664,14 +664,14 @@ describe("actuateEdgeGateDeploy", () => {
     ]);
   });
 
-  it("updates a deployed v2 gate to v4 (the current gate)", async () => {
+  it("updates a deployed v2 gate to v5 (the current gate)", async () => {
     const existingGate = await convergedGateScript();
     existingGate.source = "// dy-session-gate v2\nexport default {}";
     const { calls } = fakeCloudflare({ scripts: { [WORKER_NAME]: minterWorkerScript(), [GATE_SCRIPT]: existingGate } });
 
     const result = await actuateEdgeGateDeploy(PARAMS, envWith());
 
-    expect(result).toMatchObject({ ok: true, status: "updated", gateVersion: 4 });
+    expect(result).toMatchObject({ ok: true, status: "updated", gateVersion: 5 });
     const puts = calls.filter((call) => call.method === "PUT");
     expect(puts).toHaveLength(1);
     expect((puts[0] as RecordedCall).moduleSource).toBe(SESSION_GATE_SOURCE);
@@ -680,7 +680,7 @@ describe("actuateEdgeGateDeploy", () => {
   it("is unchanged only when the caller key fingerprint matches too; another fingerprint or no caller key is updated", async () => {
     const converged = await convergedGateScript();
     const unchanged = fakeCloudflare({ scripts: { [WORKER_NAME]: minterWorkerScript(), [GATE_SCRIPT]: converged } });
-    expect(await actuateEdgeGateDeploy(PARAMS, envWith())).toMatchObject({ ok: true, status: "unchanged", gateVersion: 4 });
+    expect(await actuateEdgeGateDeploy(PARAMS, envWith())).toMatchObject({ ok: true, status: "unchanged", gateVersion: 5 });
     expect(unchanged.calls.filter((call) => call.method !== "GET")).toHaveLength(0);
     vi.unstubAllGlobals();
 
@@ -695,7 +695,7 @@ describe("actuateEdgeGateDeploy", () => {
     for (const testCase of cases) {
       const { calls } = fakeCloudflare({ scripts: { [WORKER_NAME]: minterWorkerScript(), [GATE_SCRIPT]: testCase.existing } });
       const result = await actuateEdgeGateDeploy(PARAMS, testCase.env);
-      expect(result, testCase.name).toMatchObject({ ok: true, status: "updated", gateVersion: 4 });
+      expect(result, testCase.name).toMatchObject({ ok: true, status: "updated", gateVersion: 5 });
       const puts = calls.filter((call) => call.method === "PUT");
       expect(puts, testCase.name).toHaveLength(1);
       const sentBindings = (puts[0] as RecordedCall).metadata?.bindings as Array<Record<string, unknown>>;

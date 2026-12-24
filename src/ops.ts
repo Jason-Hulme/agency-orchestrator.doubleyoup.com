@@ -96,6 +96,9 @@
 // every run, writes at most once, and answers `unchanged` once the new script is in place.
 // agency-orchestrator#208 (actuate-disks.ts): `gcp-instance-disks-get` and `gcp-disk-quota-get` are reads.
 // `gcp-disk-resize` is idempotent: it reads the disk first and answers `unchanged` once it has the asked size.
+// hub#1253 (actuate-gateway-address-move.ts): `gcp-gateway-address-move` is idempotent: it reads the reserved address
+// and both instances first, writes only the steps that are not yet in place (detach, attach, stop), and answers
+// `already-done` once the address is on the new gateway and the old one is stopped.
 // The three hub#46 custom-hostname ops (actuate-custom-hostname.ts) are idempotent too: the upsert creates
 // only an ABSENT (or dead, `deleted`) hostname and otherwise reports the one there is, so a re-run after a
 // lost answer finds the hostname it created; `custom-hostname-get` is a read; `custom-hostname-delete`
@@ -347,11 +350,14 @@ import {
   type GcpInstanceDisksGetParams,
   type GcpDiskQuotaGetParams,
   type GcpDiskResizeParams,
+  type GcpGatewayAddressMoveParams,
   validateGcpInstanceDisksGetParams,
   validateGcpDiskQuotaGetParams,
   validateGcpDiskResizeParams,
+  validateGcpGatewayAddressMoveParams,
 } from "./dispatch-params.js";
 import { actuateGcpDiskResize, readGcpDiskQuota, readGcpInstanceDisks } from "./actuate-disks.js";
+import { actuateGcpGatewayAddressMove } from "./actuate-gateway-address-move.js";
 import { actuateCfTunnelGet, actuateGcpDiskSnapshotCreate, actuateGcpInstanceRemoveServiceAccount } from "./actuate-hub58.js";
 import { actuateR2SiteKeyInstall, actuateR2SiteKeyRevoke, readR2MediaBuckets, readR2MediaState } from "./actuate-r2-media.js";
 import {
@@ -811,6 +817,10 @@ export const DISPATCH_OP_REGISTRY: Record<DispatchOp, RegisteredOp> = {
   "gcp-disk-resize": defineOp<GcpDiskResizeParams>({
     validateParams: validateGcpDiskResizeParams,
     actuate: (params, env) => actuateGcpDiskResize(params, env),
+  }),
+  "gcp-gateway-address-move": defineOp<GcpGatewayAddressMoveParams>({
+    validateParams: validateGcpGatewayAddressMoveParams,
+    actuate: (params, env) => actuateGcpGatewayAddressMove(params, env),
   }),
   "media-bucket-protect": defineOp<MediaBucketProtectParams>({
     validateParams: validateMediaBucketProtectParams,

@@ -456,6 +456,7 @@ jobs use the existing HTTP 401 response. A verified collection returns HTTP 200:
   "windowEnd": "2026-12-04T10:00:00.000Z",
   "hosts": [{
     "host": "www.customer.example", "pages200": 1250, "cached200": 1000,
+    "cacheStatusCounts": { "hit": 900, "stale": 60, "updating": 40, "miss": 120, "expired": 80, "revalidated": 0, "dynamic": 40, "bypass": 10, "other": 0 },
     "originRequests": 3100, "originSecondsByHour": [12.5, 8.25, 0, "… 24 values in all"]
   }]
 }
@@ -468,12 +469,25 @@ It queries `httpRequestsAdaptiveGroups` on `[windowStart, windowEnd)` with
 `requestSource: eyeball`, `edgeResponseContentTypeName: html` and
 `edgeResponseStatus: 200`, `clientRequestPath_notlike: /wp-admin/%` (editor requests
 are left out) and `userAgent_notlike: %Uptime-Kuma%` (the uptime monitor is left out),
-grouped only by `clientRequestHTTPHost`. `pages200` sums
+grouped by `clientRequestHTTPHost` and `cacheStatus`. `pages200` sums
 request counts; `cached200` uses the same filters plus exactly `hit`, `stale` and
 `updating`. These are Cloudflare adaptive counts, potentially sampled estimates,
 not row counts or percentages. Empty cached results mean zero cached requests;
 a successful empty `hosts` means no matching requests. No synthetic zero rows
 are added for hosts absent from analytics.
+
+Each host row also has an optional `cacheStatusCounts` (hub#53): the same population as
+`pages200`, split by Cloudflare `cacheStatus`. Its keys are `hit`, `stale`, `updating`,
+`miss`, `expired`, `revalidated`, `dynamic`, `bypass` and `other`, each a finite,
+non-negative number. A status that Cloudflare returns but that is not in this list is
+counted under `other`. The keys sum to `pages200`, and `hit + stale + updating` equals
+`cached200`, each within the rounding of the adaptive counts (half a request for each
+summed key). The breakdown is not an extra query: `cacheStatus` is a second dimension of
+the `all` alias, which now pages by (host, cacheStatus) the way `origin` pages by
+(host, hour), so a host that spans pages is summed once. A host with only origin rows has
+an all-zero breakdown. A sum that does not match fails the whole measurement
+(`collection-failed`), never a partial breakdown. A consumer must accept a host row
+without the field. No path, IP or user agent is read for it.
 
 A third alias, `origin`, reports the web node time that each host's requests used.
 It queries the same window with only `originResponseDurationMs_gt: 0` (no source,
@@ -489,8 +503,7 @@ rows has `pages200: 0` and `cached200: 0`, and a host with no origin rows has
 `originRequests: 0` and 24 zeros. The host limit applies to that union. An origin hour
 outside the window, or a negative or non-finite value, fails the whole measurement.
 
-Total and cached aliases page independently in ascending host order using internal
-host cursors. The origin alias pages in ascending (host, hour) order: a page that
+The total alias pages in ascending (host, cacheStatus) order (a page that ends in the middle of a host makes the next page start at that host again, `clientRequestHTTPHost_geq`, and skip the rows it has counted). The cached alias pages in ascending host order. Both use internal cursors and page independently. The origin alias pages in ascending (host, hour) order: a page that
 ends in the middle of a host makes the next page start at that host again
 (`clientRequestHTTPHost_geq`) and skip the rows at or before the last (host, hour)
 it has counted; a page that makes no progress fails the measurement. All three
@@ -1030,6 +1043,30 @@ nothing; the agency's role must already hold them.
 
 Cost: no new per-site resource. A grow adds disk spend that the agency pays in
 its own project.
+
+## Gateway address move (hub#1253)
+
+`gcp-gateway-address-move {project, zone, address, addressName, from, to, compareOnly?}`
+is the address step of the gateway rebuild (`planning/gateway-rebuild-cutover.md` in the hub). It detaches the
+reserved external address from `from`, attaches it to `to`, and stops `from`. It is bound to one address and two
+instances of the key's own project and zone.
+
+- **Reserved-address guard.** It reads the address by `addressName` first and requires an `EXTERNAL` reservation
+  whose IP equals `address`, held by `from` (a move is due), by `to` (already moved), or by nothing (an earlier run
+  stopped between the detach and the attach). Any other holder, an ephemeral address (no reservation) or another IP
+  is refused with nothing written (`outcome: "refused"`), because detaching an ephemeral address releases it.
+- **Converges.** The address already on `to` with `from` stopped answers `outcome: "already-done"`. A run that
+  stopped half-way resumes from the live state; the address stays reserved between steps.
+- **`compareOnly: true`** reads and calls `instances.testIamPermissions` for each write a real run would make, and
+  answers `would-move`, `already-done` or `refused` (with `missingPermissions`). It writes nothing. A `to` that
+  does not exist yet is reported as `toState: "absent"` (not a refusal), so the platform can run it before it builds
+  the replacement. An older Worker refuses the unknown param, so a dry run can never move an address.
+- **IAM** the agency's service account needs: `compute.addresses.get`, `compute.instances.get`,
+  `compute.instances.deleteAccessConfig`, `compute.instances.addAccessConfig`, `compute.instances.stop`,
+  `compute.subnetworks.useExternalIp` and `compute.zoneOperations.get`. This Worker grants nothing.
+
+`gcp-instance-get` also answers `tags`: the VM's network tags in Google's order, `[]` for none, `null` when not
+found or when Google's answer is not a shape the Worker understands. It is read-only and takes no new param.
 
 ## Local dev
 

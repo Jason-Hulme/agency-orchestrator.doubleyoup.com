@@ -682,7 +682,7 @@ describe("actuateGcpDiskSnapshotCreate", () => {
   it("is pinned to the SA key's OWN project, with NO Google call for another project", async () => {
     const env = { GCP_SERVICE_ACCOUNT_KEY: await makeServiceAccountKey(PROJECT) } as Env;
     const calls = mockFetch(() => ({ body: {} }));
-    const result = await actuateGcpDiskSnapshotCreate({ ...SNAPSHOT_PARAMS, project: "sbm-website-272023" }, env);
+    const result = await actuateGcpDiskSnapshotCreate({ ...SNAPSHOT_PARAMS, project: "example-project-123456" }, env);
     expect(result.ok).toBe(false);
     if (!result.ok) {
       expect(result.detail).toMatch(/does not match the service-account key's own project/);

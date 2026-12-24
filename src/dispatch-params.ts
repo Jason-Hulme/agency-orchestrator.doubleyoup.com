@@ -606,7 +606,7 @@ export function validateTrackingParamRuleUpsertParams(raw: unknown): ParamsVerdi
 // it — the same "restricted to its own zone" rule dns-record-upsert follows.
 
 export interface WafRuleUpsertParams {
-  /** The agency zone NAME (e.g. "sbmstudio.com.au"); the actuator resolves it to a zone id. */
+  /** The agency zone NAME (e.g. "example.com"); the actuator resolves it to a zone id. */
   zone: string;
   /** false switches the four protective rules off in place (rollback). Absent in the job => true. */
   enabled: boolean;
@@ -4425,6 +4425,95 @@ export function validateGcpDiskResizeParams(raw: unknown): ParamsVerdict<GcpDisk
   return { ok: true, params: { project, zone, instance, disk, newSizeGb } };
 }
 
+// ── gcp-gateway-address-move (planning/gateway-rebuild-cutover.md §4, hub#1253) ──────────────────────
+// This block sits OUTSIDE every pinned twin block on purpose, like the disk block above: the app copies this
+// validator separately, and no pinned block's sha256 may change with it.
+//
+// Move ONE reserved static external address from the old cell gateway (`from`) to its replacement (`to`), then
+// stop `from`: detach the address from `from`, attach it to `to`, stop `from`. It is bound to one address and two
+// instances of the key's own project and zone, so it can move no other address and touch no other VM.
+//
+// Seven params, each strictly grammared. An UNKNOWN param is REFUSED, not dropped (as gcp-instance-startup-script-pin
+// does): a param that a later version adds must fail closed on an older side.
+//   1. `project`     — the agency's GCP project id (pinned to the SA key's own project by the actuator).
+//   2. `zone`        — the zone of BOTH instances. The address's region is derived from it.
+//   3. `address`     — the IPv4 address that is moved. The actuator requires the reserved address to be exactly this.
+//   4. `addressName` — the resource name of the RESERVED address. The actuator reads it and requires an EXTERNAL
+//                      address equal to `address`, held by `from` (or already by `to`). An ephemeral address has no
+//                      such resource, and detaching it would release it, so such a move is refused before a write.
+//   5. `from`, `to`  — the two instance names. They must differ.
+//   6. `compareOnly` — OPTIONAL boolean. `true` reads and tests permissions and answers what a real run would do
+//                      (`would-move`, `already-done`, `refused`). It writes NOTHING. An older Worker refuses the
+//                      unknown param, so a dry run can never move an address by mistake.
+//
+// IDEMPOTENT: it converges. An address already on `to` with `from` stopped answers `already-done`.
+
+export interface GcpGatewayAddressMoveParams {
+  /** The agency's GCP project id both instances and the address live in. */
+  project: string;
+  /** The Compute Engine zone of both instances, e.g. "australia-southeast1-a". */
+  zone: string;
+  /** The IPv4 address that is moved. */
+  address: string;
+  /** The resource name of the reserved static address. */
+  addressName: string;
+  /** The instance that holds the address now (it is stopped at the end). */
+  from: string;
+  /** The instance that takes the address. */
+  to: string;
+  /** true = read, test permissions and answer; write nothing. */
+  compareOnly?: boolean;
+}
+
+/** The ONLY params this op takes. Anything else is refused. */
+const GCP_GATEWAY_ADDRESS_MOVE_PARAM_KEYS = ["project", "zone", "address", "addressName", "from", "to", "compareOnly"];
+
+export function validateGcpGatewayAddressMoveParams(raw: unknown): ParamsVerdict<GcpGatewayAddressMoveParams> {
+  if (!isPlainObject(raw)) {
+    return { ok: false, reason: "params must be a JSON object" };
+  }
+  for (const key of Object.keys(raw)) {
+    if (GCP_GATEWAY_ADDRESS_MOVE_PARAM_KEYS.includes(key)) {
+      continue;
+    }
+    return { ok: false, reason: "unknown param: this op takes only project, zone, address, addressName, from, to and compareOnly" };
+  }
+  const { project, zone, address, addressName, from, to, compareOnly } = raw;
+
+  if (typeof project !== "string" || !GCP_PROJECT_ID_RE.test(project)) {
+    return { ok: false, reason: GCP_PROJECT_ID_RULE };
+  }
+  if (!isGcpZoneName(zone)) {
+    return { ok: false, reason: GCP_ZONE_RULE };
+  }
+  if (typeof address !== "string" || !IPV4_ADDRESS_RE.test(address)) {
+    return { ok: false, reason: "address must be one IPv4 address (e.g. 35.244.66.16)" };
+  }
+  if (!isGcpResourceName(addressName)) {
+    return { ok: false, reason: `addressName ${GCP_RESOURCE_NAME_RULE}` };
+  }
+  if (!isGcpResourceName(from)) {
+    return { ok: false, reason: `from ${GCP_RESOURCE_NAME_RULE}` };
+  }
+  if (!isGcpResourceName(to)) {
+    return { ok: false, reason: `to ${GCP_RESOURCE_NAME_RULE}` };
+  }
+  if (from === to) {
+    return { ok: false, reason: "from and to must name two different instances" };
+  }
+  if (compareOnly !== undefined && typeof compareOnly !== "boolean") {
+    return { ok: false, reason: "compareOnly must be a boolean" };
+  }
+
+  // A FRESH object of only the known keys — never the caller's object. An optional param is signed only when
+  // the caller sent it.
+  const params: GcpGatewayAddressMoveParams = { project, zone, address, addressName, from, to };
+  if (compareOnly !== undefined) {
+    params.compareOnly = compareOnly;
+  }
+  return { ok: true, params };
+}
+
 // ── hub#43: agency-owned media — r2-media-buckets, r2-media-state, r2-site-key-install, r2-site-key-revoke ──
 // hub#43 moves an agency's sites off the PLATFORM's R2 account and onto the agency's own. The platform
 // must never hold a write key to the agency's account, so the per-site write key is minted by THIS Worker
@@ -6914,7 +7003,7 @@ export function isGcpRegionName(value: unknown): value is string {
 }
 
 export interface WorkersRouteParams {
-  /** The agency's Cloudflare zone NAME, e.g. "sbmstudio.com.au". */
+  /** The agency's Cloudflare zone NAME, e.g. "example.com". */
   zone: string;
   /** EXACTLY `<prefix>-<slug>.<zone>`. */
   host: string;
@@ -7009,7 +7098,7 @@ export interface EdgeGateDeployParams {
   project: string;
   /** The cell's Compute region. */
   region: string;
-  /** The cell's Cloudflare zone NAME, e.g. "sbmstudio.com.au". */
+  /** The cell's Cloudflare zone NAME, e.g. "example.com". */
   zone: string;
   /** The cell's session secret, 64 lowercase hex. A LIVE KEY: never log, store or echo it. */
   sessionSecret: string;

@@ -36,7 +36,7 @@
 //
 // ── WHICH HOSTS (edgeCacheHostClause) ──────────────────────────────────────────────────
 //
-// A customer domain (`bsodigital.com.au`) is onboarded as a Cloudflare-for-SaaS CUSTOM HOSTNAME on
+// A customer domain (`customer.example.org`) is onboarded as a Cloudflare-for-SaaS CUSTOM HOSTNAME on
 // the agency's zone, NOT as a DNS record in it. For a non-O2O custom hostname Cloudflare applies the
 // SaaS PROVIDER's zone settings to the traffic, so a Cache Rule on THIS zone is what governs
 // customer-domain traffic — one rule covers every custom hostname the zone will ever carry, with no

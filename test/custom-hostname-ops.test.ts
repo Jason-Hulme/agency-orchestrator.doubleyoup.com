@@ -43,9 +43,9 @@ const TWIN_BLOCK_END_MARKER = "// ── custom-hostname ops (hub#46): twin bloc
 const TWIN_BLOCK_SHA256 = "dbe2e69b4d97c2a46c979030a3bdc8948e8b3b9fc4d32e1f81d42fdb92ce106d";
 
 const CF_TOKEN = "cf-dns-token-must-not-be-echoed";
-const AGENCY_ZONE = "sbmstudio.com.au";
-const ZONE_ID = "zone-id-sbm";
-const ORIGIN = "cell-australia-southeast2-origin.sbmstudio.com.au";
+const AGENCY_ZONE = "example.com";
+const ZONE_ID = "zone-id-example";
+const ORIGIN = "cell-australia-southeast2-origin.example.com";
 const HOSTNAME = "www.ellissi.com.au";
 
 function envWith(overrides: Partial<Env> = {}): Env {
@@ -224,7 +224,7 @@ describe("custom-hostname params (twin of the app's rules)", () => {
   });
 
   it("refuses a malformed customOriginServer", () => {
-    for (const customOriginServer of ["", "http://origin.example.com", "*.sbmstudio.com.au", "Origin.sbmstudio.com.au", undefined]) {
+    for (const customOriginServer of ["", "http://origin.example.com", "*.example.com", "Origin.example.com", undefined]) {
       expect(reasonOf(validateCustomHostnameUpsertParams({ hostname: HOSTNAME, customOriginServer }))).toMatch(/^customOriginServer must be/);
     }
   });
@@ -232,10 +232,10 @@ describe("custom-hostname params (twin of the app's rules)", () => {
   it("the zone rules: no hostname in the agency zone, and the origin strictly under it", () => {
     expect(customHostnameZoneReason({ hostname: HOSTNAME, customOriginServer: ORIGIN }, AGENCY_ZONE)).toBeNull();
     expect(customHostnameZoneReason({ hostname: AGENCY_ZONE }, AGENCY_ZONE)).toMatch(/must not be the agency zone/);
-    expect(customHostnameZoneReason({ hostname: "host.sbmstudio.com.au" }, AGENCY_ZONE)).toMatch(/must not be the agency zone/);
+    expect(customHostnameZoneReason({ hostname: "host.example.com" }, AGENCY_ZONE)).toMatch(/must not be the agency zone/);
     expect(customHostnameZoneReason({ hostname: HOSTNAME, customOriginServer: AGENCY_ZONE }, AGENCY_ZONE)).toMatch(/customOriginServer must be a name under/);
     expect(customHostnameZoneReason({ hostname: HOSTNAME, customOriginServer: "origin.evil.com" }, AGENCY_ZONE)).toMatch(/customOriginServer must be a name under/);
-    expect(customHostnameZoneReason({ hostname: HOSTNAME, customOriginServer: "xsbmstudio.com.au" }, AGENCY_ZONE)).toMatch(/customOriginServer must be a name under/);
+    expect(customHostnameZoneReason({ hostname: HOSTNAME, customOriginServer: "xexample.com" }, AGENCY_ZONE)).toMatch(/customOriginServer must be a name under/);
   });
 
   it("isCustomHostnameFqdn is the shared grammar", () => {
@@ -318,9 +318,9 @@ describe("custom-hostname-upsert", () => {
 
   it("review M3: an entry with another origin, or none, is reported unchanged with originMatches:false — even a dead one is never deleted", async () => {
     for (const row of [
-      customHostnameRow({ custom_origin_server: "other-origin.sbmstudio.com.au", status: "active", ssl: { status: "active" } }),
+      customHostnameRow({ custom_origin_server: "other-origin.example.com", status: "active", ssl: { status: "active" } }),
       customHostnameRow({ custom_origin_server: null }),
-      customHostnameRow({ custom_origin_server: "other-origin.sbmstudio.com.au", status: "deleted" }),
+      customHostnameRow({ custom_origin_server: "other-origin.example.com", status: "deleted" }),
     ]) {
       const calls = mockCloudflare(zoneWith([row]));
       const result = await actuateCustomHostnameUpsert(params, envWith());
@@ -368,7 +368,7 @@ describe("custom-hostname-upsert", () => {
 
   it("refuses a hostname inside the agency zone and an origin outside it, before any custom-hostname call", async () => {
     const calls = mockCloudflare(zoneWith([]));
-    const inside = await actuateCustomHostnameUpsert({ hostname: "shop.sbmstudio.com.au", customOriginServer: ORIGIN }, envWith());
+    const inside = await actuateCustomHostnameUpsert({ hostname: "shop.example.com", customOriginServer: ORIGIN }, envWith());
     expect(JSON.stringify(inside)).toMatch(/must not be the agency zone/);
     const outside = await actuateCustomHostnameUpsert({ hostname: HOSTNAME, customOriginServer: "syd-origin.doubleyoup.com" }, envWith());
     expect(JSON.stringify(outside)).toMatch(/customOriginServer must be a name under the agency zone/);
@@ -443,7 +443,7 @@ describe("custom-hostname-get", () => {
     const ours = await actuateCustomHostnameGet({ hostname: HOSTNAME, customOriginServer: ORIGIN }, envWith());
     expect(ours).toMatchObject({ ok: true, found: true, originMatches: true });
     vi.restoreAllMocks();
-    mockCloudflare(zoneWith([customHostnameRow({ status: "active", ssl: { status: "active" }, custom_origin_server: "wpe-origin.sbmstudio.com.au" })]));
+    mockCloudflare(zoneWith([customHostnameRow({ status: "active", ssl: { status: "active" }, custom_origin_server: "wpe-origin.example.com" })]));
     const foreign = await actuateCustomHostnameGet({ hostname: HOSTNAME, customOriginServer: ORIGIN }, envWith());
     expect(foreign).toMatchObject({ ok: true, found: true, originMatches: false });
   });
@@ -486,14 +486,14 @@ describe("custom-hostname-delete", () => {
 
   it("refuses a name inside the agency zone (never one of the agency's own hosts)", async () => {
     const calls = mockCloudflare(zoneWith([]));
-    const result = await actuateCustomHostnameDelete({ hostname: "host.sbmstudio.com.au", customOriginServer: ORIGIN }, envWith());
+    const result = await actuateCustomHostnameDelete({ hostname: "host.example.com", customOriginServer: ORIGIN }, envWith());
     expect(result.ok).toBe(false);
     expect(calls.filter((call) => call.url.includes("custom_hostnames"))).toHaveLength(0);
   });
 
   it("review M1: an entry with ANOTHER origin, or none, is left in place and reported foreign", async () => {
     for (const row of [
-      customHostnameRow({ custom_origin_server: "wpe-origin.sbmstudio.com.au" }),
+      customHostnameRow({ custom_origin_server: "wpe-origin.example.com" }),
       customHostnameRow({ custom_origin_server: null }),
     ]) {
       const calls = mockCloudflare(zoneWith([row]));
