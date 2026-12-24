@@ -21,7 +21,7 @@ import type { Env } from "./env.js";
 import type { ActuateContext } from "./ops.js";
 import type { AgentCliEventKeyInstallParams, AgentCliRemoveParams } from "./dispatch-params-agent-cli.js";
 import { AGENT_CLI_ROUTE_PREFIX, deriveAgentCliEventKey } from "./agent-cli-events.js";
-import { readBodyCapped } from "./actuate.js";
+import { agentEdgeLockRefusalDetail, readBodyCapped } from "./actuate.js";
 import { isUsableClientSecret } from "./session-gate/caller-key.js";
 import { errorMessage, stripTrailingSlash } from "./util.js";
 
@@ -78,6 +78,11 @@ async function callGatewayAgent(gatewayUrl: string, gatewayToken: string, endpoi
   if (response.status === 0 || (response.status >= 300 && response.status < 400)) {
     await response.body?.cancel().catch(() => {});
     return { ok: false, detail: `the gateway cell-agent redirected unexpectedly (HTTP ${response.status}) — refusing to follow.` };
+  }
+  const edgeRefusal = await agentEdgeLockRefusalDetail(response, `the gateway cell-agent ${endpoint}`);
+  if (edgeRefusal !== null) {
+    await response.body?.cancel().catch(() => {});
+    return { ok: false, detail: edgeRefusal };
   }
   if (response.status === 401 || response.status === 403) {
     await response.body?.cancel().catch(() => {});

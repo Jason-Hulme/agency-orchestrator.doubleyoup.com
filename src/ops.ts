@@ -87,6 +87,10 @@
 //   `media-backup-full-archive-read` (agency-orchestrator#133) is a read: it lists the site's Tier-2 prefix and presigns
 //     a GET of the newest full archive. Repeating it only presigns another short-lived GET of the same (or a newer) key.
 //     Its answer carries a presigned URL that reads the archive until it expires: treat it like a credential.
+//   `media-restore-write-credential` (agency-orchestrator#242) is NOT idempotent: each run issues a restore token with
+//     a new expiry. Repeating it only issues another token of the same bucket and mode; the old one expires on its
+//     own within the hour. Its answer carries a token by design: the restore runner writes with it. Never store the
+//     answer in a replay record, a durable job, a log or telemetry.
 // agency-orchestrator#169 (actuate-r2-bucket-rules.ts): `r2-bucket-rules-read` is a read (GET only), so it is idempotent.
 // agency-orchestrator#181 (actuate-backup-lock.ts): `backup-bucket-lock` is idempotent: the create answers "already
 //   exists" on a repeat, and the lock write is a read-modify-write of one owned rule that answers `unchanged` once set.
@@ -367,6 +371,7 @@ import {
   actuateMediaBucketProtect,
   actuateMediaBulkCredential,
   actuateMediaRestore,
+  actuateMediaRestoreWriteCredential,
   actuateMediaSiteCredentialInstall,
   actuateMediaSiteKeyRevoke,
   readMediaTrashList,
@@ -378,6 +383,7 @@ import {
   validateMediaBucketProtectParams,
   validateMediaBulkCredentialParams,
   validateMediaRestoreParams,
+  validateMediaRestoreWriteCredentialParams,
   validateMediaSiteCredentialInstallParams,
   validateMediaSiteKeyRevokeParams,
   validateMediaTrashListParams,
@@ -387,6 +393,7 @@ import {
   type MediaBucketProtectParams,
   type MediaBulkCredentialParams,
   type MediaRestoreParams,
+  type MediaRestoreWriteCredentialParams,
   type MediaSiteCredentialInstallParams,
   type MediaSiteKeyRevokeParams,
   type MediaTrashListParams,
@@ -466,8 +473,9 @@ import {
 } from "./actuate-host-session.js";
 
 /**
- * agency-orchestrator#129: what an actuator may need from the request that carried the job. Only
- * agent-cli-event-key-install reads it (this Worker's own origin, for the gateway's event URL).
+ * agency-orchestrator#129: what an actuator may need from the request that carried the job.
+ * agent-cli-event-key-install reads it (this Worker's own origin, for the gateway's event URL), and
+ * waf-edge-sync reads it for the agent lock's Worker zone (doubleyoup#926).
  */
 export interface ActuateContext {
   /** This Worker's public origin as the platform reached it, `https://<host>`. */
@@ -538,7 +546,8 @@ export const DISPATCH_OP_REGISTRY: Record<DispatchOp, RegisteredOp> = {
   }),
   "waf-edge-sync": defineOp<WafEdgeSyncParams>({
     validateParams: validateWafEdgeSyncParams,
-    actuate: (params, env) => actuateWafEdgeSync(params, env),
+    // doubleyoup#926: the context gives the agent lock this Worker's own zone (cf.worker.upstream_zone).
+    actuate: (params, env, context) => actuateWafEdgeSync(params, env, undefined, context),
   }),
   "custom-hostname-upsert": defineOp<CustomHostnameUpsertParams>({
     validateParams: validateCustomHostnameUpsertParams,
@@ -857,6 +866,10 @@ export const DISPATCH_OP_REGISTRY: Record<DispatchOp, RegisteredOp> = {
   "media-backup-full-archive-read": defineOp<MediaBackupFullArchiveReadParams>({
     validateParams: validateMediaBackupFullArchiveReadParams,
     actuate: (params, env) => actuateMediaBackupFullArchiveRead(params, env),
+  }),
+  "media-restore-write-credential": defineOp<MediaRestoreWriteCredentialParams>({
+    validateParams: validateMediaRestoreWriteCredentialParams,
+    actuate: (params, env) => actuateMediaRestoreWriteCredential(params, env),
   }),
   "r2-bucket-rules-read": defineOp<R2BucketRulesReadParams>({
     validateParams: validateR2BucketRulesReadParams,

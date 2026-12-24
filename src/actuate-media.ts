@@ -31,6 +31,10 @@
 //                                  newest `<slug>/<date>[T<time>Z]-full.tar.gz` by LastModified, check that the key
 //                                  can read it (HEAD), and answer a presigned GET of exactly that key, at most 1 hour
 //                                  (agency-orchestrator#133, hub#892). No credential leaves the Worker. A read.
+//   media-restore-write-credential ISSUE a restore token (media-site-api.ts) for ONE bucket and ONE mode (add or
+//                                  replace), at most 1 hour, after it checked that the bucket is in the Worker's own
+//                                  R2 account (agency-orchestrator#242, hub#896). No R2 credential leaves the Worker:
+//                                  the token only opens /media/sign-put (and /media/replace in replace mode).
 //
 // All on the agency's OWN R2_PROVISION_API_TOKEN (it needs Workers R2 Storage: Edit, which covers bucket lifecycle and
 // lock configuration) and the agency's own file-node cell-agent. FAIL CLOSED: an answer this code does not fully
@@ -38,6 +42,7 @@
 
 import type { Env } from "./env.js";
 import {
+  agentEdgeLockRefusalDetail,
   CF_API,
   cloudflareErrorMessage,
   cloudflareHeaders,
@@ -56,11 +61,13 @@ import {
   type MediaBucketProtectParams,
   type MediaBulkCredentialParams,
   type MediaRestoreParams,
+  type MediaRestoreWriteCredentialParams,
+  type MediaRestoreWriteMode,
   type MediaSiteCredentialInstallParams,
   type MediaSiteKeyRevokeParams,
   type MediaTrashListParams,
 } from "./dispatch-params-media.js";
-import { configuredMediaSiteSecret, mediaSiteCredential } from "./media-site-api.js";
+import { configuredMediaSiteSecret, mediaSiteCredential, mintMediaRestoreToken } from "./media-site-api.js";
 import {
   copyMediaObject,
   headMediaObject,
@@ -477,6 +484,11 @@ export async function actuateMediaSiteCredentialInstall(
   if (response.status === 0 || (response.status >= 300 && response.status < 400)) {
     await response.body?.cancel().catch(() => {});
     return failure(`the file-node cell-agent redirected (HTTP ${response.status}): refusing to follow.`);
+  }
+  const edgeRefusal = await agentEdgeLockRefusalDetail(response, "the file-node cell-agent /update-r2-config");
+  if (edgeRefusal !== null) {
+    await response.body?.cancel().catch(() => {});
+    return failure(edgeRefusal);
   }
   if (response.status === 401 || response.status === 403) {
     await response.body?.cancel().catch(() => {});
@@ -1114,5 +1126,89 @@ export async function actuateMediaBackupFullArchiveRead(
     url: presigned.url,
     expiresAt: new Date(requestedAtMs + params.ttlSeconds * 1000).toISOString(),
     ttlSeconds: params.ttlSeconds,
+  };
+}
+
+// ── media-restore-write-credential (agency-orchestrator#242, hub#896) ───────────────────────────────
+
+const RESTORE_WRITE_OP = "media-restore-write-credential";
+
+/** The refusal reasons of media-restore-write-credential, as the runner records them. */
+export type MediaRestoreWriteCredentialRefusal =
+  | "media-api-not-configured"
+  | "store-unreachable"
+  | "bucket-not-in-account";
+
+/**
+ * The answer of media-restore-write-credential. `token` is the capability; every other field is a non-secret fact
+ * about it. A refusal carries no token.
+ */
+export type MediaRestoreWriteCredentialResult =
+  | {
+      ok: true;
+      op: typeof RESTORE_WRITE_OP;
+      bucket: string;
+      mode: MediaRestoreWriteMode;
+      token: string;
+      expiresAt: string;
+    }
+  | { ok: false; op: typeof RESTORE_WRITE_OP; bucket: string; reason: MediaRestoreWriteCredentialRefusal; detail: string };
+
+function refuseRestoreWrite(
+  bucket: string,
+  reason: MediaRestoreWriteCredentialRefusal,
+  detail: string,
+): MediaRestoreWriteCredentialResult {
+  // One log line per refusal, so a bucket the Worker cannot write shows in the Worker log, not only in the runner's.
+  // The detail is written here or comes from mediaStoreIdentity / deniedOrFailed: never a token or a secret.
+  console.warn(`${RESTORE_WRITE_OP}: ${reason} for bucket ${bucket}: ${detail}`);
+  return { ok: false, op: RESTORE_WRITE_OP, bucket, reason, detail };
+}
+
+/**
+ * Issue a restore token for one bucket and one mode. Before it issues one, the Worker proves that it can write the
+ * bucket at all: its own R2 identity resolves (mediaStoreIdentity), and the bucket exists in that account (a GET of
+ * the bucket on the Cloudflare API). A bucket in another account, for example a site whose media is still on the
+ * platform's R2 (hub#43), is refused here, never a token that only fails later on every object.
+ * Not idempotent (each run issues a token with a new expiry), but harmless to repeat: the old token expires on its own.
+ */
+export async function actuateMediaRestoreWriteCredential(
+  params: MediaRestoreWriteCredentialParams,
+  env: Env,
+): Promise<MediaRestoreWriteCredentialResult> {
+  const secret = configuredMediaSiteSecret(env);
+  if (secret === null) {
+    return refuseRestoreWrite(params.bucket, "media-api-not-configured", "the media API is not configured on this Worker (MEDIA_SITE_SECRET).");
+  }
+  const identity = await mediaStoreIdentity(env);
+  if ("error" in identity) {
+    return refuseRestoreWrite(params.bucket, "store-unreachable", identity.error);
+  }
+  const bucketApiPath = `/accounts/${encodeURIComponent(identity.accountId)}/r2/buckets/${encodeURIComponent(params.bucket)}`;
+  const reply = await cfJson("GET", bucketApiPath, identity.apiToken);
+  if ("error" in reply) {
+    return refuseRestoreWrite(params.bucket, "store-unreachable", reply.error);
+  }
+  if (reply.status === 404) {
+    return refuseRestoreWrite(
+      params.bucket,
+      "bucket-not-in-account",
+      `the bucket ${params.bucket} is not in this Worker's R2 account (${identity.accountId}): the Worker cannot write it.`,
+    );
+  }
+  if (reply.status !== 200 || !reply.envelope?.success) {
+    return refuseRestoreWrite(params.bucket, "store-unreachable", deniedOrFailed(`reading the bucket ${params.bucket}`, reply));
+  }
+
+  const issuedAtMs = Date.now();
+  const exp = Math.floor(issuedAtMs / 1000) + params.ttlSeconds;
+  const token = await mintMediaRestoreToken(secret, { bucket: params.bucket, mode: params.mode, exp });
+  return {
+    ok: true,
+    op: RESTORE_WRITE_OP,
+    bucket: params.bucket,
+    mode: params.mode,
+    token,
+    expiresAt: new Date(exp * 1000).toISOString(),
   };
 }

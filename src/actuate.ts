@@ -22,6 +22,7 @@
 // ever string-interpolated into a URL.
 
 import type { Env } from "./env.js";
+import type { ActuateContext } from "./ops.js";
 import type {
   DnsRecordUpsertParams,
   DnsRecordUpsertExpect,
@@ -138,6 +139,9 @@ import {
   buildCheckedXmlrpcRule,
   buildProbePathsRule,
   WAF_PROBE_PATHS_DESCRIPTION,
+  buildAgentLockRule,
+  WAF_AGENT_LOCK_DESCRIPTION,
+  workerZoneFromOrigin,
   classifyWafRuleDescription,
   edgeChunkClauseBudget,
   edgeChunkDescription,
@@ -203,6 +207,7 @@ import type {
   MediaBackupReadCredentialResult,
   MediaBulkCredentialResult,
   MediaRestoreResult,
+  MediaRestoreWriteCredentialResult,
   MediaSiteCredentialInstallResult,
   MediaSiteKeyRevokeResult,
   MediaTrashListResult,
@@ -1018,6 +1023,8 @@ export type ActuateResult =
   | MediaBackupDriveTokenResult
   // agency-orchestrator#133: a presigned GET of one site's newest Tier-2 full archive.
   | MediaBackupFullArchiveReadResult
+  // agency-orchestrator#242: a restore token for one media bucket and one mode.
+  | MediaRestoreWriteCredentialResult
   // agency-orchestrator#169: read the lock and lifecycle rules of one R2 bucket.
   | R2BucketRulesReadResult
   // agency-orchestrator#181 (hub#987): create the Tier-2 backup bucket and set its owned lock rule.
@@ -3461,6 +3468,16 @@ interface WafEdgeSyncWriteFailed {
 type WafEdgeSyncCustomOutcome = WafEdgeSyncApplied | WafEdgeSyncRefused | WafEdgeSyncWriteFailed;
 
 /**
+ * doubleyoup#926: the agent lock of a job that carries `baseline.agentLockHosts`. `ok: true` names the
+ * Worker zone the rule lets through. `worker-identity-unknown`: the Worker's origin is neither on
+ * workers.dev nor in the job's zone, so the value of `cf.worker.upstream_zone` for this Worker is not
+ * known; the lock was not written (an existing copy is left exactly as it is) and the rest of the sync ran.
+ */
+export type WafEdgeSyncAgentLockReport =
+  | { ok: true; workerZone: string }
+  | { ok: false; code: "worker-identity-unknown"; detail: string };
+
+/**
  * `rateLimit` is on every result of a run that reached the zone: the rate-limit part runs whatever
  * the custom part did (Amendment A10). It is absent only for notConfigured, busy and a failed zone
  * lookup, where nothing ran.
@@ -3469,11 +3486,14 @@ type WafEdgeSyncCustomOutcome = WafEdgeSyncApplied | WafEdgeSyncRefused | WafEdg
  * result of a run that resolved the zone: ok, a refusal of the custom part, writeFailed. app records it
  * as the zone's tag for its Cloudflare read tools. Like `rateLimit` it is absent for notConfigured, busy
  * and a failed zone lookup.
+ *
+ * `agentLock` (doubleyoup#926) is on every result of a run that resolved the zone, when the job carries
+ * `baseline.agentLockHosts`.
  */
 export type WafEdgeSyncResult =
-  | (WafEdgeSyncApplied & { rateLimit: WafEdgeSyncRateLimitReport; zoneId?: string })
-  | (WafEdgeSyncRefused & { rateLimit?: WafEdgeSyncRateLimitReport; zoneId?: string })
-  | (WafEdgeSyncWriteFailed & { rateLimit?: WafEdgeSyncRateLimitReport; zoneId?: string });
+  | (WafEdgeSyncApplied & { rateLimit: WafEdgeSyncRateLimitReport; zoneId?: string; agentLock?: WafEdgeSyncAgentLockReport })
+  | (WafEdgeSyncRefused & { rateLimit?: WafEdgeSyncRateLimitReport; zoneId?: string; agentLock?: WafEdgeSyncAgentLockReport })
+  | (WafEdgeSyncWriteFailed & { rateLimit?: WafEdgeSyncRateLimitReport; zoneId?: string; agentLock?: WafEdgeSyncAgentLockReport });
 
 function wafEdgeSyncRefusal(zone: string, code: WafEdgeSyncRefusalCode, detail: string): WafEdgeSyncRefused {
   return { ok: false, op: "waf-edge-sync", zone, code, detail };
@@ -3955,6 +3975,50 @@ function desiredAsnChallengeRule(
   return keptAsItIs;
 }
 
+/** A copy of a rule as the zone holds it, so the run plans it without writing it. */
+function ruleKeptAsItIs(description: string, existing: CloudflareRulesetRule): WafRule {
+  const keptAsItIs: WafRule = {
+    description,
+    expression: existing.expression ?? "",
+    action: existing.action as WafRule["action"],
+    enabled: existing.enabled ?? true,
+  };
+  if (existing.action_parameters !== undefined) {
+    keptAsItIs.action_parameters = existing.action_parameters as WafRule["action_parameters"];
+  }
+  return keptAsItIs;
+}
+
+/**
+ * The agent lock the run must leave (doubleyoup#926), or null when the zone holds none and gets none.
+ *   - key present, Worker zone known => the built rule (created when missing).
+ *   - key present, Worker zone unknown => an existing copy exactly as it is (no write: dropping a lock
+ *     that is in force would open the agent hosts), else nothing.
+ *   - key absent => an existing copy switched off in place, with its own expression (the job carries no
+ *     hosts to rebuild it from), else nothing. The rule is never deleted and never created switched off.
+ */
+function desiredAgentLockRule(
+  jobCarriesKey: boolean,
+  built: WafRule | null,
+  existing: CloudflareRulesetRule | undefined,
+): WafRule | null {
+  if (built !== null) {
+    return built;
+  }
+  if (existing === undefined) {
+    return null;
+  }
+  if (jobCarriesKey) {
+    return ruleKeptAsItIs(WAF_AGENT_LOCK_DESCRIPTION, existing);
+  }
+  return {
+    description: WAF_AGENT_LOCK_DESCRIPTION,
+    expression: existing.expression ?? "",
+    action: "block",
+    enabled: false,
+  };
+}
+
 /** The plans Cloudflare's custom-rule allowance treats as Free: Free itself, and any plan we do not know. */
 function planHasFreeAllowance(planLegacyId: string | null): boolean {
   return wafCustomRuleCapForPlan(planLegacyId) <= WAF_UNKNOWN_PLAN_RULE_CAP;
@@ -4002,6 +4066,7 @@ export async function actuateWafEdgeSync(
   params: WafEdgeSyncParams,
   env: Env,
   limits: EdgeSyncRunLimits = EDGE_SYNC_RUN_LIMITS,
+  context?: ActuateContext,
 ): Promise<WafEdgeSyncResult> {
   const zoneName = params.zone;
   const token = env.CF_DNS_API_TOKEN;
@@ -4025,7 +4090,7 @@ export async function actuateWafEdgeSync(
   }
   let result: WafEdgeSyncResult;
   try {
-    result = await syncEdgeZone(params, token, budget);
+    result = await syncEdgeZone(params, token, budget, context?.workerOrigin);
   } finally {
     if (budget.hadUnknownWrite) {
       // A write of this run got no answer, and Cloudflare may still apply it. Keep the lease until it
@@ -4060,7 +4125,12 @@ function rateLimitAndProbeExcludedHosts(baseline: WafEdgeSyncParams["baseline"])
 }
 
 /** The run, holding the zone's lease: the custom rules, then the rate-limit rules (which always run). */
-async function syncEdgeZone(params: WafEdgeSyncParams, token: string, budget: EdgeSyncRunBudget): Promise<WafEdgeSyncResult> {
+async function syncEdgeZone(
+  params: WafEdgeSyncParams,
+  token: string,
+  budget: EdgeSyncRunBudget,
+  workerOrigin: string | undefined,
+): Promise<WafEdgeSyncResult> {
   const zoneName = params.zone;
   const zonePermit = budget.beginCall();
   if (!zonePermit.ok) {
@@ -4071,6 +4141,23 @@ async function syncEdgeZone(params: WafEdgeSyncParams, token: string, budget: Ed
     return wafEdgeSyncRefusal(zoneName, "cloudflare", zone.error);
   }
   const zonePath = `${CF_API}/zones/${encodeURIComponent(zone.id)}`;
+
+  // doubleyoup#926: the Worker zone the agent lock lets through. Unknown => no lock write, reported, and
+  // the rest of the sync still runs.
+  let agentLock: WafEdgeSyncAgentLockReport | undefined;
+  let agentLockWorkerZone: string | null = null;
+  if (params.baseline.agentLockHosts !== undefined) {
+    agentLockWorkerZone = workerZoneFromOrigin(workerOrigin, zoneName);
+    if (agentLockWorkerZone === null) {
+      const detail =
+        `this Worker's origin (${workerOrigin ?? "unknown"}) is neither on workers.dev nor in zone ${zoneName}, so the ` +
+        `zone Cloudflare reports for its subrequests is unknown; "${WAF_AGENT_LOCK_DESCRIPTION}" was not written.`;
+      console.warn(`waf-edge-sync ${zoneName}: worker-identity-unknown: ${detail}`);
+      agentLock = { ok: false, code: "worker-identity-unknown", detail };
+    } else {
+      agentLock = { ok: true, workerZone: agentLockWorkerZone };
+    }
+  }
 
   // The custom part may not spend the rate-limit part's reserve, so the off switch can still run.
   budget.hold(EDGE_SYNC_RATE_LIMIT_RESERVE);
@@ -4084,6 +4171,7 @@ async function syncEdgeZone(params: WafEdgeSyncParams, token: string, budget: Ed
     zonePath,
     budget,
     wpAdminIpListSeen,
+    agentLockWorkerZone,
   );
   budget.releaseHold(EDGE_SYNC_RATE_LIMIT_RESERVE);
   let customOutcome = "The custom rules were applied.";
@@ -4117,7 +4205,10 @@ async function syncEdgeZone(params: WafEdgeSyncParams, token: string, budget: Ed
     budget,
     ipListReferenced: rateLimitIpListReferenced,
   });
-  return { ...custom, rateLimit, zoneId: zone.id };
+  if (agentLock === undefined) {
+    return { ...custom, rateLimit, zoneId: zone.id };
+  }
+  return { ...custom, rateLimit, zoneId: zone.id, agentLock };
 }
 
 /**
@@ -4147,6 +4238,7 @@ async function syncCustomRules(
   zonePath: string,
   budget: EdgeSyncRunBudget,
   wpAdminIpListSeen: WpAdminIpListSeen,
+  agentLockWorkerZone: string | null,
 ): Promise<WafEdgeSyncCustomOutcome> {
   const zoneName = params.zone;
 
@@ -4216,6 +4308,17 @@ async function syncCustomRules(
   // the zone holds a copy to disable; that is checked once the rules are read (still before any write).
   if (!builtProbePaths.ok && probePathsEnabled) {
     return wafEdgeSyncRefusal(zoneName, "invalid", builtProbePaths.reason);
+  }
+  // doubleyoup#926: the agent lock, built before any read like the other rules. Only with the key AND a
+  // known Worker zone; the validator guarantees platformCheckIps with the key.
+  let builtAgentLock: WafRule | null = null;
+  const agentLockHosts = params.baseline.agentLockHosts;
+  if (agentLockHosts !== undefined && agentLockWorkerZone !== null) {
+    const agentLockVerdict = buildAgentLockRule(agentLockHosts, params.platformCheckIps ?? [], agentLockWorkerZone);
+    if (!agentLockVerdict.ok) {
+      return wafEdgeSyncRefusal(zoneName, "invalid", agentLockVerdict.reason);
+    }
+    builtAgentLock = agentLockVerdict.rule;
   }
 
   // hub#737: queries and countriesNotIn become more clauses (or longer ones), so the chunk packing and
@@ -4394,6 +4497,16 @@ async function syncCustomRules(
     }
   }
   addChunkRules("block");
+  // doubleyoup#926: the agent lock, after the ban blocks and before the country block. A create or a
+  // changed enabled lock counts as an addition below, and the rule counts in the cap maths.
+  const agentLockRule = desiredAgentLockRule(
+    params.baseline.agentLockHosts !== undefined,
+    builtAgentLock,
+    existingBaseline.get(WAF_AGENT_LOCK_DESCRIPTION),
+  );
+  if (agentLockRule !== null) {
+    addBaselineRule(agentLockRule);
+  }
   addBaselineRule(builtBaseline.rules.countryBlock);
   addBaselineRule(builtBaseline.rules.wpAdminGeo);
   addBaselineRule(xmlrpcRule);
@@ -5541,6 +5654,48 @@ function wpCliFailure(detail: string): WpCliResult {
   return { ok: false, op: "wp-cli", detail };
 }
 
+// doubleyoup#926: the most of a 403 body read to tell the edge lock from the agent. A Cloudflare block
+// page is a few KiB; the agent's own JSON errors are tiny.
+const AGENT_EDGE_REFUSAL_BODY_MAX_BYTES = 64 * 1024;
+
+/**
+ * doubleyoup#926: the detail for an agent call that the `doubleyoup-agent-lock` edge rule refused, or
+ * null when the 403 came from the agent itself. The cell-agent answers its own errors as JSON, so a 403
+ * whose body is not JSON came from Cloudflare's edge. Because these callers send `Accept:
+ * application/json`, Cloudflare may also answer its block as a structured JSON error marked
+ * `cloudflare_error: true` (developers.cloudflare.com/fundamentals/reference/error-responses); that counts
+ * as the edge too. Reads a CLONE of the body, so the caller can still read or cancel the response. Writes
+ * one log line, with the agent label only.
+ */
+export async function agentEdgeLockRefusalDetail(response: Response, agentLabel: string): Promise<string | null> {
+  if (response.status !== 403) {
+    return null;
+  }
+  const read = await readBodyCapped(response.clone(), AGENT_EDGE_REFUSAL_BODY_MAX_BYTES);
+  let fromEdge = true;
+  if (read.ok) {
+    let parsed: unknown = null;
+    try {
+      parsed = JSON.parse(read.text);
+    } catch {
+      parsed = null;
+    }
+    const isJsonObject = typeof parsed === "object" && parsed !== null && !Array.isArray(parsed);
+    if (isJsonObject && (parsed as Record<string, unknown>).cloudflare_error !== true) {
+      fromEdge = false;
+    }
+  }
+  if (!fromEdge) {
+    return null;
+  }
+  console.warn(`agent call refused at the edge: ${agentLabel} answered HTTP 403 from Cloudflare, not from the cell-agent (doubleyoup-agent-lock).`);
+  return (
+    `the Cloudflare edge lock refused the call to ${agentLabel} (HTTP 403 with no cell-agent answer): the ` +
+    `"doubleyoup-agent-lock" WAF rule lets only the platform egress IPs and this agency's own Worker through. ` +
+    "Check the agentLock part of the zone's last waf-edge-sync result."
+  );
+}
+
 /**
  * The outcome of ONE cell-agent /exec call, as the cell ops see it: either the exec COMPLETED
  * (any exit code — interpreting it is the op's job) or the relay itself failed (unreachable,
@@ -5598,6 +5753,11 @@ async function execOnCellAgent(
     return { ok: false, detail: `cell-agent redirected unexpectedly (HTTP ${response.status}) — refusing to follow.` };
   }
 
+  const edgeRefusal = await agentEdgeLockRefusalDetail(response, "the cell-agent /exec");
+  if (edgeRefusal !== null) {
+    await response.body?.cancel().catch(() => {});
+    return { ok: false, detail: edgeRefusal };
+  }
   if (response.status === 401 || response.status === 403) {
     await response.body?.cancel().catch(() => {});
     return { ok: false, detail: "the cell-agent rejected CELL_AGENT_TOKEN (bearer auth failed)." };
@@ -5856,6 +6016,11 @@ export async function actuateProvisionSshKeys(
   if (response.status === 0 || (response.status >= 300 && response.status < 400)) {
     await response.body?.cancel().catch(() => {});
     return provisionSshKeysFailure(params.slug, `the gateway cell-agent redirected unexpectedly (HTTP ${response.status}) — refusing to follow.`);
+  }
+  const edgeRefusal = await agentEdgeLockRefusalDetail(response, "the gateway cell-agent /provision-ssh-keys");
+  if (edgeRefusal !== null) {
+    await response.body?.cancel().catch(() => {});
+    return provisionSshKeysFailure(params.slug, edgeRefusal);
   }
   if (response.status === 401 || response.status === 403) {
     await response.body?.cancel().catch(() => {});

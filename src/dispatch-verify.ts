@@ -183,6 +183,9 @@ export const DISPATCH_OPS = [
   // agency-orchestrator#133 (hub#892): a presigned GET of one site's newest Tier-2 full archive in the Worker's own
   // S3_BUCKET, for the backup runner's copy to the agency's Shared Drive.
   "media-backup-full-archive-read",
+  // agency-orchestrator#242 (hub#896): a short-lived restore token for one media bucket and one mode (add or replace),
+  // for the backup runner's media restore through /media/sign-put and /media/replace.
+  "media-restore-write-credential",
   // agency-orchestrator#169 (hub#986): read-only — the lock and lifecycle rules of one general R2 bucket in the
   // Worker's pinned account. Every Cloudflare call is a GET.
   "r2-bucket-rules-read",

@@ -911,6 +911,13 @@ export interface WafEdgeSyncBaseline {
    * anything new. Present only when non-empty.
    */
   siteCountryExceptions?: WafSiteCountryException[];
+  /**
+   * doubleyoup#926: 1..30 cell-agent hosts the `doubleyoup-agent-lock` rule closes to everyone but the
+   * platform egress IPs (`platformCheckIps`, which the job must then carry) and this agency's own Worker.
+   * Strictly ascending in code-unit order; each is also in agentHosts. Absent = the lock is off: an
+   * existing copy is disabled in place, and none is created.
+   */
+  agentLockHosts?: string[];
 }
 
 /** One ban-like entry of the `block` list. `hosts: []` = the whole zone except excludedHosts. */
@@ -1075,6 +1082,7 @@ export const WAF_EDGE_SYNC_BASELINE_KEYS: readonly string[] = [
   "rateLimitExemptHosts",
   "xmlrpcAllowHosts",
   "siteCountryExceptions",
+  "agentLockHosts",
 ];
 /**
  * Every block-list entry key (hub planning/57 §11.2: `countries`). `GET /health` advertises it as
@@ -2083,6 +2091,47 @@ function cleanWafXmlrpcAllowHosts(
   return { ok: true, hosts };
 }
 
+/**
+ * The optional `baseline.agentLockHosts` (doubleyoup#926). Absent => undefined. Present => 1..30
+ * lowercase hostnames, strictly ascending in code-unit order, each also in `agentHosts` (so each is in
+ * the zone too). Lowercase only: the rule compares `lower(http.host)`, so an upper-case entry would
+ * never match and would leave its host open. Returns a FRESH array.
+ */
+function cleanWafAgentLockHosts(
+  value: unknown,
+  agentHosts: readonly string[],
+): { ok: true; hosts: string[] | undefined } | { ok: false; reason: string } {
+  if (value === undefined) {
+    return { ok: true, hosts: undefined };
+  }
+  // An empty list is refused, not read as "off": app leaves the key out when the lock is off.
+  if (!Array.isArray(value) || value.length === 0 || value.length > WAF_AGENT_HOSTS_MAX) {
+    return {
+      ok: false,
+      reason: `baseline.agentLockHosts, when present, must be an array of 1-${WAF_AGENT_HOSTS_MAX} lowercase hostnames (leave the key out for no lock)`,
+    };
+  }
+  const hosts: string[] = [];
+  for (let index = 0; index < value.length; index += 1) {
+    const entry: unknown = value[index];
+    if (typeof entry !== "string" || entry.length > DNS_NAME_MAX_LENGTH || !DNS_ZONE_RE.test(entry)) {
+      return { ok: false, reason: `baseline.agentLockHosts[${index}] must be a lowercase hostname` };
+    }
+    if (!agentHosts.includes(entry)) {
+      return { ok: false, reason: `baseline.agentLockHosts[${index}] "${entry}" must also be in baseline.agentHosts` };
+    }
+    const previous = hosts[hosts.length - 1];
+    if (previous !== undefined && previous >= entry) {
+      return {
+        ok: false,
+        reason: `baseline.agentLockHosts must be strictly ascending in code-unit order, with no duplicate (at baseline.agentLockHosts[${index}])`,
+      };
+    }
+    hosts.push(entry);
+  }
+  return { ok: true, hosts };
+}
+
 const WAF_SITE_COUNTRY_EXCEPTIONS_MAX = 40;
 const WAF_SITE_COUNTRY_EXCEPTION_COUNTRIES_MAX = 5;
 const WAF_SITE_COUNTRY_EXCEPTION_KEYS: readonly string[] = ["host", "rule", "countries"];
@@ -2316,6 +2365,10 @@ export function validateWafEdgeSyncParams(raw: unknown): ParamsVerdict<WafEdgeSy
   if (!siteCountryExceptions.ok) {
     return siteCountryExceptions;
   }
+  const agentLock = cleanWafAgentLockHosts(baseline.agentLockHosts, agents.hosts);
+  if (!agentLock.ok) {
+    return agentLock;
+  }
 
   const blockList = validateWafEdgeSyncList(block, "block", excluded.hosts);
   if (!blockList.ok) {
@@ -2348,6 +2401,14 @@ export function validateWafEdgeSyncParams(raw: unknown): ParamsVerdict<WafEdgeSy
   const platformCheckIpsVerdict = cleanPlatformCheckIps(platformCheckIps);
   if (!platformCheckIpsVerdict.ok) {
     return platformCheckIpsVerdict;
+  }
+  // doubleyoup#926: the lock lets only the platform egress IPs and this Worker through. Without the IPs
+  // the platform's own orchestrator would be locked out of every agent host, so the job is refused.
+  if (agentLock.hosts !== undefined && platformCheckIpsVerdict.ips === undefined) {
+    return {
+      ok: false,
+      reason: "baseline.agentLockHosts needs platformCheckIps (the platform egress IPs the agent lock lets through)",
+    };
   }
   const listsVerdict = cleanEdgeLists(lists);
   if (!listsVerdict.ok) {
@@ -2418,6 +2479,10 @@ export function validateWafEdgeSyncParams(raw: unknown): ParamsVerdict<WafEdgeSy
   // Only a present list rides along, so a job without the key validates as before (hub planning/57 §9.3).
   if (siteCountryExceptions.exceptions !== undefined) {
     cleanBaseline.siteCountryExceptions = siteCountryExceptions.exceptions;
+  }
+  // Only a present list rides along, so a job without the key validates as before (doubleyoup#926).
+  if (agentLock.hosts !== undefined) {
+    cleanBaseline.agentLockHosts = agentLock.hosts;
   }
   const cleanParams: WafEdgeSyncParams = {
     zone,

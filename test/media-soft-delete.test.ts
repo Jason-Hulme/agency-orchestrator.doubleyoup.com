@@ -38,6 +38,7 @@ import {
   validateMediaBucketProtectParams,
   validateMediaBulkCredentialParams,
   validateMediaRestoreParams,
+  validateMediaRestoreWriteCredentialParams,
   validateMediaSiteCredentialInstallParams,
   validateMediaSiteKeyRevokeParams,
   validateMediaTrashListParams,
@@ -45,9 +46,11 @@ import {
 import {
   MEDIA_KEY_LEASE_TTL_MS,
   MEDIA_PRESIGN_TTL_SECONDS,
+  MEDIA_RESTORE_RATE_LIMIT_PER_MINUTE,
   MEDIA_SITE_RATE_LIMIT_PER_MINUTE,
   MEDIA_UNKNOWN_DELETE_QUARANTINE_MS,
   mediaSiteCredential,
+  mintMediaRestoreToken,
   verifyMediaSiteCredential,
 } from "../src/media-site-api.js";
 import { resetMediaStoreIdentityCache } from "../src/media-store.js";
@@ -60,6 +63,7 @@ import {
   actuateMediaBucketProtect,
   actuateMediaBulkCredential,
   actuateMediaRestore,
+  actuateMediaRestoreWriteCredential,
   actuateMediaSiteCredentialInstall,
   actuateMediaSiteKeyRevoke,
   readMediaTrashList,
@@ -68,7 +72,7 @@ import { presignS3Put } from "../src/sigv4.js";
 
 const mediaParamsSource: string = rawMediaParamsSource as string;
 // The app's copy of src/dispatch-params-media.ts pins the SAME value. Change both twins and both pins together.
-const MEDIA_PARAMS_SHA256 = "62427a399756335b67fc4d8f68b066ef46c6fb67996010d9308aa2dbc7a93c39";
+const MEDIA_PARAMS_SHA256 = "42b4e3bf9b13b0ab7831dba14b4777dd3ae416252b170e9213c1a1949f11a852";
 
 const ACCOUNT_ID = "043e3bdaf4a6849a2d745269084c0e5f";
 const R2_TOKEN = "r2-provision-token-must-not-be-echoed";
@@ -135,6 +139,8 @@ class FakeCloud {
     status: 200,
     body: { success: true, result: { accessKeyId: "tmp-akid", secretAccessKey: "tmp-secret", sessionToken: "tmp-session" } },
   };
+  /** agency-orchestrator#242: the buckets that exist in the Worker's account (GET /r2/buckets/<name>). */
+  accountBuckets = new Set<string>([BUCKET, OTHER_BUCKET]);
   failNextDelete = false;
   /**
    * The next DELETE "times out": the Worker gets a network error, but R2 has the request and applies it later, when
@@ -249,6 +255,15 @@ class FakeCloud {
         this.lockRules = rules;
       }
       return this.cfJson({ success: true, result: {} });
+    }
+    // agency-orchestrator#242: GET of one bucket on the Cloudflare API (does it exist in this account?).
+    const bucketRead = /^https:\/\/api\.cloudflare\.com\/client\/v4\/accounts\/[0-9a-f]{32}\/r2\/buckets\/([^/]+)$/.exec(url);
+    if (method === "GET" && bucketRead !== null) {
+      const name = decodeURIComponent(bucketRead[1] as string);
+      if (this.accountBuckets.has(name)) {
+        return this.cfJson({ success: true, result: { name } });
+      }
+      return this.cfJson({ success: false, errors: [{ code: 10006, message: "The specified bucket does not exist." }] }, 404);
     }
     if (url === `${CF}/accounts/${ACCOUNT_ID}/r2/temp-access-credentials`) {
       return this.cfJson(this.tempCredentialReply.body, this.tempCredentialReply.status);
@@ -484,7 +499,7 @@ afterEach(() => {
 // ── registry + twin ────────────────────────────────────────────────────────────────────────────────────
 
 describe("hub#222 registry and twin", () => {
-  it("all nine ops are allowlisted and registered", () => {
+  it("all ten ops are allowlisted and registered", () => {
     const ops = [
       "media-bucket-protect",
       "media-site-credential-install",
@@ -495,6 +510,7 @@ describe("hub#222 registry and twin", () => {
       "media-backup-read-credential",
       "media-backup-drive-token",
       "media-backup-full-archive-read",
+      "media-restore-write-credential",
     ] as const;
     for (const op of ops) {
       expect(DISPATCH_OPS).toContain(op);
@@ -2378,5 +2394,295 @@ describe("agency-orchestrator#133 media-backup-full-archive-read", () => {
     expect(DISPATCH_OP_REGISTRY["media-backup-full-archive-read"].validateParams({ slug: "acme", ttlSeconds: 600, bucket: "x" }).ok).toBe(
       false,
     );
+  });
+});
+
+// ── agency-orchestrator#242: media-restore-write-credential and the restore token ─────────────────────
+
+describe("agency-orchestrator#242 media-restore-write-credential params", () => {
+  it("takes exactly { bucket, mode, ttlSeconds }, mode add or replace, ttl 60..3600", () => {
+    const params = { bucket: BUCKET, mode: "add", ttlSeconds: 600 };
+    expect(validateMediaRestoreWriteCredentialParams(params)).toEqual({ ok: true, params });
+    expect(validateMediaRestoreWriteCredentialParams({ ...params, mode: "replace" }).ok).toBe(true);
+    expect(validateMediaRestoreWriteCredentialParams({ ...params, ttlSeconds: 60 }).ok).toBe(true);
+    expect(validateMediaRestoreWriteCredentialParams({ ...params, ttlSeconds: 3600 }).ok).toBe(true);
+  });
+
+  it("refuses an extra field, a bad mode, a bad bucket and a ttl out of bounds", () => {
+    const params = { bucket: BUCKET, mode: "add", ttlSeconds: 600 };
+    const refused: unknown[] = [
+      { ...params, prefix: "acme/" },
+      { ...params, permission: "object-read-write" },
+      { ...params, mode: "delete" },
+      { ...params, mode: "ADD" },
+      { bucket: BUCKET, ttlSeconds: 600 },
+      { ...params, ttlSeconds: 59 },
+      { ...params, ttlSeconds: 3601 },
+      { ...params, ttlSeconds: 600.5 },
+      { ...params, ttlSeconds: "600" },
+      { mode: "add", ttlSeconds: 600 },
+      { ...params, bucket: "some-other-bucket" },
+      { ...params, bucket: "doubleyoup-media-trash" },
+      null,
+      [],
+    ];
+    for (const raw of refused) {
+      expect(validateMediaRestoreWriteCredentialParams(raw).ok, JSON.stringify(raw)).toBe(false);
+    }
+    const extra = validateMediaRestoreWriteCredentialParams({ ...params, prefix: "acme/" });
+    expect(extra).toEqual({ ok: false, reason: 'media-restore-write-credential does not take "prefix"' });
+  });
+});
+
+describe("agency-orchestrator#242 media-restore-write-credential op", () => {
+  it("issues a token for the bucket and the mode, expiring after ttlSeconds, and logs nothing", async () => {
+    const fake = new FakeCloud().install();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const log = vi.spyOn(console, "log").mockImplementation(() => undefined);
+    const result = await actuateMediaRestoreWriteCredential({ bucket: BUCKET, mode: "replace", ttlSeconds: 900 }, env());
+    expect(result).toMatchObject({ ok: true, op: "media-restore-write-credential", bucket: BUCKET, mode: "replace" });
+    if (!result.ok) {
+      throw new Error("expected a token");
+    }
+    expect(result.expiresAt).toBe(new Date(NOW + 900_000).toISOString());
+    expect(result.token).toMatch(/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/);
+    expect(Object.keys(result).sort()).toEqual(["bucket", "expiresAt", "mode", "ok", "op", "token"]);
+    await expectNoSecrets(result);
+    // No R2 write and no temporary R2 credential: the token is the only thing it hands out.
+    expect(fake.writes()).toEqual([]);
+    expect(fake.calls.some((call) => call.url.includes("temp-access-credentials"))).toBe(false);
+    expect(warn).not.toHaveBeenCalled();
+    expect(log).not.toHaveBeenCalled();
+  });
+
+  it("refuses a bucket that is not in the Worker's R2 account, with a reason and one log line", async () => {
+    const fake = new FakeCloud().install();
+    fake.accountBuckets.delete(OTHER_BUCKET);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const result = await actuateMediaRestoreWriteCredential({ bucket: OTHER_BUCKET, mode: "add", ttlSeconds: 600 }, env());
+    expect(result).toMatchObject({ ok: false, op: "media-restore-write-credential", bucket: OTHER_BUCKET, reason: "bucket-not-in-account" });
+    expect(JSON.stringify(result)).not.toContain('"token"');
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(String(warn.mock.calls[0]?.[0])).toContain("bucket-not-in-account");
+    await expectNoSecrets(result);
+  });
+
+  it("refuses when the Worker's R2 identity cannot be reached (mediaStoreIdentity), with one log line", async () => {
+    new FakeCloud().install();
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const noToken = await actuateMediaRestoreWriteCredential({ bucket: BUCKET, mode: "add", ttlSeconds: 600 }, env({ R2_PROVISION_API_TOKEN: undefined }));
+    expect(noToken).toMatchObject({ ok: false, reason: "store-unreachable" });
+    // A pinned account the token does not belong to: Cloudflare refuses to verify the token there.
+    const wrongAccount = await actuateMediaRestoreWriteCredential(
+      { bucket: BUCKET, mode: "add", ttlSeconds: 600 },
+      env({ R2_EXPECTED_ACCOUNT_ID: "0".repeat(32) }),
+    );
+    expect(wrongAccount).toMatchObject({ ok: false, reason: "store-unreachable" });
+    expect(warn).toHaveBeenCalledTimes(2);
+  });
+
+  it("refuses when MEDIA_SITE_SECRET is not configured", async () => {
+    new FakeCloud().install();
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const result = await actuateMediaRestoreWriteCredential({ bucket: BUCKET, mode: "add", ttlSeconds: 600 }, env({ MEDIA_SITE_SECRET: "short" }));
+    expect(result).toMatchObject({ ok: false, reason: "media-api-not-configured" });
+  });
+});
+
+async function restoreToken(mode: "add" | "replace", bucket = BUCKET, ttlSeconds = 600): Promise<string> {
+  const result = await actuateMediaRestoreWriteCredential({ bucket, mode, ttlSeconds }, env());
+  if (!result.ok) {
+    throw new Error(`no restore token: ${result.detail}`);
+  }
+  return result.token;
+}
+
+function uploadBody(key: string): Record<string, unknown> {
+  return { bucket: BUCKET, key, contentType: "image/jpeg", contentLength: 3 };
+}
+
+function base64UrlOf(text: string): string {
+  return btoa(text).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+describe("agency-orchestrator#242 the restore token on /media/*", () => {
+  it("an add token can sign-put, but cannot replace, delete, rename or list", async () => {
+    const fake = new FakeCloud().install();
+    fake.put("acme/a.jpg", "old");
+    const token = await restoreToken("add");
+    const workerEnv = env();
+
+    const signPut = await siteRequest("sign-put", uploadBody("acme/new.jpg"), token, workerEnv);
+    expect(signPut.status).toBe(200);
+    const signed = (await signPut.json()) as { upload: { headers: Record<string, string> } };
+    expect(signed.upload.headers["if-none-match"]).toBe("*");
+
+    const refusedRequests: Array<[string, unknown]> = [
+      ["replace", uploadBody("acme/a.jpg")],
+      ["delete", { bucket: BUCKET, key: "acme/a.jpg" }],
+      ["rename", { bucket: BUCKET, from: "acme/a.jpg", to: "acme/b.jpg" }],
+      ["list", { bucket: BUCKET, prefix: "acme/" }],
+    ];
+    for (const [action, body] of refusedRequests) {
+      const response = await siteRequest(action, body, token, workerEnv);
+      expect(response.status, action).toBe(403);
+    }
+    expect(fake.writes()).toEqual([]);
+    expect(fake.objects.get("acme/a.jpg")?.body).toBe("old");
+  });
+
+  it("a replace token can replace (the old bytes go to trash first) and can sign-put", async () => {
+    const fake = new FakeCloud().install();
+    fake.put("acme/a.jpg", "old");
+    const token = await restoreToken("replace");
+    const workerEnv = env();
+
+    const replaced = await siteRequest("replace", uploadBody("acme/a.jpg"), token, workerEnv);
+    expect(replaced.status).toBe(200);
+    const body = (await replaced.json()) as { previous: string; trashKey: string; upload: { headers: Record<string, string> } };
+    expect(body.previous).toBe("trashed");
+    expect(body.trashKey).toBe("trash/2026-11-04/acme/a.jpg");
+    expect(body.upload.headers["if-none-match"]).toBe("*");
+    expect(fake.writes()).toEqual(["PUT trash/2026-11-04/acme/a.jpg <- acme/a.jpg", "DELETE acme/a.jpg"]);
+    expect(fake.objects.get("trash/2026-11-04/acme/a.jpg")?.body).toBe("old");
+
+    const signPut = await siteRequest("sign-put", uploadBody("acme/new.jpg"), token, workerEnv);
+    expect(signPut.status).toBe(200);
+  });
+
+  it("a replace token cannot delete, rename or list", async () => {
+    const fake = new FakeCloud().install();
+    fake.put("acme/a.jpg", "old");
+    const token = await restoreToken("replace");
+    const workerEnv = env();
+    const refusedRequests: Array<[string, unknown]> = [
+      ["delete", { bucket: BUCKET, key: "acme/a.jpg" }],
+      ["rename", { bucket: BUCKET, from: "acme/a.jpg", to: "acme/b.jpg" }],
+      ["list", { bucket: BUCKET, prefix: "acme/" }],
+    ];
+    for (const [action, body] of refusedRequests) {
+      const response = await siteRequest(action, body, token, workerEnv);
+      expect(response.status, action).toBe(403);
+    }
+    expect(fake.s3Calls()).toEqual([]);
+  });
+
+  it("a token for bucket A is refused on bucket B", async () => {
+    const fake = new FakeCloud().install();
+    const otherToken = await restoreToken("replace", OTHER_BUCKET);
+    const response = await siteRequest("sign-put", uploadBody("acme/new.jpg"), otherToken, env());
+    expect(response.status).toBe(401);
+    expect(fake.s3Calls()).toEqual([]);
+  });
+
+  it("an expired token is refused", async () => {
+    const fake = new FakeCloud().install();
+    const token = await restoreToken("add", BUCKET, 60);
+    const workerEnv = env();
+    vi.setSystemTime(NOW + 59_000);
+    expect((await siteRequest("sign-put", uploadBody("acme/new.jpg"), token, workerEnv)).status).toBe(200);
+    vi.setSystemTime(NOW + 60_000);
+    const expired = await siteRequest("sign-put", uploadBody("acme/new.jpg"), token, workerEnv);
+    expect(expired.status).toBe(401);
+    expect(((await expired.json()) as { error: string }).error).toMatch(/expired/);
+    expect(fake.writes()).toEqual([]);
+  });
+
+  it("a tampered or forged token is refused", async () => {
+    new FakeCloud().install();
+    const workerEnv = env();
+    const addToken = await restoreToken("add");
+    const [payload, mac] = addToken.split(".") as [string, string];
+
+    // The same MAC on a payload that asks for replace mode, another bucket or a later expiry.
+    const exp = Math.floor(NOW / 1000) + 600;
+    const asReplace = `${base64UrlOf(JSON.stringify({ bucket: BUCKET, mode: "replace", exp }))}.${mac}`;
+    const later = `${base64UrlOf(JSON.stringify({ bucket: BUCKET, mode: "add", exp: exp + 86400 }))}.${mac}`;
+    // A flipped MAC character.
+    const lastCharacter = mac.slice(-1);
+    let flipped = "A";
+    if (lastCharacter === "A") {
+      flipped = "B";
+    }
+    const badMac = `${payload}.${mac.slice(0, -1)}${flipped}`;
+    // A token minted under another secret.
+    const otherSecret = await mintMediaRestoreToken("another-secret-that-is-long-enough-0123456789", { bucket: BUCKET, mode: "replace", exp });
+    // The site-credential key (HMAC with MEDIA_SITE_SECRET itself) must not stand in for the restore-token key.
+    const siteKey = await crypto.subtle.importKey("raw", new TextEncoder().encode(SITE_SECRET), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+    const replacePayload = base64UrlOf(JSON.stringify({ bucket: BUCKET, mode: "replace", exp }));
+    const siteMac = new Uint8Array(await crypto.subtle.sign("HMAC", siteKey, new TextEncoder().encode(replacePayload)));
+    let siteMacBinary = "";
+    for (const byte of siteMac) {
+      siteMacBinary += String.fromCharCode(byte);
+    }
+    const siteKeyForgery = `${replacePayload}.${base64UrlOf(siteMacBinary)}`;
+
+    for (const forged of [asReplace, later, badMac, otherSecret, siteKeyForgery, `${payload}.`, `.${mac}`, `${addToken}.x`, "a.b"]) {
+      const response = await siteRequest("replace", uploadBody("acme/a.jpg"), forged, workerEnv);
+      expect(response.status, forged).toBe(401);
+    }
+    const tamperedPut = await siteRequest("sign-put", uploadBody("acme/new.jpg"), later, workerEnv);
+    expect(tamperedPut.status).toBe(401);
+  });
+
+  it("a restore token never passes as a site credential, and a site credential is not a restore token", async () => {
+    new FakeCloud().install();
+    const token = await restoreToken("replace");
+    const siteCredential = await mediaSiteCredential(SITE_SECRET, BUCKET);
+    expect(await verifyMediaSiteCredential(SITE_SECRET, BUCKET, token)).toBe(false);
+    expect(token).not.toContain(siteCredential);
+  });
+
+  it("a site credential is still accepted exactly as before, on every route, counted on the site counter", async () => {
+    const fake = new FakeCloud().install();
+    fake.put("acme/a.jpg", "old");
+    fake.put("acme/b.jpg", "bee");
+    const nonce = fakeNonceStore();
+    const workerEnv = env({ NONCE_STORE: nonce.namespace as Env["NONCE_STORE"] });
+    const credential = await mediaSiteCredential(SITE_SECRET, BUCKET);
+    expect((await siteRequest("sign-put", uploadBody("acme/new.jpg"), credential, workerEnv)).status).toBe(200);
+    expect((await siteRequest("replace", uploadBody("acme/a.jpg"), credential, workerEnv)).status).toBe(200);
+    expect((await siteRequest("delete", { bucket: BUCKET, key: "acme/b.jpg" }, credential, workerEnv)).status).toBe(200);
+    expect((await siteRequest("list", { bucket: BUCKET, prefix: "acme/" }, credential, workerEnv)).status).toBe(200);
+    expect(nonce.instances.get(`media-rate:${BUCKET}`)?.counts.get(BUCKET)).toBe(4);
+    expect(nonce.instances.has(`media-restore-rate:${BUCKET}`)).toBe(false);
+  });
+
+  it("the restore counter is separate from the site counter", async () => {
+    new FakeCloud().install();
+    const nonce = fakeNonceStore();
+    const workerEnv = env({ NONCE_STORE: nonce.namespace as Env["NONCE_STORE"] });
+    const credential = await mediaSiteCredential(SITE_SECRET, BUCKET);
+    const token = await restoreToken("add");
+
+    // The live site has used its whole minute: the restore still runs, on its own counter.
+    const siteStore = new FakeRateStore();
+    siteStore.counts.set(BUCKET, MEDIA_SITE_RATE_LIMIT_PER_MINUTE);
+    nonce.instances.set(`media-rate:${BUCKET}`, siteStore);
+    expect((await siteRequest("sign-put", uploadBody("acme/site.jpg"), credential, workerEnv)).status).toBe(429);
+    expect((await siteRequest("sign-put", uploadBody("acme/restored.jpg"), token, workerEnv)).status).toBe(200);
+    expect(nonce.instances.get(`media-restore-rate:${BUCKET}`)?.counts.get(BUCKET)).toBe(1);
+    expect(siteStore.counts.get(BUCKET)).toBe(MEDIA_SITE_RATE_LIMIT_PER_MINUTE);
+
+    // The restore has used its whole minute: the live site's own budget is untouched by it.
+    siteStore.counts.set(BUCKET, 0);
+    const restoreStore = nonce.instances.get(`media-restore-rate:${BUCKET}`) as FakeRateStore;
+    restoreStore.counts.set(BUCKET, MEDIA_RESTORE_RATE_LIMIT_PER_MINUTE);
+    const limited = await siteRequest("sign-put", uploadBody("acme/restored-2.jpg"), token, workerEnv);
+    expect(limited.status).toBe(429);
+    expect(limited.headers.get("retry-after")).toBe("12");
+    expect((await siteRequest("sign-put", uploadBody("acme/site.jpg"), credential, workerEnv)).status).toBe(200);
+    expect(siteStore.counts.get(BUCKET)).toBe(1);
+  });
+
+  it("a refused token is not counted, so a wrong token cannot use up the restore budget", async () => {
+    new FakeCloud().install();
+    const nonce = fakeNonceStore();
+    const workerEnv = env({ NONCE_STORE: nonce.namespace as Env["NONCE_STORE"] });
+    const otherToken = await restoreToken("add", OTHER_BUCKET);
+    expect((await siteRequest("sign-put", uploadBody("acme/a.jpg"), otherToken, workerEnv)).status).toBe(401);
+    const addToken = await restoreToken("add");
+    expect((await siteRequest("delete", { bucket: BUCKET, key: "acme/a.jpg" }, addToken, workerEnv)).status).toBe(403);
+    expect(nonce.instances.has(`media-restore-rate:${BUCKET}`)).toBe(false);
   });
 });

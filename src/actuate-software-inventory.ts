@@ -31,7 +31,7 @@
 // pattern) and HTTP status codes do.
 
 import type { Env } from "./env.js";
-import { isTimeoutError, readBodyCapped } from "./actuate.js";
+import { agentEdgeLockRefusalDetail, isTimeoutError, readBodyCapped } from "./actuate.js";
 import type { SoftwareInventoryGetParams } from "./dispatch-params-software-inventory.js";
 
 /** infra#135 agent.php SOFTWARE_INVENTORY_BODY_MAX: the agent and the relay never answer more. */
@@ -302,6 +302,16 @@ export async function actuateSoftwareInventoryGet(params: SoftwareInventoryGetPa
     return failure("redirect-refused", `the agent answered a redirect (HTTP ${response.status}); it was not followed.`, { httpStatus: response.status });
   }
   if (!response.ok) {
+    // doubleyoup#926: a 403 that is not the agent's own JSON is the edge lock, not the agent.
+    const edgeRefusal = await agentEdgeLockRefusalDetail(response, "the inventory agent");
+    if (edgeRefusal !== null) {
+      await response.body?.cancel().catch(() => {});
+      let refusedReason: SoftwareInventoryFailureReason = "agent-refused";
+      if (request.route === "relay") {
+        refusedReason = "relay-refused";
+      }
+      return failure(refusedReason, edgeRefusal, { httpStatus: response.status });
+    }
     // The agent checks its bearer before any route (agent.php answers 401 unauthorized), so a 401 means
     // the bearer this Worker holds for that host is wrong or stale, not that the node failed. Say so,
     // so the agency knows which SOFTWARE_INVENTORY_CREDENTIALS entry to fix. The value is never named.

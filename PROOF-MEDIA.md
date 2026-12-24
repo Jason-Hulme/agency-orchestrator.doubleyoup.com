@@ -111,3 +111,31 @@ passed.
 read -rs R2_PROVISION_API_TOKEN && export R2_PROVISION_API_TOKEN
 npm run proof:media-backup-read -- doubleyoup-media-proof67
 ```
+
+## Restore write credential (agency-orchestrator#242)
+
+`npm run proof:media-restore-write-credential` proves, against ONE scratch R2
+bucket, what a `media-restore-write-credential` restore token can and cannot
+do. It runs the Worker's own op and `/media/*` handler in Node with the
+agency's `R2_PROVISION_API_TOKEN`. `MEDIA_SITE_SECRET` is a random value made
+for the run, and the per-bucket counter and key lease use an in-memory
+stand-in for the Durable Object. Use a scratch bucket that never ran
+`media-bucket-protect`, for example `doubleyoup-media-proof242`.
+
+| Step | Proves |
+| --- | --- |
+| m1-m2 | The op issues an `add` and a `replace` token for the bucket |
+| m3 | A bucket that is not in the account is refused (`bucket-not-in-account`) |
+| a1-a2 | An add token gets a create-once PUT: R2 takes it for a new key and answers 412 for an existing key |
+| a3-a4 | An add token is refused (403) on `/media/replace`, `/media/delete`, `/media/rename` and `/media/list`; the existing object is unchanged |
+| x1-x4 | A token of another bucket, an expired token and an add token edited to replace mode are refused (401); nothing changed |
+| r1-r3 | A replace token moves the existing object to `trash/`, then its PUT writes the new bytes |
+| r4 | A replace token is refused (403) on `/media/delete`, `/media/rename` and `/media/list` |
+
+At the end the script deletes its objects with the admin token. It never prints
+a token or a presigned URL. Exit code 0 means every check passed.
+
+```sh
+read -rs R2_PROVISION_API_TOKEN && export R2_PROVISION_API_TOKEN
+npm run proof:media-restore-write-credential -- doubleyoup-media-proof242
+```
