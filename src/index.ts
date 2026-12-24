@@ -38,11 +38,13 @@
 //                     and its bucket), not with a Direction-B signature. Delete, rename and
 //                     overwrite move the old object to trash/ first; new objects are created
 //                     once through a presigned PUT. /media/list (hub#588) only reads one page of
-//                     the site's own live keys, never trash/.
+//                     the site's own live keys, never trash/. agency-orchestrator#242: a restore token
+//                     (media-restore-write-credential) opens /media/sign-put, and /media/replace in
+//                     replace mode, of its own bucket only, with its own rate counter.
 //   POST /media/backup-actuate
 //                   — agency-orchestrator#122: the cell backup runner redeems the app's signed
-//                     media-backup-read-credential, media-backup-drive-token and
-//                     media-backup-full-archive-read jobs. Same ed25519
+//                     media-backup-read-credential, media-backup-drive-token,
+//                     media-backup-full-archive-read and media-restore-write-credential jobs. Same ed25519
 //                     check and single-use nonce as /actuate; every other op is refused (403). It is
 //                     under /media/ so the cell's own egress IPs reach it; /actuate stays platform-only.
 //   GET  /enroll-host — hub#476: the manual enrol command for a self-hosted server Cloudflare cannot
@@ -58,7 +60,7 @@
 // (platform → Worker) surface: it is NOT open — every request must carry a valid
 // ed25519 signature over the canonical job, verified with the agency's own public key
 // (DY_SIGNING_PUBLIC_KEY). An unverified request actuates NOTHING. /media/* is not open
-// either: each request carries the site's own credential, which opens that site's bucket only.
+// either: each request carries the site's own credential or a restore token, which opens that site's bucket only.
 
 import { WorkerEntrypoint } from "cloudflare:workers";
 import type { Env } from "./env.js";
@@ -326,6 +328,8 @@ const MEDIA_BACKUP_ACTUATE_OPS: readonly DispatchOp[] = [
   "media-backup-drive-token",
   // agency-orchestrator#133 (hub#892): the newest Tier-2 full archive of one site, copied next to its media.
   "media-backup-full-archive-read",
+  // agency-orchestrator#242 (hub#896): the restore token for the runner's media restore into one site bucket.
+  "media-restore-write-credential",
 ];
 // Every job carries small params (a bucket and two prefixes, a slug and a TTL, or nothing), so the body cap is small too.
 const MEDIA_BACKUP_ACTUATE_BODY_MAX_BYTES = 16 * 1024;

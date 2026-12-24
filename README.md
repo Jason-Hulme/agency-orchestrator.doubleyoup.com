@@ -194,8 +194,8 @@ npm run deploy
 | `GET /whoami` | needs proof. Exercise Direction-A end-to-end; returns `{ok, accountId}` |
 | `POST /complete` | needs proof. If all green, call our app's onboarding-complete route; returns `{ok, validation, callback}`. Refuses with 409 while `ALLOWED_ADMIN_IPS` is empty |
 | `POST /actuate` | runs one signed Direction-B job (ed25519 signature and a single-use nonce). Only the platform calls it |
-| `POST /media/sign-put`, `/media/replace`, `/media/delete`, `/media/rename`, `/media/list` | hub#222: the site-facing media API. Only a site's mu-plugin calls it, with its own credential (see [Media soft delete](#media-soft-delete)) |
-| `POST /media/backup-actuate` | agency-orchestrator#122: the cell's backup runner redeems a signed `media-backup-read-credential`, `media-backup-drive-token` or `media-backup-full-archive-read` job (see [Backup runner route](#backup-runner-route)) |
+| `POST /media/sign-put`, `/media/replace`, `/media/delete`, `/media/rename`, `/media/list` | hub#222: the site-facing media API. A site's mu-plugin calls it with its own credential; the backup runner calls `/media/sign-put` and `/media/replace` with a restore token (see [Media soft delete](#media-soft-delete) and [Restore write credential](#restore-write-credential-media-restore-write-credential)) |
+| `POST /media/backup-actuate` | agency-orchestrator#122: the cell's backup runner redeems a signed `media-backup-read-credential`, `media-backup-drive-token`, `media-backup-full-archive-read` or `media-restore-write-credential` job (see [Backup runner route](#backup-runner-route)) |
 | `POST /mcp` | agency-orchestrator#203: the relay of site-scoped session MCP calls (see [Session MCP relay](#session-mcp-relay)) |
 
 > `POST /complete` re-validates and calls our app's `onboarding-complete` route
@@ -441,13 +441,14 @@ runner on it asks the app for a signed job and sends it to
   `/media/*` row of the IP lock). The runner calls from the cell's own egress
   IP, so that IP must be in the cell list (`ip-lock-cell-ips-set`).
 - **What it runs:** only `media-backup-read-credential`,
-  `media-backup-drive-token` and `media-backup-full-archive-read`. The job must carry a valid app signature, a fresh
+  `media-backup-drive-token`, `media-backup-full-archive-read` and
+  `media-restore-write-credential`. The job must carry a valid app signature, a fresh
   timestamp and an unused nonce, exactly as on `/actuate`. An unsigned or
   wrongly signed job gets `401`; any other op gets `403`, and nothing runs.
 - **Why `/actuate` stays platform-only:** `/actuate` runs every op, including
   the ones that create VMs, change DNS and change the IP lock. Opening it to
   cell IPs would let a compromised cell VM send any captured signed job from
-  its own IP. The narrow route limits a cell caller to these read ops.
+  its own IP. The narrow route limits a cell caller to these media ops.
 
 ## HTML edge-cache counts (`zone-cache-stats`)
 
@@ -751,6 +752,7 @@ and nothing is deleted.
 | `media-backup-read-credential` | `{bucket, prefixes, ttlSeconds}` | agency-orchestrator#67: an R2 temporary credential (**object-read-only**) for one media bucket and a subset of exactly `[<prefix>/, trash/]`, 60 to 3600 seconds, for the platform's media backup. Any other prefix, a permission field or a longer TTL is refused. An answer that carries a credential (see below) |
 | `media-backup-drive-token` | `{}` | agency-orchestrator#90: a Google Drive access token (scope `.../auth/drive`, fixed) from the agency's own `GCP_SERVICE_ACCOUNT_KEY`, for the backup uploads to the agency's Shared Drive. An answer that carries a token (see below) |
 | `media-backup-full-archive-read` | `{slug, ttlSeconds}` | agency-orchestrator#133: a presigned GET, 60 to 3600 seconds, of the newest Tier-2 full archive (`<slug>/<date>[T<time>Z]-full.tar.gz`) of one site in the Worker's own `S3_BUCKET`, for the backup runner's copy to the Shared Drive. An answer that carries a read URL (see below) |
+| `media-restore-write-credential` | `{bucket, mode, ttlSeconds}` | agency-orchestrator#242 (hub#896): a restore token, 60 to 3600 seconds, for one media bucket and one mode (`add` or `replace`), for the backup runner's media restore. An answer that carries a token (see [Restore write credential](#restore-write-credential-media-restore-write-credential)) |
 
 **Backup read credential (v1).** `media-backup-read-credential` is the read
 side of the platform's media backups (infra#132). It never widens
@@ -859,6 +861,66 @@ Tier-2 store with its own `S3_*` secrets; no credential leaves the Worker.
 bucket: see [PROOF-MEDIA.md](PROOF-MEDIA.md). `npm run proof:media-backup-read`
 proves the read-only and prefix limits of the backup read credential (same
 file).
+
+### Restore write credential (`media-restore-write-credential`)
+
+agency-orchestrator#242 (hub#896): the platform media backup runner restores a
+site's media into its R2 bucket with no person present and with no long-lived
+secret on the backup VM. It no longer needs the site's
+`DOUBLEYOUP_MEDIA_SITE_TOKEN`. A restore is add-only by default; with
+"Replace existing files" it also overwrites the files that differ. Nothing is
+ever deleted.
+
+- **The op.** A signed job through `POST /media/backup-actuate` (or
+  `/actuate`). Params: `bucket` is a `doubleyoup-media-<prefix>` bucket,
+  `mode` is `add` or `replace`, `ttlSeconds` is an integer from 60 to 3600. Any
+  other field is refused.
+- **The check before a token.** The Worker resolves its own R2 identity
+  (`R2_PROVISION_API_TOKEN`, pinned to `R2_EXPECTED_ACCOUNT_ID` when set) and
+  reads the bucket on the Cloudflare API. A bucket outside that account, or an
+  identity that cannot be resolved, is refused with one Worker log line and no
+  token: `{ok: false, op, bucket, reason, detail}`, where `reason` is
+  `bucket-not-in-account`, `store-unreachable` or `media-api-not-configured`
+  (no usable `MEDIA_SITE_SECRET`).
+- **Success.** `{ok: true, op, bucket, mode, token, expiresAt}`.
+- **The token.** `base64url(JSON {bucket, mode, exp}) + "." +
+  base64url(HMAC-SHA256)`, under a key derived with HKDF-SHA256 from
+  `MEDIA_SITE_SECRET` with its own salt and info string. The Worker checks it
+  with no storage. A site credential is an HMAC under the secret itself, so a
+  site credential cannot pass as a restore token, and a restore token cannot
+  pass as a site credential. Rotating `MEDIA_SITE_SECRET` invalidates every
+  open restore token too. The Worker never logs the token; the runner must not
+  write it into an error, telemetry, a durable job or a replay record.
+- **What it opens.** `Authorization: Bearer <token>` on its own bucket only,
+  until `exp`:
+  - `/media/sign-put`: an `add` or a `replace` token. The PUT stays
+    create-once (`if-none-match: *`), so R2 answers 412 for a key that exists.
+  - `/media/replace`: a `replace` token only. The old object still goes to
+    `trash/` first, under the key lease and the pending-delete quarantine.
+  - `/media/delete`, `/media/rename` and `/media/list` refuse every restore
+    token (`403`).
+  - Another bucket, an expired token or a token whose MAC does not match:
+    `401`.
+- **Refresh.** There is none. A restore that runs longer than the TTL asks for
+  a new token with a new signed dispatch.
+- **Rate.** Restore-token requests count in their own Durable Object instance
+  (`media-restore-rate:<bucket>`), never in the site's `media-rate:<bucket>`,
+  so a restore never uses up the live site's upload budget. The limit is 600
+  requests a minute per bucket. One object costs one request, so 600 a minute
+  is about 36,000 objects an hour: a 500k-object restore takes about 14 hours.
+  The limit is not higher because every `/media/*` request from one IP also
+  counts in the per-IP limit of 1200 a minute (see the rate-limit table in
+  [IP lock](#ip-lock-hub837)), and the runner calls from the cell's egress IP,
+  the same IP as the cell's sites. 600 leaves the other half of that per-IP
+  budget to the live sites. A refused token is not counted.
+- **Which buckets work.** Only a bucket in the Worker's own R2 account. A
+  Worker-mode site's bucket is there by construction. A key-mode site
+  (hub#43) works when its bucket is in the agency's account (the
+  `r2-site-key-install` path); a key-mode site whose media is still on the
+  platform's R2 account is refused with `bucket-not-in-account`.
+- `npm run proof:media-restore-write-credential -- <scratch bucket>` proves it
+  against a scratch bucket in the agency's account (see
+  [PROOF-MEDIA.md](PROOF-MEDIA.md)).
 
 ## R2 bucket rules read (`r2-bucket-rules-read`)
 

@@ -11,7 +11,7 @@
 // test suite pins the sha256 of the whole file (here: test/media-soft-delete.test.ts). Change both twins and both
 // pins together. That is why the file imports nothing: the same bytes must compile in both repos.
 //
-// Nine Direction-B ops:
+// Ten Direction-B ops:
 //   media-bucket-protect           the `trash/` lifecycle rule (expire after 31 days) and the `trash/` bucket lock
 //                                  (30 days) on ONE media bucket. Idempotent: it keeps every other rule.
 //   media-site-credential-install  write the Worker-mode wp-config constants (DOUBLEYOUP_MEDIA_WORKER_URL,
@@ -30,6 +30,10 @@
 //   media-backup-full-archive-read a presigned GET, at most 1 hour, for ONE site's newest Tier-2 full archive
 //                                  (`<slug>/<date>[T<time>Z]-full.tar.gz`) in the Worker's own S3_BUCKET, for the
 //                                  backup runner (hub#892). The bucket is never a param; the slug picks the prefix.
+//   media-restore-write-credential a short-lived restore token, at most 1 hour, for ONE bucket and ONE mode (`add` or
+//                                  `replace`), for the backup runner's media restore (agency-orchestrator#242,
+//                                  hub#896). The Worker checks it with no storage; it opens only /media/sign-put
+//                                  (both modes) and /media/replace (replace mode) of its own bucket.
 //
 // Every bucket is `doubleyoup-media-<prefix>` (isR2MediaBucketName), and every live key is `<prefix>/...`, the shape
 // the mu-plugin writes (doubleyoup_r2_prefix() . '/' . <uploads-relative path>).
@@ -61,6 +65,20 @@ export const MEDIA_BULK_CREDENTIAL_MIN_TTL_SECONDS = 60;
  */
 export const MEDIA_BACKUP_READ_CREDENTIAL_MAX_TTL_SECONDS = 3600;
 export const MEDIA_BACKUP_READ_CREDENTIAL_MIN_TTL_SECONDS = 60;
+
+/**
+ * The restore write token lives at most 1 hour (agency-orchestrator#242): the restore runner asks for a new one before
+ * the old one expires, so a leaked token writes for an hour at most.
+ */
+export const MEDIA_RESTORE_WRITE_CREDENTIAL_MAX_TTL_SECONDS = 3600;
+export const MEDIA_RESTORE_WRITE_CREDENTIAL_MIN_TTL_SECONDS = 60;
+
+/**
+ * The two restore modes (Decision (Jason) on hub#896, 2026-12-07). `add` only creates missing keys. `replace` may also
+ * overwrite a key whose bytes differ, and the old bytes always go to trash first. Neither mode deletes.
+ */
+export const MEDIA_RESTORE_WRITE_MODES = ["add", "replace"] as const;
+export type MediaRestoreWriteMode = (typeof MEDIA_RESTORE_WRITE_MODES)[number];
 
 /** One presigned upload carries at most 5 GiB, the R2 limit of a single PUT. */
 export const MEDIA_UPLOAD_MAX_BYTES = 5 * 1024 * 1024 * 1024;
@@ -571,4 +589,48 @@ export function validateMediaBackupFullArchiveReadParams(raw: unknown): MediaPar
     };
   }
   return { ok: true, params: { slug: raw.slug, ttlSeconds: ttl as number } };
+}
+
+// ── media-restore-write-credential (agency-orchestrator#242, hub#896) ───────────────────────────────────
+
+export interface MediaRestoreWriteCredentialParams {
+  /** The site's media bucket that the restore writes into. */
+  bucket: string;
+  /** `add` opens /media/sign-put only; `replace` opens /media/sign-put and /media/replace. */
+  mode: MediaRestoreWriteMode;
+  /** 60 to 3600 seconds (1 hour). */
+  ttlSeconds: number;
+}
+
+export function isMediaRestoreWriteMode(value: unknown): value is MediaRestoreWriteMode {
+  return typeof value === "string" && (MEDIA_RESTORE_WRITE_MODES as readonly string[]).includes(value);
+}
+
+export function validateMediaRestoreWriteCredentialParams(raw: unknown): MediaParamsVerdict<MediaRestoreWriteCredentialParams> {
+  if (!isPlainObject(raw)) {
+    return { ok: false, reason: "params must be a JSON object" };
+  }
+  const unknownKey = unknownKeyReason(raw, ["bucket", "mode", "ttlSeconds"], "media-restore-write-credential");
+  if (unknownKey !== null) {
+    return { ok: false, reason: unknownKey };
+  }
+  if (!isMediaBucketForSite(raw.bucket)) {
+    return { ok: false, reason: MEDIA_BUCKET_RULE };
+  }
+  if (!isMediaRestoreWriteMode(raw.mode)) {
+    return { ok: false, reason: `mode must be one of ${MEDIA_RESTORE_WRITE_MODES.join(", ")}` };
+  }
+  const ttl = raw.ttlSeconds;
+  const ttlInRange =
+    typeof ttl === "number" &&
+    Number.isInteger(ttl) &&
+    ttl >= MEDIA_RESTORE_WRITE_CREDENTIAL_MIN_TTL_SECONDS &&
+    ttl <= MEDIA_RESTORE_WRITE_CREDENTIAL_MAX_TTL_SECONDS;
+  if (!ttlInRange) {
+    return {
+      ok: false,
+      reason: `ttlSeconds must be a whole number from ${MEDIA_RESTORE_WRITE_CREDENTIAL_MIN_TTL_SECONDS} to ${MEDIA_RESTORE_WRITE_CREDENTIAL_MAX_TTL_SECONDS}`,
+    };
+  }
+  return { ok: true, params: { bucket: raw.bucket, mode: raw.mode, ttlSeconds: ttl as number } };
 }

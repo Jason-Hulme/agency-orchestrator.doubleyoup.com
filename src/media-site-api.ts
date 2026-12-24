@@ -43,11 +43,27 @@
 // (409), and nothing else can re-create it (create-once). So a late DELETE can only remove the revision that is
 // already in trash, never a newer upload (pendingDeleteViolation).
 //
-// NEVER LOGGED. The credential, the secret and the presigned URL are never logged and never put in an error.
+// RESTORE TOKEN (agency-orchestrator#242, hub#896). The platform media backup runner restores media into a bucket
+// with no person present and no long-lived secret on its VM. The app-signed op media-restore-write-credential gives
+// it a short-lived token: `<payload>.<mac>`, where payload = base64url(JSON {bucket, mode, exp}) and mac =
+// base64url(HMAC-SHA256(restoreKey, payload)). restoreKey is derived with HKDF from MEDIA_SITE_SECRET under its own
+// info string, so it is never the key of a site credential: a site credential can not pass as a restore token, and
+// a restore token can not pass as a site credential (it is not 64 hex characters, and its MAC uses another key).
+// The check needs no storage. The token opens only its own bucket, only until `exp`, and only:
+//   /media/sign-put  for an `add` or a `replace` token;
+//   /media/replace   for a `replace` token only (the old bytes still go to trash first).
+// delete, rename and list refuse it (403). Every rule of the routes stays: create-once PUT, trash first, the key
+// leases and the pending-delete quarantine. Its requests count in their own Durable Object instance
+// (`media-restore-rate:<bucket>`, MEDIA_RESTORE_RATE_LIMIT_PER_MINUTE), so a restore never uses up the live site's
+// upload budget.
+//
+// NEVER LOGGED. The credential, the restore token, the secret and the presigned URL are never logged and never put
+// in an error.
 
 import type { Env } from "./env.js";
 import {
   isMediaBucketForSite,
+  isMediaRestoreWriteMode,
   mediaBucketSitePrefix,
   mediaLiveKeyViolation,
   mediaUploadViolation,
@@ -55,6 +71,7 @@ import {
   MEDIA_KEY_MAX_BYTES,
   MEDIA_TRASH_PREFIX,
   validateMediaBulkCredentialParams,
+  type MediaRestoreWriteMode,
 } from "./dispatch-params-media.js";
 import {
   copyMediaObject,
@@ -74,6 +91,22 @@ import type { MediaPendingDelete, NonceStore } from "./nonce-store.js";
 
 export const MEDIA_SITE_RATE_LIMIT_PER_MINUTE = 600;
 const MEDIA_SITE_RATE_WINDOW_MS = 60_000;
+
+/**
+ * Restore-token requests a minute per bucket, counted apart from the site's own 600 (`media-restore-rate:<bucket>`).
+ * One restored object costs one request (a sign-put, or a replace), so 600 a minute is about 36,000 objects an hour:
+ * a 500k-object restore takes about 14 hours. It is not higher because every /media/* request from one IP also
+ * shares the per-IP "site" limit of 1200 a minute (caller-rate-limit.ts), and the restore runner calls from the
+ * cell's egress IP, the same as the cell's sites: 600 leaves the other half of that budget to the live sites.
+ */
+export const MEDIA_RESTORE_RATE_LIMIT_PER_MINUTE = 600;
+
+/** The longest restore token the route reads. A real one is about 150 characters. */
+const MEDIA_RESTORE_TOKEN_MAX_LENGTH = 512;
+const BASE64URL_RE = /^[A-Za-z0-9_-]+$/;
+// The HKDF info and salt of the restore-token key. Their own strings, so this key is never the site-credential key.
+const MEDIA_RESTORE_TOKEN_HKDF_INFO = "doubleyoup media-restore-write-token v1";
+const MEDIA_RESTORE_TOKEN_HKDF_SALT = "doubleyoup-media-restore-token-salt";
 
 /** How long one request may hold the lease on a key it trashes. A crashed request frees the key after this. */
 export const MEDIA_KEY_LEASE_TTL_MS = 60_000;
@@ -166,6 +199,130 @@ export async function verifyMediaSiteCredential(secret: string, bucket: string, 
   }
   const key = await siteCredentialKey(secret, "verify");
   return crypto.subtle.verify("HMAC", key, hexToBytes(presented), new TextEncoder().encode(bucket));
+}
+
+// ── restore token (agency-orchestrator#242) ───────────────────────────────────────────────────────────────────
+
+/** What a restore token grants: one bucket, one mode, until `exp` (seconds since the epoch). */
+export interface MediaRestoreTokenClaims {
+  bucket: string;
+  mode: MediaRestoreWriteMode;
+  exp: number;
+}
+
+function bytesToBase64Url(bytes: Uint8Array): string {
+  let binary = "";
+  for (const byte of bytes) {
+    binary += String.fromCharCode(byte);
+  }
+  return btoa(binary).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+function base64UrlToBytes(text: string): Uint8Array | null {
+  if (!BASE64URL_RE.test(text)) {
+    return null;
+  }
+  let base64 = text.replace(/-/g, "+").replace(/_/g, "/");
+  while (base64.length % 4 !== 0) {
+    base64 += "=";
+  }
+  let binary: string;
+  try {
+    binary = atob(base64);
+  } catch {
+    return null;
+  }
+  const bytes = new Uint8Array(binary.length);
+  for (let index = 0; index < binary.length; index += 1) {
+    bytes[index] = binary.charCodeAt(index);
+  }
+  return bytes;
+}
+
+async function restoreTokenKey(secret: string, usage: "sign" | "verify"): Promise<CryptoKey> {
+  const encoder = new TextEncoder();
+  const baseKey = await crypto.subtle.importKey("raw", encoder.encode(secret), "HKDF", false, ["deriveKey"]);
+  return crypto.subtle.deriveKey(
+    { name: "HKDF", hash: "SHA-256", salt: encoder.encode(MEDIA_RESTORE_TOKEN_HKDF_SALT), info: encoder.encode(MEDIA_RESTORE_TOKEN_HKDF_INFO) },
+    baseKey,
+    { name: "HMAC", hash: "SHA-256", length: 256 },
+    false,
+    [usage],
+  );
+}
+
+/** A restore token for `claims`. A capability: never log it and never put it in an error. */
+export async function mintMediaRestoreToken(secret: string, claims: MediaRestoreTokenClaims): Promise<string> {
+  const payloadJson = JSON.stringify({ bucket: claims.bucket, mode: claims.mode, exp: claims.exp });
+  const payload = bytesToBase64Url(new TextEncoder().encode(payloadJson));
+  const key = await restoreTokenKey(secret, "sign");
+  const mac = await crypto.subtle.sign("HMAC", key, new TextEncoder().encode(payload));
+  return `${payload}.${bytesToBase64Url(new Uint8Array(mac))}`;
+}
+
+/** True when `presented` has the shape of a restore token (a site credential never holds a "."). */
+export function looksLikeMediaRestoreToken(presented: string): boolean {
+  return presented.includes(".");
+}
+
+/**
+ * The claims of a restore token whose MAC is right (crypto.subtle.verify, constant time), or null. The MAC covers the
+ * payload text exactly as sent, so nothing is re-serialized. This checks neither the bucket nor the expiry: the
+ * caller does, so it can name the reason.
+ */
+export async function readMediaRestoreToken(secret: string, presented: string): Promise<MediaRestoreTokenClaims | null> {
+  if (presented.length > MEDIA_RESTORE_TOKEN_MAX_LENGTH) {
+    return null;
+  }
+  const parts = presented.split(".");
+  if (parts.length !== 2) {
+    return null;
+  }
+  const payload = parts[0] as string;
+  const macBytes = base64UrlToBytes(parts[1] as string);
+  if (macBytes === null || !BASE64URL_RE.test(payload)) {
+    return null;
+  }
+  const key = await restoreTokenKey(secret, "verify");
+  const macOk = await crypto.subtle.verify("HMAC", key, macBytes, new TextEncoder().encode(payload));
+  if (!macOk) {
+    return null;
+  }
+  const payloadBytes = base64UrlToBytes(payload);
+  if (payloadBytes === null) {
+    return null;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(new TextDecoder().decode(payloadBytes));
+  } catch {
+    return null;
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    return null;
+  }
+  const claims = parsed as Record<string, unknown>;
+  if (Object.keys(claims).length !== 3) {
+    return null;
+  }
+  if (!isMediaBucketForSite(claims.bucket) || !isMediaRestoreWriteMode(claims.mode)) {
+    return null;
+  }
+  if (typeof claims.exp !== "number" || !Number.isSafeInteger(claims.exp)) {
+    return null;
+  }
+  return { bucket: claims.bucket, mode: claims.mode, exp: claims.exp };
+}
+
+/** The site routes a restore token of `mode` may call. */
+function restoreTokenAllows(mode: MediaRestoreWriteMode, action: MediaSiteAction): boolean {
+  if (action === "sign-put") {
+    return true;
+  }
+  if (action === "replace") {
+    return mode === "replace";
+  }
+  return false;
 }
 
 /** The configured MEDIA_SITE_SECRET, or null when it is missing or too short to trust. */
@@ -655,6 +812,28 @@ async function handleList(identity: MediaStoreIdentity, bucket: string, body: Re
   return json({ ok: true, action: "list", entries, nextCursor: page.nextCursor }, 200);
 }
 
+/**
+ * Why a presented restore token may not make this request (401 or 403), or null when it may. The reason names no
+ * part of the token.
+ */
+async function restoreTokenRefusal(secret: string, bucket: string, presented: string, action: MediaSiteAction): Promise<Response | null> {
+  const claims = await readMediaRestoreToken(secret, presented);
+  if (claims === null) {
+    return refuse(401, "wrong restore token", { "www-authenticate": "Bearer" });
+  }
+  if (claims.bucket !== bucket) {
+    return refuse(401, "the restore token is for another bucket", { "www-authenticate": "Bearer" });
+  }
+  const nowSeconds = Math.floor(Date.now() / 1000);
+  if (claims.exp <= nowSeconds) {
+    return refuse(401, "the restore token has expired: ask for a new one", { "www-authenticate": "Bearer" });
+  }
+  if (!restoreTokenAllows(claims.mode, action)) {
+    return refuse(403, `a restore token of mode ${claims.mode} cannot call /media/${action}`);
+  }
+  return null;
+}
+
 /** POST /media/<action>. The router calls this only for a POST with a known action. */
 export async function handleMediaSiteRequest(request: Request, env: Env, action: MediaSiteAction): Promise<Response> {
   const secret = configuredMediaSiteSecret(env);
@@ -675,16 +854,30 @@ export async function handleMediaSiteRequest(request: Request, env: Env, action:
     return refuse(401, "missing site credential", { "www-authenticate": "Bearer" });
   }
   const presented = authorization.slice(BEARER_PREFIX.length).trim();
-  const credentialOk = await verifyMediaSiteCredential(secret, bucket, presented);
-  if (!credentialOk) {
-    return refuse(401, "wrong site credential", { "www-authenticate": "Bearer" });
+  // The counter of this request: the site's own, or the restore token's own (agency-orchestrator#242).
+  let rateInstanceName = `media-rate:${bucket}`;
+  let rateLimit = MEDIA_SITE_RATE_LIMIT_PER_MINUTE;
+  let rateLimitText = `more than ${MEDIA_SITE_RATE_LIMIT_PER_MINUTE} media requests a minute for this site`;
+  if (looksLikeMediaRestoreToken(presented)) {
+    const tokenRefusal = await restoreTokenRefusal(secret, bucket, presented, action);
+    if (tokenRefusal !== null) {
+      return tokenRefusal;
+    }
+    rateInstanceName = `media-restore-rate:${bucket}`;
+    rateLimit = MEDIA_RESTORE_RATE_LIMIT_PER_MINUTE;
+    rateLimitText = `more than ${MEDIA_RESTORE_RATE_LIMIT_PER_MINUTE} restore requests a minute for this bucket`;
+  } else {
+    const credentialOk = await verifyMediaSiteCredential(secret, bucket, presented);
+    if (!credentialOk) {
+      return refuse(401, "wrong site credential", { "www-authenticate": "Bearer" });
+    }
   }
 
-  const rateStore = env.NONCE_STORE.get(env.NONCE_STORE.idFromName(`media-rate:${bucket}`));
-  const rate = await rateStore.countRequest(bucket, MEDIA_SITE_RATE_WINDOW_MS, MEDIA_SITE_RATE_LIMIT_PER_MINUTE);
+  const rateStore = env.NONCE_STORE.get(env.NONCE_STORE.idFromName(rateInstanceName));
+  const rate = await rateStore.countRequest(bucket, MEDIA_SITE_RATE_WINDOW_MS, rateLimit);
   if (!rate.allowed) {
     const retryAfterSeconds = Math.max(1, Math.ceil(rate.retryAfterMs / 1000));
-    return refuse(429, `more than ${MEDIA_SITE_RATE_LIMIT_PER_MINUTE} media requests a minute for this site`, {
+    return refuse(429, rateLimitText, {
       "retry-after": String(retryAfterSeconds),
     });
   }

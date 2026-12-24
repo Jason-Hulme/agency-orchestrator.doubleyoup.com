@@ -791,6 +791,22 @@ describe("/media/backup-actuate (the cell backup runner)", () => {
     expect(((await response.json()) as { error: string }).error).toBe("invalid params");
   });
 
+  it("enforce: media-restore-write-credential is allowed on the route (agency-orchestrator#242)", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const env = envWith({ IP_LOCK: cellKv().asBinding() });
+    // An unknown mode: the job got past the op check and failed only on its params.
+    const response = await worker.fetch(
+      await actuateRequest(
+        signedJob("media-restore-write-credential", { bucket: "doubleyoup-media-acme", mode: "delete", ttlSeconds: 600 }),
+        CELL_IP,
+        BACKUP_ROUTE,
+      ),
+      env,
+    );
+    expect(response.status).toBe(400);
+    expect(((await response.json()) as { error: string }).error).toBe("invalid params");
+  });
+
   it("enforce: a cell IP still cannot reach /actuate, even with a job the backup route would run", async () => {
     vi.spyOn(console, "warn").mockImplementation(() => undefined);
     const env = envWith({ IP_LOCK: cellKv().asBinding(), GCP_SERVICE_ACCOUNT_KEY: serviceAccountKey });

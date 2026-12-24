@@ -1359,6 +1359,7 @@ describe("per-op params validation (Worker side — twin of the app's rules)", (
       "media-hostmap-delete",
       "media-hostmap-upsert",
       "media-restore",
+      "media-restore-write-credential",
       "media-site-credential-install",
       "media-site-key-revoke",
       "media-trash-list",
