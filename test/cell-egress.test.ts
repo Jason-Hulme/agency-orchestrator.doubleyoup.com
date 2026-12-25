@@ -13,7 +13,7 @@ import {
   actuateWafCellIpAudit,
 } from "../src/actuate-ip-lock.js";
 import { validateIpLockEgressListSetParams, validateWafCellIpAuditParams } from "../src/dispatch-params-ip-lock.js";
-import { validateWafEdgeSyncParams } from "../src/dispatch-params.js";
+import { validateWafEdgeSyncParams, validateWafRuleUpsertParams } from "../src/dispatch-params.js";
 import {
   CELL_EGRESS_EXEMPTION,
   CELL_EGRESS_LIST_DESCRIPTION,
@@ -271,6 +271,31 @@ async function sha256Hex(text: string): Promise<string> {
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text));
   return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, "0")).join("");
 }
+
+describe("waf-rule-upsert cellEgressList param (doubleyoup#1231)", () => {
+  const baseParams = {
+    zone: "example.com",
+    excludedHosts: ["cell-x.example.com"],
+    agentHosts: ["cell-x.example.com"],
+    includeManagedRuleset: false,
+  };
+
+  it("is kept when true and left out when absent", () => {
+    const withList = validateWafRuleUpsertParams({ ...baseParams, cellEgressList: true });
+    expect(withList.ok && withList.params.cellEgressList).toBe(true);
+    const without = validateWafRuleUpsertParams(baseParams);
+    expect(without.ok).toBe(true);
+    if (without.ok) {
+      expect("cellEgressList" in without.params).toBe(false);
+    }
+  });
+
+  it("refuses any value but true", () => {
+    for (const bad of [false, "true", 1, null]) {
+      expect(validateWafRuleUpsertParams({ ...baseParams, cellEgressList: bad }).ok).toBe(false);
+    }
+  });
+});
 
 describe("waf-edge-sync rule texts with and without cellEgressList", () => {
   it("without the key, every expression is byte for byte what the code before #220 built", async () => {

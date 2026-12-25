@@ -3150,6 +3150,9 @@ export async function actuateWafRuleUpsert(params: WafRuleUpsertParams, env: Env
     agentHosts: params.agentHosts,
     frontendGeoExemptions: params.frontendGeoExemptions,
     wpAdminCountryAdditions: params.wpAdminCountryAdditions,
+    // Without it, a run on a zone that waf-edge-sync wrote with cellEgressList would drop the exemption
+    // from three rules with no error (doubleyoup#1231).
+    cellEgressList: params.cellEgressList === true,
   };
   // A first, pure build before any call, so an input that is too long already WITHOUT the IP-list
   // clause is refused without touching Cloudflare.
