@@ -2132,6 +2132,31 @@ describe("waf-edge-sync: actuation", () => {
     expect(retired.legacyDeleted).toEqual(["doubleyoup-geo:site1:allow-ips"]);
   });
 
+  it("waf-rule-upsert with cellEgressList: the wp-admin geo, login gate and front-end geo rules carry the exemption, and a run without it takes it off (doubleyoup#1231)", async () => {
+    const exemption = " and not ip.src in $doubleyoup_cell_egress";
+    const exemptedDescriptions = [WAF_WPADMIN_GEO_DESCRIPTION, WAF_LOGIN_GATE_DESCRIPTION, WAF_FRONTEND_GEO_DESCRIPTION];
+    const upsertParams = { zone: ZONE, enabled: true, excludedHosts: EXCLUDED_HOSTS, agentHosts: AGENT_HOSTS, includeManagedRuleset: false };
+    const fake = new FakeCloudflare(null).install();
+
+    const withList = await actuateWafRuleUpsert({ ...upsertParams, cellEgressList: true }, envWithToken());
+    expect(withList.ok).toBe(true);
+    for (const rule of fake.customRules ?? []) {
+      expect((rule.expression ?? "").includes(exemption)).toBe(exemptedDescriptions.includes(rule.description ?? ""));
+    }
+
+    // A second run with the key is a no-op: the rules already match.
+    fake.writes = [];
+    expect((await actuateWafRuleUpsert({ ...upsertParams, cellEgressList: true }, envWithToken())).ok).toBe(true);
+    expect(fake.writes).toEqual([]);
+
+    // Without the key the exemption is gone again: the three rules are patched back.
+    const withoutList = await actuateWafRuleUpsert(upsertParams, envWithToken());
+    expect(withoutList.ok).toBe(true);
+    for (const rule of fake.customRules ?? []) {
+      expect((rule.expression ?? "").includes(exemption)).toBe(false);
+    }
+  });
+
   it("patches a baseline that waf-rule-upsert wrote IN PLACE: no delete, no create of the five", async () => {
     const fake = new FakeCloudflare(null).install();
     const upsert = await actuateWafRuleUpsert(

@@ -634,6 +634,12 @@ export interface WafRuleUpsertParams {
    * rule keeps the baseline countries. Present here only when the job carried a non-empty list.
    */
   wpAdminCountryAdditions?: string[];
+  /**
+   * doubleyoup#1231: true appends ` and not ip.src in $doubleyoup_cell_egress` to the wp-admin geo,
+   * login gate and front-end geo rules, like waf-edge-sync's key of the same name. Absent => the rule
+   * texts are unchanged. Only `true` rides along.
+   */
+  cellEgressList?: true;
 }
 
 /** Every key a waf-rule-upsert job may carry. Anything else fails the job. */
@@ -645,6 +651,7 @@ const WAF_RULE_UPSERT_KEYS: readonly string[] = [
   "includeManagedRuleset",
   "frontendGeoExemptions",
   "wpAdminCountryAdditions",
+  "cellEgressList",
 ];
 // Generous for one zone's infrastructure; Cloudflare's 4,096-character expression limit is the real
 // ceiling, and the builder checks that before any write.
@@ -775,7 +782,16 @@ export function validateWafRuleUpsertParams(raw: unknown): ParamsVerdict<WafRule
       return { ok: false, reason: `unknown param "${key}" — waf-rule-upsert takes only ${WAF_RULE_UPSERT_KEYS.join(", ")}` };
     }
   }
-  const { zone, enabled, excludedHosts, agentHosts, includeManagedRuleset, frontendGeoExemptions, wpAdminCountryAdditions } = raw;
+  const {
+    zone,
+    enabled,
+    excludedHosts,
+    agentHosts,
+    includeManagedRuleset,
+    frontendGeoExemptions,
+    wpAdminCountryAdditions,
+    cellEgressList,
+  } = raw;
 
   // The same zone grammar the DNS ops use. It also reaches the front-end rule's media-suffix clause,
   // inside a quoted string, which this grammar keeps safe.
@@ -811,6 +827,10 @@ export function validateWafRuleUpsertParams(raw: unknown): ParamsVerdict<WafRule
   if (!wpAdminAdditions.ok) {
     return wpAdminAdditions;
   }
+  // Only `true`, like waf-edge-sync: the app leaves the key out when the zone has no egress list.
+  if (cellEgressList !== undefined && cellEgressList !== true) {
+    return { ok: false, reason: "cellEgressList, when present, must be true (leave the key out for no cell egress exemption)" };
+  }
 
   // An absent `enabled` means "on". Normalize it here so the actuator always sees a boolean.
   let enabledValue = true;
@@ -831,6 +851,9 @@ export function validateWafRuleUpsertParams(raw: unknown): ParamsVerdict<WafRule
   // Only a non-empty list rides along, as a fresh array, so a job without additions validates as before.
   if (wpAdminAdditions.values.length > 0) {
     params.wpAdminCountryAdditions = [...wpAdminAdditions.values];
+  }
+  if (cellEgressList === true) {
+    params.cellEgressList = true;
   }
   return { ok: true, params };
 }

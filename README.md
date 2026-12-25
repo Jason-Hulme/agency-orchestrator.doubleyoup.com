@@ -288,6 +288,11 @@ and one op finds your own rules that still name an old cell IP:
   deny. IP, User-Agent and query bans, the ban list rules, the country block,
   the xmlrpc and probe-path rules and the rate limits are not exempted. Without the
   key, every rule text is the same as before. Send the key only after the list exists.
+  `waf-rule-upsert` takes the same optional `cellEgressList: true` and applies it to
+  its three rules (`doubleyoup-wpadmin-geo`, `doubleyoup-login-gate`,
+  `doubleyoup-frontend-geo`). Send it on every `waf-rule-upsert` for a zone that
+  `waf-edge-sync` wrote with the key: a run without it writes those three rules back
+  without the exemption.
 - `waf-cell-ip-audit` `{zone, currentIps, retiredIps}`: read-only. It reads the
   zone's custom rules and, for each rule that the platform did not write, reports
   an `ip.src` set or comparison that holds a retired IP (or a CIDR that covers one)
@@ -670,7 +675,7 @@ wildcard) and refuses an unknown param key.
 
 | Op | Params | What it does |
 | --- | --- | --- |
-| `custom-hostname-upsert` | `{hostname, customOriginServer}` | hub#46. Creates the custom hostname on `CF_CUSTOM_HOSTNAME_ZONE`; `customOriginServer` must be inside that zone. Idempotent |
+| `custom-hostname-upsert` | `{hostname, customOriginServer, repointFromOriginServer?}` | hub#46. Creates the custom hostname on `CF_CUSTOM_HOSTNAME_ZONE`; `customOriginServer` must be inside that zone. Idempotent. `action` is `created`, `recreated`, `unchanged` or `repointed`. With `repointFromOriginServer` (inside the zone too, and not equal to `customOriginServer`), a live entry that forwards to exactly that origin gets a PATCH of `custom_origin_server` only, so its SSL settings and certificate stay (`repointed`, a cross-cell move, planning/68 §6.4). An entry with any other origin is never edited |
 | `custom-hostname-get` | `{hostname, customOriginServer}` | hub#46, read only. Returns `status`, `sslStatus`, `customOriginServer` and `errors` (the status op) |
 | `custom-hostname-delete` | `{hostname, customOriginServer}` | hub#46. A hostname that is already gone is `already-absent` (ok). All three hub#46 ops carry the same `{hostname, customOriginServer}` shape; `customOriginServer` must be inside `CF_CUSTOM_HOSTNAME_ZONE` |
 | `worker-route-upsert` | `{zone, hostname, routeId?}` | Creates the route `<hostname>/*` → `MEDIA_WORKER_SCRIPT` in `zone` and returns its `routeId` (`created`). The zone is resolved with your token; the hostname must be in the zone or be a custom hostname of it. An existing route for the pattern is `unchanged` (with its `routeId`) when it points at the media Worker; a route to another script is refused (`foreign`), never repointed. A failed create (for example a race with another upsert) is `ok:false`; a re-run converges. Store the returned `routeId` and pass it back; without it the op lists the routes of your zone once |

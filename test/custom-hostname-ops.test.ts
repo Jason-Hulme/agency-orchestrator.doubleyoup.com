@@ -40,13 +40,15 @@ const customHostnameParamsSource: string = rawCustomHostnameParamsSource as stri
 const TWIN_BLOCK_START_MARKER = "// ── custom-hostname ops (hub#46): twin block start";
 const TWIN_BLOCK_END_MARKER = "// ── custom-hostname ops (hub#46): twin block end";
 // The app's src/server/services/agency-dispatch-params-custom-hostname.test.ts pins the SAME value.
-const TWIN_BLOCK_SHA256 = "dbe2e69b4d97c2a46c979030a3bdc8948e8b3b9fc4d32e1f81d42fdb92ce106d";
+const TWIN_BLOCK_SHA256 = "92c56ed7b3e53caaf7bacbcd22b6a7a6cb75f609caa5a89cfa884bc87cc1f5e1";
 
 const CF_TOKEN = "cf-dns-token-must-not-be-echoed";
 const AGENCY_ZONE = "example.com";
 const ZONE_ID = "zone-id-example";
 const ORIGIN = "cell-australia-southeast2-origin.example.com";
 const HOSTNAME = "www.ellissi.com.au";
+// planning/68 gap 1: the origin host of the OTHER cell of a cross-cell move, in the same agency zone.
+const OTHER_CELL_ORIGIN = "cell-us-east1-origin.example.com";
 
 function envWith(overrides: Partial<Env> = {}): Env {
   return {
@@ -114,7 +116,7 @@ function customHostnameRow(overrides: Record<string, unknown> = {}): Record<stri
 }
 
 /** A zone whose custom-hostname list returns `rows`, with POST/DELETE answered by the given answers. */
-function zoneWith(rows: Array<Record<string, unknown>>, writes: { post?: Answer; del?: Answer } = {}) {
+function zoneWith(rows: Array<Record<string, unknown>>, writes: { post?: Answer; del?: Answer; patch?: Answer } = {}) {
   return (call: RecordedCall): Answer => {
     if (call.url.startsWith("https://api.cloudflare.com/client/v4/zones?")) {
       return ZONE_LIST_OK;
@@ -128,6 +130,10 @@ function zoneWith(rows: Array<Record<string, unknown>>, writes: { post?: Answer;
     }
     if (call.method === "DELETE" && call.url.startsWith(`${base}/`)) {
       return writes.del ?? { status: 200, body: { success: true, result: { id: "ch-1" } } };
+    }
+    if (call.method === "PATCH" && call.url.startsWith(`${base}/`)) {
+      const patchBody = (call.body ?? {}) as Record<string, unknown>;
+      return writes.patch ?? { status: 200, body: { success: true, result: customHostnameRow({ status: "active", custom_origin_server: patchBody.custom_origin_server }) } };
     }
     return { status: 500, body: { success: false, errors: [{ message: `unexpected ${call.method} ${call.url}` }] } };
   };
@@ -236,6 +242,38 @@ describe("custom-hostname params (twin of the app's rules)", () => {
     expect(customHostnameZoneReason({ hostname: HOSTNAME, customOriginServer: AGENCY_ZONE }, AGENCY_ZONE)).toMatch(/customOriginServer must be a name under/);
     expect(customHostnameZoneReason({ hostname: HOSTNAME, customOriginServer: "origin.evil.com" }, AGENCY_ZONE)).toMatch(/customOriginServer must be a name under/);
     expect(customHostnameZoneReason({ hostname: HOSTNAME, customOriginServer: "xexample.com" }, AGENCY_ZONE)).toMatch(/customOriginServer must be a name under/);
+  });
+
+  it("planning/68 gap 1: the upsert accepts repointFromOriginServer, and get and delete still refuse it", () => {
+    const repointParams = { hostname: HOSTNAME, customOriginServer: ORIGIN, repointFromOriginServer: OTHER_CELL_ORIGIN };
+    expect(validateCustomHostnameUpsertParams(repointParams)).toEqual({ ok: true, params: repointParams });
+    expect(reasonOf(validateCustomHostnameGetParams(repointParams))).toMatch(/^unknown key "repointFromOriginServer"/);
+    expect(reasonOf(validateCustomHostnameDeleteParams(repointParams))).toMatch(/^unknown key "repointFromOriginServer"/);
+    // Another extra key is still refused beside it.
+    expect(reasonOf(validateCustomHostnameUpsertParams({ ...repointParams, zone: "evil.com" }))).toMatch(/^unknown key "zone"/);
+    // The shared rules still run first.
+    expect(reasonOf(validateCustomHostnameUpsertParams({ ...repointParams, hostname: "app.doubleyoup.com" }))).toMatch(/must not be doubleyoup\.com/);
+  });
+
+  it("planning/68 gap 1: refuses a repointFromOriginServer that is not an FQDN or equals customOriginServer", () => {
+    for (const repointFromOriginServer of ["", "Other.example.com", "*.example.com", "http://origin.example.com", "origin", 42, null]) {
+      expect(
+        reasonOf(validateCustomHostnameUpsertParams({ hostname: HOSTNAME, customOriginServer: ORIGIN, repointFromOriginServer })),
+        String(repointFromOriginServer),
+      ).toMatch(/^repointFromOriginServer must be a lowercase fully-qualified domain name/);
+    }
+    expect(reasonOf(validateCustomHostnameUpsertParams({ hostname: HOSTNAME, customOriginServer: ORIGIN, repointFromOriginServer: ORIGIN }))).toBe(
+      "repointFromOriginServer must differ from customOriginServer",
+    );
+  });
+
+  it("planning/68 gap 1: the zone rule refuses a repointFromOriginServer outside the agency zone", () => {
+    expect(customHostnameZoneReason({ hostname: HOSTNAME, customOriginServer: ORIGIN, repointFromOriginServer: OTHER_CELL_ORIGIN }, AGENCY_ZONE)).toBeNull();
+    for (const repointFromOriginServer of ["syd-origin.doubleyoup.com", "origin.evil.com", "xexample.com", AGENCY_ZONE]) {
+      expect(customHostnameZoneReason({ hostname: HOSTNAME, customOriginServer: ORIGIN, repointFromOriginServer }, AGENCY_ZONE)).toMatch(
+        /repointFromOriginServer must be a name under the agency zone/,
+      );
+    }
   });
 
   it("isCustomHostnameFqdn is the shared grammar", () => {
@@ -399,6 +437,138 @@ describe("custom-hostname-upsert", () => {
     const result = await actuateCustomHostnameUpsert(params, envWith());
     expect(result).toMatchObject({ ok: true, action: "created" });
     expect(calls.filter((call) => call.method === "DELETE")).toHaveLength(0);
+  });
+});
+
+// ── custom-hostname-upsert: re-point (planning/68 §6.4 gap 1) ─────────────────────────
+
+describe("custom-hostname-upsert with repointFromOriginServer", () => {
+  const repointParams = { hostname: HOSTNAME, customOriginServer: ORIGIN, repointFromOriginServer: OTHER_CELL_ORIGIN };
+
+  function writesOf(calls: RecordedCall[]): RecordedCall[] {
+    return calls.filter((call) => call.method !== "GET");
+  }
+
+  it("re-points a live entry that forwards to the expected old origin: one PATCH whose body is ONLY custom_origin_server", async () => {
+    const calls = mockCloudflare(zoneWith([customHostnameRow({ status: "active", ssl: { status: "active" }, custom_origin_server: OTHER_CELL_ORIGIN })]));
+    const result = await actuateCustomHostnameUpsert(repointParams, envWith());
+    expect(result).toMatchObject({
+      ok: true,
+      op: "custom-hostname-upsert",
+      zone: AGENCY_ZONE,
+      hostname: HOSTNAME,
+      action: "repointed",
+      customHostname: { id: "ch-1", customOriginServer: ORIGIN },
+      originMatches: true,
+    });
+    const writes = writesOf(calls);
+    expect(writes).toHaveLength(1);
+    expect(writes[0]?.method).toBe("PATCH");
+    expect(writes[0]?.url).toBe(`https://api.cloudflare.com/client/v4/zones/${ZONE_ID}/custom_hostnames/ch-1`);
+    expect(writes[0]?.body).toEqual({ custom_origin_server: ORIGIN });
+    expect(writes[0]?.authorization).toBe(`Bearer ${CF_TOKEN}`);
+    expect(JSON.stringify(result)).not.toContain(CF_TOKEN);
+  });
+
+  it("the compare is case-insensitive, like the other origin matches", async () => {
+    const calls = mockCloudflare(zoneWith([customHostnameRow({ custom_origin_server: OTHER_CELL_ORIGIN.toUpperCase() })]));
+    const result = await actuateCustomHostnameUpsert(repointParams, envWith());
+    expect(result).toMatchObject({ ok: true, action: "repointed", originMatches: true });
+    expect(writesOf(calls).map((call) => call.method)).toEqual(["PATCH"]);
+  });
+
+  it("a re-run on an entry that already forwards to customOriginServer is unchanged and writes nothing", async () => {
+    const calls = mockCloudflare(zoneWith([customHostnameRow({ status: "active", ssl: { status: "active" } })]));
+    const result = await actuateCustomHostnameUpsert(repointParams, envWith());
+    expect(result).toMatchObject({ ok: true, action: "unchanged", customHostname: { customOriginServer: ORIGIN }, originMatches: true });
+    expect(writesOf(calls)).toHaveLength(0);
+  });
+
+  it("an entry with a third origin, or none, is never PATCHed and is reported unchanged with originMatches:false", async () => {
+    for (const row of [
+      customHostnameRow({ status: "active", ssl: { status: "active" }, custom_origin_server: "wpe-origin.example.com" }),
+      customHostnameRow({ custom_origin_server: null }),
+      customHostnameRow({ status: "deleted", custom_origin_server: "wpe-origin.example.com" }),
+    ]) {
+      const calls = mockCloudflare(zoneWith([row]));
+      const result = await actuateCustomHostnameUpsert(repointParams, envWith());
+      expect(result).toMatchObject({ ok: true, action: "unchanged", originMatches: false });
+      expect(writesOf(calls)).toHaveLength(0);
+      vi.restoreAllMocks();
+    }
+  });
+
+  it("a `deleted` entry with the old origin is not PATCHed, and is reported like any dead entry of another origin", async () => {
+    const calls = mockCloudflare(zoneWith([customHostnameRow({ status: "deleted", custom_origin_server: OTHER_CELL_ORIGIN })]));
+    const result = await actuateCustomHostnameUpsert(repointParams, envWith());
+    expect(result).toMatchObject({ ok: true, action: "unchanged", originMatches: false });
+    expect(writesOf(calls)).toHaveLength(0);
+  });
+
+  it("no entry: creates it as without the key", async () => {
+    const calls = mockCloudflare(zoneWith([]));
+    const result = await actuateCustomHostnameUpsert(repointParams, envWith());
+    expect(result).toMatchObject({ ok: true, action: "created", originMatches: true });
+    expect(writesOf(calls).map((call) => call.method)).toEqual(["POST"]);
+    expect(writesOf(calls)[0]?.body).toMatchObject({ hostname: HOSTNAME, custom_origin_server: ORIGIN });
+  });
+
+  it("a `deleted` entry with the new origin is recreated as without the key", async () => {
+    const calls = mockCloudflare(zoneWith([customHostnameRow({ status: "deleted" })]));
+    const result = await actuateCustomHostnameUpsert(repointParams, envWith());
+    expect(result).toMatchObject({ ok: true, action: "recreated", originMatches: true });
+    expect(writesOf(calls).map((call) => call.method)).toEqual(["DELETE", "POST"]);
+  });
+
+  it("a 401, 403 or 5xx on the PATCH is a clear failure that says the entry still forwards to the old origin", async () => {
+    for (const patch of [
+      { status: 401, body: { success: false, errors: [{ code: 10000, message: "Authentication error" }] } },
+      { status: 403, body: { success: false, errors: [{ code: 10000, message: "Authentication error" }] } },
+    ]) {
+      mockCloudflare(zoneWith([customHostnameRow({ custom_origin_server: OTHER_CELL_ORIGIN })], { patch }));
+      const result = await actuateCustomHostnameUpsert(repointParams, envWith());
+      expect(result).toMatchObject({ ok: false, op: "custom-hostname-upsert", hostname: HOSTNAME });
+      expect(JSON.stringify(result)).toMatch(/still forwards to cell-us-east1-origin\.example\.com/);
+      expect(JSON.stringify(result)).toMatch(/denied re-pointing.*SSL and Certificates: Edit/);
+      expect(JSON.stringify(result)).not.toContain(CF_TOKEN);
+      vi.restoreAllMocks();
+    }
+    mockCloudflare(
+      zoneWith([customHostnameRow({ custom_origin_server: OTHER_CELL_ORIGIN })], {
+        patch: { status: 502, body: { success: false, errors: [{ code: 1000, message: "upstream" }] } },
+      }),
+    );
+    const serverError = await actuateCustomHostnameUpsert(repointParams, envWith());
+    expect(serverError.ok).toBe(false);
+    expect(JSON.stringify(serverError)).toMatch(/re-pointing the custom hostname failed with HTTP 502: upstream/);
+  });
+
+  it("a PATCH answer without an entry is read back, and the read-back entry is reported", async () => {
+    let lists = 0;
+    const calls = mockCloudflare((call) => {
+      if (call.url.startsWith("https://api.cloudflare.com/client/v4/zones?")) {
+        return ZONE_LIST_OK;
+      }
+      if (call.method === "PATCH") {
+        return { status: 200, body: { success: true, result: null } };
+      }
+      lists += 1;
+      if (lists === 1) {
+        return { status: 200, body: { success: true, result: [customHostnameRow({ custom_origin_server: OTHER_CELL_ORIGIN })] } };
+      }
+      return { status: 200, body: { success: true, result: [customHostnameRow()] } };
+    });
+    const result = await actuateCustomHostnameUpsert(repointParams, envWith());
+    expect(result).toMatchObject({ ok: true, action: "repointed", customHostname: { customOriginServer: ORIGIN }, originMatches: true });
+    expect(writesOf(calls).map((call) => call.method)).toEqual(["PATCH"]);
+  });
+
+  it("refuses a repointFromOriginServer outside the agency zone before any custom-hostname call", async () => {
+    const calls = mockCloudflare(zoneWith([customHostnameRow({ custom_origin_server: "syd-origin.doubleyoup.com" })]));
+    const result = await actuateCustomHostnameUpsert({ ...repointParams, repointFromOriginServer: "syd-origin.doubleyoup.com" }, envWith());
+    expect(result.ok).toBe(false);
+    expect(JSON.stringify(result)).toMatch(/repointFromOriginServer must be a name under the agency zone/);
+    expect(calls.filter((call) => call.url.includes("custom_hostnames"))).toHaveLength(0);
   });
 });
 

@@ -8,7 +8,9 @@
 // which picks the site by server_name.
 //
 //   custom-hostname-upsert  find the hostname; none -> POST it; `deleted` -> DELETE + POST (the slot
-//                           stays occupied until deleted, so a plain POST fails with 1406); anything
+//                           stays occupied until deleted, so a plain POST fails with 1406); with
+//                           `repointFromOriginServer`, a live entry that forwards to exactly that
+//                           origin -> PATCH its custom_origin_server (a cross-cell move); anything
 //                           else -> leave it as it is and report it. Idempotent: a re-run converges.
 //   custom-hostname-get     READ the hostname's status, SSL status and validation errors.
 //   custom-hostname-delete  DELETE the hostname; an absent one is "already-absent". Idempotent.
@@ -76,12 +78,16 @@ export interface CustomHostnameView {
  *             `deleted` one with ANOTHER origin. It is reported as it is and never edited: re-pointing a
  *             working hostname moves live traffic, a `blocked` one needs a human, and an entry with
  *             another origin is not the platform's (review M3).
+ * repointed — planning/68 §6.4 gap 1: the job named `repointFromOriginServer`, and the existing
+ *             entry (not `deleted`) forwarded to exactly that origin. This run PATCHed its
+ *             custom_origin_server to the job's customOriginServer and nothing else, so the SSL
+ *             settings and the certificate stay as they are. Any other origin is still `unchanged`.
  *
  * `originMatches` (review M3, upsert and get): the entry's custom_origin_server equals the job's
  * customOriginServer. False means the entry is NOT the platform's: the platform must never treat that
  * domain as live through it, and never delete it.
  */
-export type CustomHostnameUpsertAction = "created" | "recreated" | "unchanged";
+export type CustomHostnameUpsertAction = "created" | "recreated" | "unchanged" | "repointed";
 
 export type CustomHostnameUpsertResult =
   | {
@@ -402,21 +408,93 @@ async function deleteCustomHostnameById(
   return { status: "deleted" };
 }
 
+/**
+ * PATCH one custom hostname's origin by id. The body carries custom_origin_server ONLY: a PATCH that
+ * names `ssl` makes Cloudflare re-validate and re-issue the certificate, which a cross-cell move must
+ * not do (the certificate belongs to the hostname, not to the origin).
+ */
+async function patchCustomHostnameOrigin(
+  resolved: ResolvedCustomHostnameZone,
+  id: string,
+  customOriginServer: string,
+): Promise<{ patched: CustomHostnameView | null } | { error: string }> {
+  let response: Response;
+  try {
+    response = await fetch(`${customHostnamesPath(resolved.zoneId)}/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      headers: { ...authorizationHeaders(resolved.token), "content-type": "application/json" },
+      body: JSON.stringify({ custom_origin_server: customOriginServer }),
+    });
+  } catch (err) {
+    return { error: `could not reach Cloudflare to re-point the custom hostname: ${errorMessage(err)}` };
+  }
+  const body = (await response.json().catch(() => null)) as CloudflareEnvelope | null;
+  if (response.status === 401 || response.status === 403) {
+    return { error: `Cloudflare denied re-pointing the custom hostname in ${resolved.zone} — ${CUSTOM_HOSTNAME_SCOPE_HINT}${cloudflareMessage(body)}.` };
+  }
+  if (!response.ok || !body?.success) {
+    return { error: `re-pointing the custom hostname failed with HTTP ${response.status}${cloudflareMessage(body)}.` };
+  }
+  // Cloudflare answers with the edited entry. When that answer has no usable entry, the caller reads it back.
+  if (!body.result || typeof body.result !== "object") {
+    return { patched: null };
+  }
+  return { patched: customHostnameViewOf(body.result as CloudflareCustomHostname) };
+}
+
+/**
+ * Re-point `existing` from its current origin to `customOriginServer`, and report the entry as
+ * Cloudflare has it afterwards. The caller has checked that `existing` forwards to the job's
+ * repointFromOriginServer (the compare of the compare-and-swap).
+ */
+async function repointCustomHostname(
+  resolved: ResolvedCustomHostnameZone,
+  hostname: string,
+  existing: CustomHostnameView,
+  customOriginServer: string,
+): Promise<CustomHostnameUpsertResult> {
+  const patch = await patchCustomHostnameOrigin(resolved, existing.id, customOriginServer);
+  if ("error" in patch) {
+    return upsertFailure(hostname, `the custom hostname still forwards to ${existing.customOriginServer ?? "its old origin"}: ${patch.error}`);
+  }
+  let readBack = patch.patched;
+  if (readBack === null) {
+    const reread = await findCustomHostname(resolved, hostname);
+    if ("error" in reread) {
+      return upsertFailure(hostname, `Cloudflare accepted the re-point, but reading the entry back failed: ${reread.error}`);
+    }
+    if (reread.found === null) {
+      return upsertFailure(hostname, "Cloudflare accepted the re-point, but the entry is no longer in the zone.");
+    }
+    readBack = reread.found;
+  }
+  return {
+    ok: true,
+    op: "custom-hostname-upsert",
+    zone: resolved.zone,
+    hostname,
+    action: "repointed",
+    customHostname: readBack,
+    originMatches: customHostnameOriginMatches(readBack, customOriginServer),
+  };
+}
+
 function upsertFailure(hostname: string, detail: string): CustomHostnameUpsertResult {
   return { ok: false, op: "custom-hostname-upsert", hostname, detail };
 }
 
 /**
- * Create the custom hostname, or report the one that exists. See the header for the three branches.
- * Never edits an entry that is not `deleted`, and never touches any other custom hostname.
+ * Create the custom hostname, or report the one that exists. See the header for the branches.
+ * Edits an entry that is not `deleted` only to re-point it, and only when it forwards to the job's
+ * repointFromOriginServer. Never touches any other custom hostname.
  */
 export async function actuateCustomHostnameUpsert(params: CustomHostnameUpsertParams, env: Env): Promise<CustomHostnameUpsertResult> {
-  const { hostname, customOriginServer } = params;
+  const { hostname, customOriginServer, repointFromOriginServer } = params;
   const resolved = await resolveCustomHostnameZone(env);
   if ("error" in resolved) {
     return upsertFailure(hostname, resolved.error);
   }
-  const zoneRefusal = customHostnameZoneReason({ hostname, customOriginServer }, resolved.zone);
+  const zoneRefusal = customHostnameZoneReason({ hostname, customOriginServer, repointFromOriginServer }, resolved.zone);
   if (zoneRefusal !== null) {
     return upsertFailure(hostname, zoneRefusal);
   }
@@ -429,6 +507,16 @@ export async function actuateCustomHostnameUpsert(params: CustomHostnameUpsertPa
 
   if (existing !== null) {
     const originMatches = customHostnameOriginMatches(existing, customOriginServer);
+    // A cross-cell move: a live entry that still forwards to the other cell's origin is the platform's
+    // own entry for this site, so it is re-pointed. An entry that already forwards to
+    // customOriginServer falls through to `unchanged` below, so a re-run is a no-op.
+    const isRepointCandidate =
+      repointFromOriginServer !== undefined &&
+      existing.status !== "deleted" &&
+      customHostnameOriginMatches(existing, repointFromOriginServer);
+    if (isRepointCandidate) {
+      return repointCustomHostname(resolved, hostname, existing, customOriginServer);
+    }
     // Validating, active, blocked or pending_deletion, or a dead entry that is not the platform's:
     // report it as it is (see the action notes above). A foreign entry is never deleted (review M3).
     if (existing.status !== "deleted" || !originMatches) {
