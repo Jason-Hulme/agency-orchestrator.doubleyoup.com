@@ -262,9 +262,10 @@ Turn `enforce` on with `wrangler secret put IP_LOCK_MODE` (value `enforce`). Go
 back to `log` with `wrangler secret delete IP_LOCK_MODE`. With no secret the
 Worker runs in `log` mode and the `ip-lock-state` op answers `mode: log`.
 Switch order for a Worker that still has the old `IP_LOCK_MODE = "log"` var:
-deploy this build first (it has no such var), then put the secret. Not yet
-verified on a live Worker: what Cloudflare does when a secret and a var share
-the name, so do not put the secret before this build is deployed.
+deploy this build first (it has no such var), then put the secret. A deploy of
+any build that still defines the var replaces (deletes) the secret, so the
+Worker silently goes back to `log`. After such a deploy (an unsynced fork or a
+rollback to an older version), put the secret again.
 
 The platform uses three signed ops for the lock:
 
