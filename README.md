@@ -288,6 +288,11 @@ and one op finds your own rules that still name an old cell IP:
   deny. IP, User-Agent and query bans, the ban list rules, the country block,
   the xmlrpc and probe-path rules and the rate limits are not exempted. Without the
   key, every rule text is the same as before. Send the key only after the list exists.
+  `waf-rule-upsert` takes the same optional `cellEgressList: true` and applies it to
+  its three rules (`doubleyoup-wpadmin-geo`, `doubleyoup-login-gate`,
+  `doubleyoup-frontend-geo`). Send it on every `waf-rule-upsert` for a zone that
+  `waf-edge-sync` wrote with the key: a run without it writes those three rules back
+  without the exemption.
 - `waf-cell-ip-audit` `{zone, currentIps, retiredIps}`: read-only. It reads the
   zone's custom rules and, for each rule that the platform did not write, reports
   an `ip.src` set or comparison that holds a retired IP (or a CIDR that covers one)
