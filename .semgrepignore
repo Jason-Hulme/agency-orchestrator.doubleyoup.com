@@ -25,6 +25,7 @@ coverage/
 .policy-as-code/.semgrep/dy-no-wrangler-bundle-config.toml
 .policy-as-code/.semgrep/dy-no-wrangler-bundle-config.json
 .policy-as-code/.semgrep/dy-github-actions.test.yaml
+.policy-as-code/.semgrep/dy-workflow-script-context-injection.test.yaml
 .policy-as-code/.semgrep/dy-public-route-allowlist.ts
 .policy-as-code/.semgrep/dy-ssh-hostkey-check-off.sh
 .policy-as-code/.semgrep/dy-uncapped-request-body.ts
