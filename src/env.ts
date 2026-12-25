@@ -54,7 +54,10 @@ export interface Env {
   // The agency's own admin IPs (secret): IPv4, IPv6 or CIDR, comma separated. The setup page, its
   // onboarding calls and /enroll-host accept these callers. Setup cannot complete while it is empty.
   ALLOWED_ADMIN_IPS?: string;
+  // Optional SECRET, never a wrangler.toml [vars] entry (a var is reset by every deploy, hub#1291). Unset means `log`.
   // `log` (default; also for an unset or unknown value) only logs a miss. `enforce` answers a miss with a bare 404.
+  // Turn on: deploy this build first, then put the secret IP_LOCK_MODE with the value `enforce`.
+  // Go back to `log`: delete the secret.
   IP_LOCK_MODE?: string;
   // Holds one value: the cell egress IPs with a version and an update time, written by the signed op
   // ip-lock-cell-ips-set. /media/* accepts these callers. Declared in wrangler.toml without an id, so

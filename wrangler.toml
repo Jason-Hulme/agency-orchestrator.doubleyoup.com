@@ -15,7 +15,6 @@
 #     MEDIA_HOSTMAP_KV_ID  optional (hub#133): the id of the HOSTMAP KV namespace (unset = the namespace titled HOSTMAP)
 #     MEDIA_ACCOUNT_ID     optional (hub#133): the account of the media Worker + HOSTMAP (unset = the token's only account; refused when the token sees several)
 #     PLATFORM_IPS   (hub#837) the platform's egress IPs, comma separated: /actuate, /health and the onboarding routes accept them
-#     IP_LOCK_MODE   (hub#837) `log` (default) logs a caller outside its route's list; `enforce` answers it with a bare 404
 #
 #   Rate limits (hub#840, [[ratelimits]] below): CALLER_LIMIT_SETUP, CALLER_LIMIT_ACTUATE, CALLER_LIMIT_SITE, CALLER_LIMIT_SESSION_MCP, CALLER_LIMIT_SESSION_MCP_IP
 #
@@ -33,6 +32,11 @@
 #       wrangler secret put ALLOWED_ADMIN_IPS # your office IPs: IPv4, IPv6 or CIDR, comma separated. The setup page,
 #                                             # its onboarding calls and /enroll-host accept these callers. The setup
 #                                             # page shows the command with your current IP filled in.
+#     IP_LOCK_MODE (hub#837, hub#1291), OPTIONAL, set per agency. Unset means `log`: a caller outside its route's
+#       list is only logged. `enforce` answers it with a bare 404. It is a secret, not a var, so a redeploy and a
+#       fork sync keep it. Deploy this build first, then put the secret:
+#       wrangler secret put IP_LOCK_MODE      # value: enforce
+#       wrangler secret delete IP_LOCK_MODE   # back to log
 #     Agency service credentials (the agency's own accounts):
 #       wrangler secret put GCP_SERVICE_ACCOUNT_KEY   # the full service-account JSON
 #       wrangler secret put S3_ACCESS_KEY_ID
@@ -101,12 +105,13 @@ APP_BASE_URL = "https://hosting.aireply.ai"
 # MEDIA_HOSTMAP_KV_ID = "<32-hex id of your HOSTMAP namespace>"
 # MEDIA_ACCOUNT_ID = "<32-hex id of the account of your media Worker>"
 # The IP lock (hub#837, src/ip-lock.ts). PLATFORM_IPS is the platform's own egress, the same for every
-# agency. IP_LOCK_MODE stays `log` until the logs show no legitimate caller outside its list.
+# agency. IP_LOCK_MODE is NOT a var (hub#1291): a var here is reset by every deploy and fork sync, so no
+# single agency could stay on `enforce`. An agency sets it as a Worker secret (see the secrets list at the
+# top); unset means `log`. Do not add it back to [vars]: test/ip-lock.test.ts fails if you do.
 # The platform control plane moved to a new Google project, with egress 34.116.116.128. Both addresses
 # are listed: 34.116.81.90 is the old VM, the fallback for 7 days after the move. A later issue removes
 # 34.116.81.90 once the move is done.
 PLATFORM_IPS = "34.116.81.90,34.116.116.128"
-IP_LOCK_MODE = "log"
 
 # ── IP lock: the cell list (KV) ──────────────────────────────────────────────
 # IP_LOCK holds one value: the agency's cell egress IPs that /media/* accepts, with a version and an
