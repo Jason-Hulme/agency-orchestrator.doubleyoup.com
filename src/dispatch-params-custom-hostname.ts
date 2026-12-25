@@ -31,6 +31,14 @@ export interface CustomHostnameUpsertParams {
   hostname: string;
   /** The cell's origin host in the agency zone (Cell.originHost), e.g. "cell-<region>-origin.<zone>". */
   customOriginServer: string;
+  /**
+   * planning/68 §6.4 gap 1, a cross-cell site move: the origin host the existing entry is EXPECTED to
+   * forward to now (the other cell's Cell.originHost). An existing entry is re-pointed to
+   * customOriginServer only when it still forwards to exactly this origin (compare-and-swap), so an
+   * entry the platform did not make for this move is never edited. Same grammar and zone rule as
+   * customOriginServer, and never equal to it.
+   */
+  repointFromOriginServer?: string;
 }
 
 /** custom-hostname-get: read one custom hostname, and say whether its origin is this cell's (review M3). */
@@ -127,8 +135,35 @@ function validateCustomHostnameWithOriginParams(raw: unknown): ParamsVerdict<{ h
   };
 }
 
+/**
+ * The upsert takes the two shared keys plus the optional `repointFromOriginServer`. The get and delete
+ * validators keep the exact two-key rule above, so only the upsert can ever re-point an entry.
+ */
 export function validateCustomHostnameUpsertParams(raw: unknown): ParamsVerdict<CustomHostnameUpsertParams> {
-  return validateCustomHostnameWithOriginParams(raw);
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    return { ok: false, reason: "params must be a JSON object" };
+  }
+  const record = raw as Record<string, unknown>;
+  if (!("repointFromOriginServer" in record)) {
+    return validateCustomHostnameWithOriginParams(raw);
+  }
+  const unknownKey = unknownCustomHostnameKeyReason(record, ["hostname", "customOriginServer", "repointFromOriginServer"]);
+  if (unknownKey !== null) {
+    return { ok: false, reason: unknownKey };
+  }
+  const { repointFromOriginServer, ...sharedKeys } = record;
+  const shared = validateCustomHostnameWithOriginParams(sharedKeys);
+  if (!shared.ok) {
+    return shared;
+  }
+  if (!isCustomHostnameFqdn(repointFromOriginServer)) {
+    return { ok: false, reason: `repointFromOriginServer ${CUSTOM_HOSTNAME_RULE}` };
+  }
+  // A re-point to the origin it already has is no move at all; a caller that sends one has its cells wrong.
+  if (repointFromOriginServer === shared.params.customOriginServer) {
+    return { ok: false, reason: "repointFromOriginServer must differ from customOriginServer" };
+  }
+  return { ok: true, params: { ...shared.params, repointFromOriginServer } };
 }
 
 export function validateCustomHostnameGetParams(raw: unknown): ParamsVerdict<CustomHostnameGetParams> {
@@ -144,17 +179,22 @@ export function validateCustomHostnameDeleteParams(raw: unknown): ParamsVerdict<
  *   - the hostname is a CUSTOMER domain, so it is neither the agency zone nor a name under it (an
  *     agency's own hosts are DNS records in its zone, not custom hostnames);
  *   - the custom origin server is a name strictly under the agency zone. Cloudflare forwards a custom
- *     hostname only to a proxied record in the same account, and the cell's origin host is one.
+ *     hostname only to a proxied record in the same account, and the cell's origin host is one;
+ *   - the re-point origin (upsert only), when present, is a name strictly under the agency zone too:
+ *     a move between two cells of the same agency zone is the only move that keeps the customer's CNAME.
  */
-export function customHostnameZoneReason(params: { hostname: string; customOriginServer?: string }, zone: string): string | null {
+export function customHostnameZoneReason(
+  params: { hostname: string; customOriginServer?: string; repointFromOriginServer?: string },
+  zone: string,
+): string | null {
   if (isNameAtOrUnderZone(params.hostname, zone)) {
     return `hostname must not be the agency zone ${zone} or a name under it`;
   }
-  if (params.customOriginServer === undefined) {
-    return null;
-  }
-  if (!params.customOriginServer.endsWith(`.${zone}`)) {
+  if (params.customOriginServer !== undefined && !params.customOriginServer.endsWith(`.${zone}`)) {
     return `customOriginServer must be a name under the agency zone ${zone}`;
+  }
+  if (params.repointFromOriginServer !== undefined && !params.repointFromOriginServer.endsWith(`.${zone}`)) {
+    return `repointFromOriginServer must be a name under the agency zone ${zone}`;
   }
   return null;
 }
