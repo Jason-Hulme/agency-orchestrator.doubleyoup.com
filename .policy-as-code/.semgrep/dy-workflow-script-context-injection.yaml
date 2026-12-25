@@ -1,0 +1,46 @@
+# Port of infra's dy-workflow-script-context-injection (infra e2403300, hub#505; hub#1324, hub#446).
+#
+# Complements dy-github-actions.yaml, which flags only the `github` context in a `run:` script and in an
+# actions/github-script `script:`. An intermediate value reaches the same sink through the `env`, `steps`,
+# `needs` and `inputs` contexts: `env: {T: ${{ github.event.pull_request.title }}}` followed by
+# `run: echo "${{ env.T }}"` pastes the PR title into the shell script. An intermediate value must be read at
+# runtime, as "$T" in a shell or process.env.T in actions/github-script, not pasted back with `${{ env.T }}`.
+#
+# Only the two sinks are matched. `${{ env.X }}` in `with:`, `env:` or a job `outputs:` value is not code
+# and stays allowed.
+#
+# CASE. GitHub reads context names and action names without regard to case, so the regexes are
+# case-insensitive (`(?i)`), as in dy-github-actions.yaml (agency-orchestrator#80).
+rules:
+  - id: dy-workflow-script-context-injection
+    message: >-
+      Do not interpolate event data or indirect inputs into executable workflow code.
+      Pass values through env and read the environment at runtime: "$VALUE" in a shell,
+      or process.env.VALUE in actions/github-script. Bracket notation and function wrappers
+      do not make interpolated data safe.
+    severity: ERROR
+    languages: [yaml]
+    paths:
+      include:
+        - "/.github/"
+        - "*.test.yaml"
+    patterns:
+      - pattern-inside: 'steps: [...]'
+      - pattern-either:
+          - pattern: 'run: $SCRIPT'
+          - patterns:
+              - pattern-inside: |
+                  uses: $ACTION
+                  ...
+              - metavariable-regex:
+                  metavariable: $ACTION
+                  regex: (?i)^actions/github-script@.*
+              - pattern-inside: |
+                  with:
+                    ...
+              - pattern: 'script: $SCRIPT'
+      # The lookbehind keeps a property of another context (`matrix.env.x`) from matching as `env`.
+      - metavariable-regex:
+          metavariable: $SCRIPT
+          regex: >-
+            (?is).*\$\{\{(?:(?!\}\}).)*(?<![\w.])(?:github\s*(?:\.\s*(?:event|head_ref)\b|\[\s*['"](?:event|head_ref)['"]\s*\])|(?:env|steps|needs|inputs)\s*(?:\.|\[))(?:(?!\}\}).)*\}\}

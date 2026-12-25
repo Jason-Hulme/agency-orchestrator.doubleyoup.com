@@ -1,0 +1,106 @@
+# Fixture for dy-workflow-script-context-injection.yaml. semgrep test reads it; GitHub never runs it.
+name: Injection fixtures
+on: pull_request
+permissions:
+  contents: read
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      # ruleid: dy-workflow-script-context-injection
+      - run: echo "${{ github.event.pull_request.title }}"
+      # ruleid: dy-workflow-script-context-injection
+      - run: echo "${{ github['event']['pull_request']['title'] }}"
+      # ruleid: dy-workflow-script-context-injection
+      - run: echo "${{ toJSON(github.event) }}"
+      # ruleid: dy-workflow-script-context-injection
+      - run: echo "${{ format('{0}', github.event.body) }}"
+      # ruleid: dy-workflow-script-context-injection
+      - run: echo "${{ github['head_ref'] }}"
+      # ruleid: dy-workflow-script-context-injection
+      - run: echo "${{ env.TITLE }}"
+      # ruleid: dy-workflow-script-context-injection
+      - run: echo "${{ steps.previous.outputs.title }}"
+      # ruleid: dy-workflow-script-context-injection
+      - run: echo "${{ needs.build.outputs.title }}"
+      # ruleid: dy-workflow-script-context-injection
+      - run: echo "${{ inputs.title }}"
+      # ruleid: dy-workflow-script-context-injection
+      - run: echo "${{ ENV.TITLE }}"
+      # ruleid: dy-workflow-script-context-injection
+      - run: echo "${{ Steps.previous.outputs.title }}"
+      # ruleid: dy-workflow-script-context-injection
+      - run: echo "${{ NEEDS.build.outputs.title }}"
+      # ruleid: dy-workflow-script-context-injection
+      - run: echo "${{ INPUTS.title }}"
+      # ruleid: dy-workflow-script-context-injection
+      - run: echo "${{ format('{0}', env.TITLE) }}"
+      # ok: dy-workflow-script-context-injection
+      - run: echo "${{ github.sha }}"
+      # ok: dy-workflow-script-context-injection
+      - run: echo "${{ matrix.php }}"
+      # ok: dy-workflow-script-context-injection
+      - run: echo "${{ matrix.env.name }}"
+      - env:
+          TITLE: ${{ github.event.pull_request.title }}
+        # ok: dy-workflow-script-context-injection
+        run: printf '%s\n' "$TITLE"
+      - uses: actions/github-script@0123456789012345678901234567890123456789
+        with:
+          # ruleid: dy-workflow-script-context-injection
+          script: console.log('${{ github.event.issue.title }}')
+      - uses: actions/github-script@0123456789012345678901234567890123456789
+        with:
+          # ruleid: dy-workflow-script-context-injection
+          script: console.log('${{ toJSON(github["event"]) }}')
+      - uses: actions/github-script@0123456789012345678901234567890123456789
+        with:
+          # ruleid: dy-workflow-script-context-injection
+          script: console.log('${{ env.TITLE }}')
+      - uses: actions/github-script@0123456789012345678901234567890123456789
+        with:
+          # ruleid: dy-workflow-script-context-injection
+          script: console.log('${{ steps.previous.outputs.title }}')
+      - uses: actions/github-script@0123456789012345678901234567890123456789
+        with:
+          # ruleid: dy-workflow-script-context-injection
+          script: console.log('${{ needs.build.outputs.title }}')
+      - uses: actions/github-script@0123456789012345678901234567890123456789
+        with:
+          # ruleid: dy-workflow-script-context-injection
+          script: console.log('${{ inputs.title }}')
+      - uses: Actions/Github-Script@0123456789012345678901234567890123456789
+        with:
+          # ruleid: dy-workflow-script-context-injection
+          script: console.log('${{ ENV.TITLE }}')
+      - uses: actions/github-script@0123456789012345678901234567890123456789
+        env:
+          TITLE: ${{ github.event.issue.title }}
+        with:
+          # ok: dy-workflow-script-context-injection
+          script: console.log(process.env.TITLE)
+      - uses: actions/github-script@0123456789012345678901234567890123456789
+        with:
+          # ok: dy-workflow-script-context-injection
+          script: console.log('${{ github.sha }}', '${{ matrix.php }}')
+      - uses: example/not-code@0123456789012345678901234567890123456789
+        with:
+          # ok: dy-workflow-script-context-injection
+          script: ${{ github.event.issue.title }}
+      - uses: example/not-code@0123456789012345678901234567890123456789
+        with:
+          # ok: dy-workflow-script-context-injection
+          script: ${{ env.TITLE }}
+      - uses: example/not-code@0123456789012345678901234567890123456789
+        with:
+          # ok: dy-workflow-script-context-injection
+          project_id: ${{ env.GCP_PROJECT }}
+  outputs-fixture:
+    runs-on: ubuntu-latest
+    outputs:
+      # ok: dy-workflow-script-context-injection
+      docs_only: ${{ steps.changed-files.outputs.docs_only }}
+    steps:
+      - id: changed-files
+        # ok: dy-workflow-script-context-injection
+        run: echo "docs_only=true" >> "$GITHUB_OUTPUT"
