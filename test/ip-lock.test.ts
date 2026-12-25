@@ -252,6 +252,12 @@ describe("ip-lock matcher", () => {
     expect(warnSpy).not.toHaveBeenCalled();
   });
 
+  it("defines no IP_LOCK_MODE var in wrangler.toml, so a deploy never resets an agency's secret (hub#1291)", () => {
+    // Any uncommented `IP_LOCK_MODE = ...` line counts, in [vars] or in any other table such as [env.x.vars].
+    const varLine = wranglerTomlText.match(/^\s*IP_LOCK_MODE\s*=.*$/m);
+    expect(varLine?.[0]).toBeUndefined();
+  });
+
   it("refuses a prefix on a caller address and an over-long value", () => {
     expect(parseIpAddress("192.0.2.0/24")).toBeNull();
     expect(parseIpNetwork("1".repeat(100))).toBeNull();
