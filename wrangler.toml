@@ -34,7 +34,7 @@
 #                                             # page shows the command with your current IP filled in.
 #     IP_LOCK_MODE (hub#837, hub#1291), OPTIONAL, set per agency. Unset means `log`: a caller outside its route's
 #       list is only logged. `enforce` answers it with a bare 404. It is a secret, not a var, so a redeploy and a
-#       fork sync keep it. Deploy this build first, then put the secret:
+#       fork sync keep it. Deploy this version first, then put the secret:
 #       wrangler secret put IP_LOCK_MODE      # value: enforce
 #       wrangler secret delete IP_LOCK_MODE   # back to log
 #     Agency service credentials (the agency's own accounts):
