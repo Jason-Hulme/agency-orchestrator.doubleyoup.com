@@ -107,19 +107,12 @@ class FakeApp {
     const cell = this.cells.get(cellId)!;
     cell.seq += 1;
     const previous = cell.sites.get(siteId);
-    let generation = previous?.generation ?? 1;
-    let generationRevision = previous?.generationRevision ?? 1;
-    const targetRevision = (previous?.targetRevision ?? 0) + 1;
-    if (previous !== undefined && change.host !== undefined && change.host !== previous.host) {
-      generation += 1;
-      generationRevision = targetRevision;
-    }
     const next: FakeSite = {
       siteId,
       cellSeq: cell.seq,
-      targetRevision,
-      generation,
-      generationRevision,
+      targetRevision: 0,
+      generation: 0,
+      generationRevision: 0,
       monitored: true,
       reason: null,
       host: `${siteId}.customer-site.com`,
@@ -127,10 +120,35 @@ class FakeApp {
       ...(previous ?? {}),
       ...change,
     };
+    // Revision and generation come from app's own nextTargetVersion, so the feed has app's real shape: a site
+    // that is not monitored at first sight gets generation 0, and a start of monitoring raises the generation.
+    let storedVersion: appRules.StoredTargetVersion | null = null;
+    if (previous !== undefined) {
+      storedVersion = {
+        cellId,
+        agencyAccountId: AGENCY,
+        monitored: previous.monitored,
+        reason: previous.reason,
+        host: previous.monitored ? previous.host : null,
+        redirectHosts: previous.monitored ? previous.redirectHosts : [],
+        targetRevision: previous.targetRevision,
+        generation: previous.generation,
+        generationRevision: previous.generationRevision,
+      };
+    }
+    const computedTarget: appRules.ComputedUptimeTarget = {
+      cellId,
+      agencyAccountId: AGENCY,
+      monitored: next.monitored,
+      reason: next.reason as appRules.UptimeNotMonitoredReason | null,
+      host: next.monitored ? next.host : null,
+      redirectHosts: next.monitored ? next.redirectHosts : [],
+    };
+    const version = appRules.nextTargetVersion(storedVersion, computedTarget);
     next.cellSeq = cell.seq;
-    next.targetRevision = targetRevision;
-    next.generation = generation;
-    next.generationRevision = generationRevision;
+    next.targetRevision = version.targetRevision;
+    next.generation = version.generation;
+    next.generationRevision = version.generationRevision;
     cell.sites.set(siteId, next);
   }
 
@@ -564,6 +582,37 @@ describe("uptime cell: targets change, move and go", () => {
       clock.set(slotOf(start) + 4 * UPTIME_SLOT_MS + 1_000);
       const history = harness.engine.history("cell-leave", "l1", "24h")!;
       expect(history.coverage).toMatchObject({ expectedChecks: 1, measuredChecks: 1, gapBuckets: 0, monitoredNow: false });
+    });
+  });
+
+  it("a new site that app does not monitor at first sight (generation 0) does not block the feed, then starts monitoring", async () => {
+    const start = baseSlot() + 10_000;
+    const clock = fakeClock(start);
+    const app = new FakeApp(clock);
+    const network = new FakeNetwork(clock);
+    app.addCell("cell-new");
+    // app's real shape: the first target of a provisioning site is not monitored and has generation 0.
+    app.upsertSite("cell-new", "p1", { monitored: false, reason: "provisioning" });
+    app.upsertSite("cell-new", "ok1", {});
+    expect(app.cells.get("cell-new")!.sites.get("p1")!.generation).toBe(0);
+    await withCell({ clock, app, network }, async (make) => {
+      const harness = make();
+      await harness.engine.sync("cell-new");
+      await runDueAlarms(harness, clock);
+      // The page with the generation-0 entry is accepted: the site after it is monitored and nothing is in error.
+      expect(network.checksOf("ok1.customer-site.com")).toBe(1);
+      expect(network.checksOf("p1.customer-site.com")).toBe(0);
+      expect(harness.engine.history("cell-new", "ok1", "24h")!.coverage.lastManifestError).toBeNull();
+
+      // Provisioning ends: app starts monitoring with generation 1, and the next slot probes and reports it.
+      app.upsertSite("cell-new", "p1", { monitored: true, reason: null });
+      expect(app.cells.get("cell-new")!.sites.get("p1")!.generation).toBe(1);
+      clock.set(slotOf(start) + UPTIME_SLOT_MS + 1_000);
+      harness.alarms.at = clock.now();
+      await runDueAlarms(harness, clock);
+      expect(network.checksOf("p1.customer-site.com")).toBe(1);
+      expect(app.applied.filter((report) => report.siteId === "p1")).toHaveLength(1);
+      expect(app.rejected).toHaveLength(0);
     });
   });
 

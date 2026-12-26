@@ -335,6 +335,12 @@ describe("uptime protocol: app's answers", () => {
     expect(verdict.value.entries[3]).toMatchObject({ monitored: false, refusedHost: true });
     expect(parseUptimeManifestPage(page, "c2").ok).toBe(false);
     expect(parseUptimeManifestPage({ ...page, entries: [page.entries[1], page.entries[0]] }, "c1").ok).toBe(false);
+
+    // app's generation 0 (a site never monitored yet) is valid only on a not-monitored entry.
+    const neverMonitored = { siteId: "s5", cellSeq: 5, targetRevision: 1, generation: 0, monitored: false, reason: "provisioning", host: null, redirectHosts: [] };
+    expect(parseUptimeManifestPage({ ...page, entries: [neverMonitored] }, "c1").ok).toBe(true);
+    const monitoredWithZero = { ...page.entries[0], cellSeq: 5, generation: 0 };
+    expect(parseUptimeManifestPage({ ...page, entries: [monitoredWithZero] }, "c1").ok).toBe(false);
   });
 
   it("parses report results; applied, duplicate and rejected are final, an index outside the batch is refused", () => {

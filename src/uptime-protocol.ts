@@ -188,11 +188,18 @@ function parseManifestEntry(raw: unknown): ParseVerdict<UptimeManifestEntry> {
   if (!isWholeNumberInRange(raw.targetRevision, 1, SEQUENCE_MAX)) {
     return { ok: false, reason: "a manifest entry has no valid targetRevision" };
   }
-  if (!isWholeNumberInRange(raw.generation, 1, SEQUENCE_MAX)) {
-    return { ok: false, reason: "a manifest entry has no valid generation" };
-  }
   if (typeof raw.monitored !== "boolean") {
     return { ok: false, reason: "a manifest entry has no monitored flag" };
+  }
+  // app gives generation 0 to a site that has never been monitored (its first target was provisioning, no-host,
+  // stopped...: app's nextTargetVersion). A monitored entry always has generation 1 or more, which app's report
+  // validator needs, so only a not-monitored entry may carry 0.
+  let lowestGeneration = 1;
+  if (!raw.monitored) {
+    lowestGeneration = 0;
+  }
+  if (!isWholeNumberInRange(raw.generation, lowestGeneration, SEQUENCE_MAX)) {
+    return { ok: false, reason: "a manifest entry has no valid generation" };
   }
   const base = {
     siteId: raw.siteId,
