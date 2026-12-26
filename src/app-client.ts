@@ -42,10 +42,20 @@ interface TokenResponse {
   expires_in?: number;
 }
 
+// agency-orchestrator#255: drop the cached token after app answered 401 to it, so the next call mints a new one
+// (app's uptime protocol: "retry after a 401, get a new token first").
+export function invalidateAppAccessToken(rejectedToken: string): void {
+  if (cachedToken !== null && cachedToken.accessToken === rejectedToken) {
+    cachedToken = null;
+  }
+}
+
 // Return a valid app access token, reusing the cached one until it is within
 // EXPIRY_SKEW_SECONDS of expiry. Throws on any non-2xx or malformed response so
-// callers can surface a clear failure.
-export async function getAppAccessToken(env: Env): Promise<string> {
+// callers can surface a clear failure. agency-orchestrator#255: `signal` bounds the
+// token exchange too, so a caller with a deadline (the uptime alarms) is never held
+// by a slow /oauth/token.
+export async function getAppAccessToken(env: Env, signal?: AbortSignal): Promise<string> {
   const now = Date.now();
   if (cachedToken && now < cachedToken.usableUntilMs) {
     return cachedToken.accessToken;
@@ -66,6 +76,7 @@ export async function getAppAccessToken(env: Env): Promise<string> {
       accept: "application/json",
     },
     body: form.toString(),
+    signal,
   });
 
   if (!response.ok) {
@@ -93,9 +104,10 @@ export async function getAppAccessToken(env: Env): Promise<string> {
 
 // Make an authenticated call to our app, attaching the Direction-A bearer token.
 // Thin wrapper over fetch: resolves the token (from cache or a fresh exchange),
-// sets Authorization, and lets the caller inspect the raw Response.
+// sets Authorization, and lets the caller inspect the raw Response. A `signal` in
+// `init` bounds the token exchange as well as the call (agency-orchestrator#255).
 export async function callApp(env: Env, path: string, init: RequestInit = {}): Promise<Response> {
-  const token = await getAppAccessToken(env);
+  const token = await getAppAccessToken(env, init.signal ?? undefined);
   const url = `${stripTrailingSlash(env.APP_BASE_URL)}${path}`;
 
   const headers = new Headers(init.headers);

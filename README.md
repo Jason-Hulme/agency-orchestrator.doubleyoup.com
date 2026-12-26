@@ -197,6 +197,7 @@ npm run deploy
 | `POST /media/sign-put`, `/media/replace`, `/media/delete`, `/media/rename`, `/media/list` | hub#222: the site-facing media API. A site's mu-plugin calls it with its own credential; the backup runner calls `/media/sign-put` and `/media/replace` with a restore token (see [Media soft delete](#media-soft-delete) and [Restore write credential](#restore-write-credential-media-restore-write-credential)) |
 | `POST /media/backup-actuate` | agency-orchestrator#122: the cell's backup runner redeems a signed `media-backup-read-credential`, `media-backup-drive-token`, `media-backup-full-archive-read` or `media-restore-write-credential` job (see [Backup runner route](#backup-runner-route)) |
 | `POST /mcp` | agency-orchestrator#203: the relay of site-scoped session MCP calls (see [Session MCP relay](#session-mcp-relay)) |
+| cron `*/5 * * * *` | agency-orchestrator#255: the uptime discovery tick (see [Uptime monitoring](#uptime-monitoring)). No HTTP route |
 
 > `POST /complete` re-validates and calls our app's `onboarding-complete` route
 > (now live). It stays resilient — if that callback is ever unreachable it still
@@ -1171,6 +1172,81 @@ instances of the key's own project and zone.
 
 `gcp-instance-get` also answers `tags`: the VM's network tags in Google's order, `[]` for none, `null` when not
 found or when Google's answer is not a shape the Worker understands. It is read-only and takes no new param.
+
+## Uptime monitoring
+
+agency-orchestrator#255 (doubleyoup#22). The Worker checks the production homepage of every monitored site of the
+agency every 5 minutes and keeps the response-time history. app keeps only the latest state, the outage incidents and
+the alerts. The protocol is app's `docs/uptime-monitoring.md`; nothing here is in `@doubleyoup/contracts`.
+
+**What a check measures (the vantage point).** One unauthenticated `GET https://<host>/` from the Cloudflare edge
+location that runs this Worker. A homepage that Cloudflare serves from cache answers from the edge without reaching the
+origin. So a check measures public-edge reachability and latency, **not origin health, not page load time and not a
+multi-region browser SLA**. Latency is the time from the start of the first request to the final response headers.
+
+**How it runs.**
+
+- The cron trigger (`[triggers]` in `wrangler.toml`) ticks one `UptimeDiscovery` Durable Object every 5 minutes. It
+  walks `GET /api/agency/uptime/cells` a page at a time (100 cells, 5 pages per invocation, a stored cursor) and starts
+  one `UptimeCell` object per listed cell. A cell that a complete walk no longer lists is stopped. A failed page never
+  stops a cell.
+- Each `UptimeCell` (`src/uptime-cell.ts`) runs on its own alarm, so a slow cell never holds another. Per 5-minute slot
+  it reads its manifest (`since` stored; again while `hasMore` or `reconcilePending`, at most 20 reads per slot), then
+  probes its sites in batches of 48 with at most 6 in flight, least recently checked first. A probe is claimed before
+  it starts, so a duplicate or retried alarm never checks a site twice in a slot. Missed slots are not replayed: a late
+  wake-up checks the current slot only, and the missed slots are gaps.
+- A failed manifest read is not a gap: the checks continue from the cached manifest. A new generation (host or cell
+  change) restarts the site's observation; a check of the old host that was in flight is dropped, never reported.
+
+**The probe** (`src/uptime-probe.ts`): only `accept` and a fixed `user-agent` header, never a token, cookie or agency
+secret. 10 seconds for the whole chain; at most 3 redirects, each only to `https://` on the default port and only to
+the site's own registered hosts. Each response body is cancelled once its headers arrive, and no content is kept.
+The host and every redirect host must be a public DNS name (no IP literal, port, single label or private-use top label
+such as `.internal` or `.local`). A public name that resolves to a private address is refused by the Workers runtime
+itself: a Worker's outbound fetch cannot reach private, loopback or link-local networks. Success is a final 2xx. A
+non-2xx answer, a DNS, TLS or connect error, a timeout, a refused redirect and a Cloudflare challenge
+(`cf-mitigated: challenge`) are failed checks with that category. Nothing bypasses the site's WAF: a site whose WAF
+challenges this Worker shows as failing with `challenge`.
+
+**History and retention.** Each check (24 hours) and an hourly aggregate per site (30 days) are in the cell object's
+SQLite storage, with the site's monitoring intervals. Each new slot deletes at most 2,000 expired rows per table.
+A failed check stays a failed check in the aggregate; a slot with no check is a gap (`checks < expected`), never uptime.
+
+**Reports to app.** Each invocation sends its reports, with any queued ones, in one batch of at most 200. A report app
+did not accept (5xx, 401, network) goes into a bounded retry queue (64 per site, 20,000 per cell) with a backoff from
+30 seconds to 5 minutes. A queued report that only repeats a state (up after up, a failure during an open outage) is
+replaced by the next report of the same site, so the queue holds the transitions and the latest check, and app opens
+and closes the same incidents once it answers again. A report older than 23 hours is dropped (app refuses reports
+older than 24 hours). Every drop is counted and logged. Raw history is never uploaded.
+
+**Reading the history:** the signed op `uptime-history-get` only (params `cellId`, `siteId`, `range` `24h` or `30d`;
+twin of app's validator in `src/dispatch-params-uptime.ts`). The orchestrator relays app's signed job to `/actuate`.
+The answer is the history of exactly that site from exactly that cell's object: 288 five-minute or 720 one-hour
+buckets, plus a `coverage` object with the report queue length, dropped reports and the last manifest and report
+errors, so a delivery backlog is never shown as healthy. A cell this Worker does not monitor answers
+`{ ok: false, reason: "no-history" }`. There is no HTTP route for uptime data.
+
+**Setup.** None per agency or per cell: `wrangler.toml` declares both Durable Object classes (migration `v2`) and the
+cron, with no account id. The cron does nothing until `DY_CLIENT_ID` and `DY_CLIENT_SECRET` are set.
+
+**Cost per monitored site** (Workers Paid plan prices, 2026):
+
+| Item | Per site per day | Notes |
+| --- | --- | --- |
+| Homepage requests to the site | 288 (+1 per redirect hop) | At the site's own Cloudflare edge. A cached homepage does not reach the origin; an uncached one costs one origin request each |
+| Worker subrequests | 288-1,152 | Inside the alarm invocations; subrequests are not billed separately |
+| Durable Object alarm invocations | about 6 (288 checks / 48 per invocation) | Plus a fixed 288 per cell per day (one per slot), and 288 manifest reads and about 288 report POSTs per cell per day, shared by its sites |
+| Durable Object rows written | about 3-4 per check: the sample, the hourly aggregate, the site row (and a queue row only while app fails) | About 1,000 rows a day |
+| Durable Object storage | about 288 samples × ~100 B + 720 hourly rows × ~80 B: about 90 KB | Bounded by retention |
+| Reports to app | 288 small JSON reports, batched up to 200 per POST | No samples are uploaded |
+
+**Measured capacity limit.** One invocation starts at most 48 probes, and the cell starts a new invocation at once
+while the slot has work left. In the Worker test runtime with a fake network, one 130-site cell finished its slot in
+3 invocations. The real limit depends on the sites' latency: with 6 probes in flight and a typical 0.3-1 s homepage,
+one invocation checks its 48 sites in about 2.5-8 seconds, so one cell checks roughly 1,400-4,800 sites per 5-minute
+slot. A site that never answers holds a probe for the full 10 seconds, and no new probe starts after 45 seconds of an
+invocation, so a cell whose sites all time out checks about 150 sites per slot. Past that limit the sites checked least recently go first and the missed checks show as
+gaps (coverage below 100 %), never as uptime. This limit was not measured against real sites.
 
 ## Local dev
 

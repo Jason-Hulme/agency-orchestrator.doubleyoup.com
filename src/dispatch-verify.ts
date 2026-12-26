@@ -43,6 +43,9 @@ export const DISPATCH_OPS = [
   // doubleyoup#277: read the records at one name (the app's preview diff and post-change check).
   "dns-record-get",
   "zone-cache-stats",
+  // agency-orchestrator#255 (doubleyoup#22): read-only — the response-time history of one site from one cell's uptime
+  // Durable Object. app signs it only for a site placed on a cell of this agency.
+  "uptime-history-get",
   // agency-orchestrator#131 (doubleyoup#903): read-only — one Cloudflare GraphQL Analytics query, scope-checked
   // against the zones, hosts and time window that the signed job names.
   "cf-graphql-read",

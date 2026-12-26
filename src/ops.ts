@@ -130,6 +130,8 @@
 // with another dy-spec; `cloudrun-pwt-delete` treats an absent service as "already-absent".
 // `software-inventory-get` (app#236 Zero Wire, actuate-software-inventory.ts) is a read: one fixed GET of a
 // node's inventory report, directly or through its cell's relay.
+// `uptime-history-get` (agency-orchestrator#255, actuate-uptime.ts) is a read of one site's rows in one cell's uptime
+// Durable Object; it writes nothing the history depends on.
 
 import type { Env } from "./env.js";
 import { actuateZoneCacheStats, type ZoneCacheStatsResult } from "./actuate-zone-cache-stats.js";
@@ -163,6 +165,8 @@ import {
 import { actuateAgentCliEventKeyInstall, actuateAgentCliRemove, type AgentCliOpResult } from "./actuate-agent-cli.js";
 import { validateSoftwareInventoryGetParams, type SoftwareInventoryGetParams } from "./dispatch-params-software-inventory.js";
 import { actuateSoftwareInventoryGet, type SoftwareInventoryGetResult } from "./actuate-software-inventory.js";
+import { validateUptimeHistoryGetParams, type UptimeHistoryGetParams } from "./dispatch-params-uptime.js";
+import { actuateUptimeHistoryGet, type UptimeHistoryGetResult } from "./actuate-uptime.js";
 import type { DispatchOp } from "./dispatch-verify.js";
 import {
   type CustomHostnameDeleteParams,
@@ -485,7 +489,7 @@ export interface ActuateContext {
 /** A fully-typed op definition: validate/actuate agree on the params type P. */
 interface OpDefinition<P> {
   validateParams(raw: unknown): ParamsVerdict<P>;
-  actuate(params: P, env: Env, context?: ActuateContext): Promise<ActuateResult | HostOpResult | HostSessionOpResult | ZoneCacheStatsResult | CfGraphqlReadResult | IpLockOpResult | AgentCliOpResult | SoftwareInventoryGetResult>;
+  actuate(params: P, env: Env, context?: ActuateContext): Promise<ActuateResult | HostOpResult | HostSessionOpResult | ZoneCacheStatsResult | CfGraphqlReadResult | IpLockOpResult | AgentCliOpResult | SoftwareInventoryGetResult | UptimeHistoryGetResult>;
 }
 
 /**
@@ -495,7 +499,7 @@ interface OpDefinition<P> {
  */
 export interface RegisteredOp {
   validateParams(raw: unknown): ParamsVerdict<unknown>;
-  actuate(params: unknown, env: Env, context?: ActuateContext): Promise<ActuateResult | HostOpResult | HostSessionOpResult | ZoneCacheStatsResult | CfGraphqlReadResult | IpLockOpResult | AgentCliOpResult | SoftwareInventoryGetResult>;
+  actuate(params: unknown, env: Env, context?: ActuateContext): Promise<ActuateResult | HostOpResult | HostSessionOpResult | ZoneCacheStatsResult | CfGraphqlReadResult | IpLockOpResult | AgentCliOpResult | SoftwareInventoryGetResult | UptimeHistoryGetResult>;
 }
 
 function defineOp<P>(definition: OpDefinition<P>): RegisteredOp {
@@ -527,6 +531,11 @@ export const DISPATCH_OP_REGISTRY: Record<DispatchOp, RegisteredOp> = {
   "cf-graphql-read": defineOp<CfGraphqlReadParams>({
     validateParams: validateCfGraphqlReadParams,
     actuate: actuateCfGraphqlRead,
+  }),
+  // agency-orchestrator#255 (doubleyoup#22): a read of one site's history from one cell's uptime Durable Object.
+  "uptime-history-get": defineOp<UptimeHistoryGetParams>({
+    validateParams: validateUptimeHistoryGetParams,
+    actuate: (params, env) => actuateUptimeHistoryGet(params, env),
   }),
   "cache-purge": defineOp<CachePurgeParams>({
     validateParams: validateCachePurgeParams,
