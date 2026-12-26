@@ -283,10 +283,13 @@ export function renderSetupPage(env: Env, visitorIp: string | null = null): stri
     <h2>Lock this Worker to your admin IPs</h2>
     <p class="lead">
       This Worker checks each caller against the AiReply Hosting platform, your cell
-      servers and the IPs on your admin list. With <code>IP_LOCK_MODE</code> set to
-      <code>log</code> (the default), a caller outside that list is only logged and
-      still gets through. With <code>IP_LOCK_MODE</code> set to <code>enforce</code>,
-      a caller outside that list is refused. <code>/validate</code> requires the
+      servers and the IPs on your admin list. <code>IP_LOCK_MODE</code> is an optional
+      Worker secret (not a variable, so a deploy keeps it). Unset, it means
+      <code>log</code> (the default): a caller outside that list is only logged and
+      still gets through. With the secret set to <code>enforce</code>,
+      a caller outside that list is refused. To turn it on, deploy this build first,
+      then add the Worker secret <code>IP_LOCK_MODE</code> with the value <code>enforce</code>.
+      To go back to <code>log</code>, delete the secret. <code>/validate</code> requires the
       admin list in both modes. Setup cannot complete until the
       <code>ALLOWED_ADMIN_IPS</code> Worker secret is set. Your IP right now is
       filled in below; add more IPs or CIDR ranges with commas between them. To

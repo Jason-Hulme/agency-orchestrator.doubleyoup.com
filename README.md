@@ -248,7 +248,8 @@ stay open (each still needs its own proof), so you can finish setup;
 only bad entries does not open these routes: every caller outside the platform
 list misses. Fix the secret in your Cloudflare dashboard to get back in.
 
-`IP_LOCK_MODE` (in `[vars]`) decides what a miss does:
+`IP_LOCK_MODE` is an optional Worker **secret**, not a var, so a redeploy and a
+fork sync keep it. It decides what a miss does:
 
 - `log` (the default, also when unset or unknown): the request goes on, and the
   Worker writes one line: `ip-lock: miss route=<method> <path> lists=<lists> mode=log misses=<count>`.
@@ -256,6 +257,15 @@ list misses. Fix the secret in your Cloudflare dashboard to get back in.
 - `enforce`: the same line, and the caller gets a bare `404`.
 
 A caller on the list writes no log line.
+
+Turn `enforce` on with `wrangler secret put IP_LOCK_MODE` (value `enforce`). Go
+back to `log` with `wrangler secret delete IP_LOCK_MODE`. With no secret the
+Worker runs in `log` mode and the `ip-lock-state` op answers `mode: log`.
+Switch order for a Worker that still has the old `IP_LOCK_MODE = "log"` var:
+deploy this build first (it has no such var), then put the secret. A deploy of
+any build that still defines the var replaces (deletes) the secret, so the
+Worker silently goes back to `log`. After such a deploy (an unsynced fork or a
+rollback to an older version), put the secret again.
 
 The platform uses three signed ops for the lock:
 
