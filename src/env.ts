@@ -20,6 +20,15 @@ export interface Env {
   // Objects require the Workers Paid plan on the deploying account.
   NONCE_STORE: DurableObjectNamespace<import("./nonce-store.js").NonceStore>;
 
+  // ── agency-orchestrator#255 (doubleyoup#22): uptime monitoring (Durable Objects) ──
+  // UPTIME_CELL: one object per cell of this agency (named `uptime-cell:<cellId>`): its probes, 24 h of checks, 30 d
+  // of hourly aggregates and its report retry queue (src/uptime-cell.ts). UPTIME_DISCOVERY: one object that walks
+  // app's list of this agency's cells and starts or stops each cell's object (src/uptime-discovery.ts). Declared in
+  // wrangler.toml with no per-account id, like NONCE_STORE. Optional in the type so a fork that has not taken the new
+  // wrangler.toml keeps working: then the cron does nothing and uptime-history-get answers not-configured.
+  UPTIME_CELL?: DurableObjectNamespace<import("./uptime-cell.js").UptimeCell>;
+  UPTIME_DISCOVERY?: DurableObjectNamespace<import("./uptime-discovery.js").UptimeDiscovery>;
+
   // ── Direction-A OAuth2 client credentials (secrets) ───────────────────────
   // Issued by our app at onboarding. Exchanged for a short-lived access token
   // (client_credentials grant) that authenticates this Worker's calls back to us.

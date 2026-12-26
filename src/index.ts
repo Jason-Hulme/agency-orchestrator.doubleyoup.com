@@ -52,6 +52,11 @@
 //   POST /enroll-host — hub#476: the installer trades the agency's one-time HOST_ENROLL_CODE and the
 //                     cell's enrol facts for the bootstrap material (src/enroll-host.ts).
 //
+// Cron (agency-orchestrator#255, doubleyoup#22): every 5 minutes `scheduled` ticks the uptime discovery object
+// (src/uptime-discovery.ts), which starts one uptime Durable Object per cell of this agency (src/uptime-cell.ts).
+// Each cell probes its sites on its own alarm. The history is read only through the signed op uptime-history-get;
+// there is no uptime HTTP route.
+//
 // NOTE on inbound auth: /validate, /whoami and /complete are not open (agency-orchestrator#79).
 // Each request must carry the agency's setup secret (DY_SETUP_SECRET, typed on the setup page)
 // or a signed control-plane job, and all three share one per-Worker rate limit — see
@@ -88,6 +93,7 @@ import {
 import { handleSessionMcpRelay, SESSION_MCP_PATH } from "./session-mcp-relay.js";
 import { checkCallerRateLimit } from "./caller-rate-limit.js";
 import { WAF_EDGE_SYNC_BASELINE_KEYS, WAF_EDGE_SYNC_BLOCK_ENTRY_KEYS } from "./dispatch-params.js";
+import { UPTIME_DISCOVERY_OBJECT_NAME } from "./uptime-protocol.js";
 
 /**
  * What this Worker build accepts (hub planning/57 §9.2, §11.2). The Worker refuses an unknown key, so the
@@ -105,6 +111,9 @@ function healthCapabilities(): { baselineKeys: string[]; blockEntryKeys: string[
 // Re-exported so wrangler can bind the Durable Object class declared in wrangler.toml. The
 // DO must be an export of the configured `main` worker script.
 export { NonceStore } from "./nonce-store.js";
+// agency-orchestrator#255 (doubleyoup#22): the uptime Durable Objects (wrangler.toml UPTIME_CELL, UPTIME_DISCOVERY).
+export { UptimeCell } from "./uptime-cell.js";
+export { UptimeDiscovery } from "./uptime-discovery.js";
 
 /**
  * planning/49 Phase 3 (I4), decision A: the session edge gate's ID-token minter. A NAMED entrypoint, so it
@@ -461,7 +470,33 @@ function isOnboardingRoute(method: string, path: string): boolean {
   return false;
 }
 
+/**
+ * agency-orchestrator#255: the cron entry (wrangler.toml [triggers], every 5 minutes). It only ticks the discovery
+ * object, which keeps one uptime object per cell running; the probes run on each cell's own alarm. A Worker without
+ * the uptime bindings or the Direction-A client credentials (not onboarded yet) does nothing.
+ */
+export async function runUptimeCron(env: Env): Promise<void> {
+  const namespace = env.UPTIME_DISCOVERY;
+  if (namespace === undefined) {
+    console.warn("uptime: the UPTIME_DISCOVERY binding is missing; uptime monitoring is off in this Worker build");
+    return;
+  }
+  if (!env.DY_CLIENT_ID || !env.DY_CLIENT_SECRET) {
+    console.warn("uptime: DY_CLIENT_ID or DY_CLIENT_SECRET is not set; uptime discovery waits for onboarding");
+    return;
+  }
+  await namespace.get(namespace.idFromName(UPTIME_DISCOVERY_OBJECT_NAME)).tick();
+}
+
 export default {
+  async scheduled(_controller: ScheduledController, env: Env, context: ExecutionContext): Promise<void> {
+    context.waitUntil(
+      runUptimeCron(env).catch((error: unknown) => {
+        console.error(`uptime: the discovery tick failed: ${errorMessage(error)}`);
+      }),
+    );
+  },
+
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
     // Normalize a trailing slash so "/validate/" matches "/validate"; keep "/".

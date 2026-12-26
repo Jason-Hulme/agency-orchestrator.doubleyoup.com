@@ -74,6 +74,7 @@ export default defineConfig({
             "test/gateway-address-move.test.ts",
             "test/md-policies.test.ts",
             "test/cell-egress.test.ts",
+            "test/uptime-probe.test.ts",
           ],
         },
       },

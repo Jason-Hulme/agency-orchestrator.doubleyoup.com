@@ -165,8 +165,31 @@ simple = { limit = 6000, period = 60 }
 name = "NONCE_STORE"
 class_name = "NonceStore"
 
+# ── Uptime monitoring (agency-orchestrator#255, doubleyoup#22) ───────────────
+# UPTIME_CELL: one SQLite-backed Durable Object per cell of this agency, named by the cell id at run time (no id
+# here). It probes the cell's sites every 5 minutes on its own alarm and keeps 24 h of checks and 30 d of hourly
+# aggregates. UPTIME_DISCOVERY: one object that walks app's list of this agency's cells and starts or stops each
+# cell's object. Both are provisioned automatically in whichever agency account deploys this file.
+[[durable_objects.bindings]]
+name = "UPTIME_CELL"
+class_name = "UptimeCell"
+
+[[durable_objects.bindings]]
+name = "UPTIME_DISCOVERY"
+class_name = "UptimeDiscovery"
+
+# Every 5 minutes: the uptime discovery tick (src/index.ts `scheduled`). The probes run on each cell's own alarm,
+# so a late or missed cron tick never delays or bursts the checks.
+[triggers]
+crons = ["*/5 * * * *"]
+
 # Applied automatically on `wrangler deploy`. `new_sqlite_classes` makes NonceStore
 # a SQLite-backed DO (state.storage.sql), so spent nonces survive DO restarts/evictions.
+# Forward-only: never edit or remove an applied tag; add a new one.
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["NonceStore"]
+
+[[migrations]]
+tag = "v2"
+new_sqlite_classes = ["UptimeCell", "UptimeDiscovery"]
