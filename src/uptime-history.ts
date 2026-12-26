@@ -12,10 +12,18 @@
 //
 // `coverage` adds what the Worker knows about its own delivery: the report queue length, dropped reports and the
 // last manifest and report errors. app may ignore the field; it is there so a backlog is never hidden.
+// `coverage.siteError` names why an expected site is not probed (a host the Worker refuses): its slots are gaps.
 
 import { UPTIME_HOUR_MS, UPTIME_SLOT_MS } from "./uptime-protocol.js";
 import type { UptimeCellStatus } from "./uptime-cell.js";
 import type { UptimeHistoryRange } from "./dispatch-params-uptime.js";
+
+/**
+ * The site error the history shows for a monitored manifest entry whose host (or a redirect host) the Worker refuses
+ * to probe. The site stays expected, so every slot is a gap; nothing is reported to app, so app shows "unknown".
+ */
+export const UPTIME_SITE_ERROR_UNSUPPORTED_HOST =
+  "unsupported-host: app lists the site as monitored, but its host or a redirect host is not a public HTTPS name the Worker probes";
 
 export interface UptimeHistoryBucket {
   start: string;
@@ -31,7 +39,9 @@ export interface UptimeHistoryCoverage {
   expectedChecks: number;
   measuredChecks: number;
   gapBuckets: number;
+  /** True only while the Worker probes the site. A site it must monitor but cannot probe is false, with siteError. */
   monitoredNow: boolean;
+  siteError: string | null;
   reportQueueLength: number;
   oldestQueuedReportAt: string | null;
   reportsDropped: number;
@@ -194,8 +204,16 @@ export function buildUptimeHistory(
     buckets.push({ start: new Date(bucketStart).toISOString(), expected, checks, up, down, latencyAvgMs, latencyMaxMs });
   }
 
-  const monitoredNow =
-    sql.exec("SELECT 1 AS present FROM uptime_sites WHERE site_id = ? LIMIT 1", input.siteId).toArray().length > 0;
+  const siteRow = sql
+    .exec<{ unprobeable: number }>("SELECT unprobeable FROM uptime_sites WHERE site_id = ? LIMIT 1", input.siteId)
+    .toArray()[0];
+  let monitoredNow = false;
+  let siteError: string | null = null;
+  if (siteRow !== undefined && siteRow.unprobeable === 1) {
+    siteError = UPTIME_SITE_ERROR_UNSUPPORTED_HOST;
+  } else if (siteRow !== undefined) {
+    monitoredNow = true;
+  }
 
   return {
     ok: true,
@@ -213,6 +231,7 @@ export function buildUptimeHistory(
       measuredChecks,
       gapBuckets,
       monitoredNow,
+      siteError,
       reportQueueLength: input.status.reportQueueLength,
       oldestQueuedReportAt: isoOrNull(input.status.oldestQueuedReportSlot),
       reportsDropped: input.status.reportsDropped,

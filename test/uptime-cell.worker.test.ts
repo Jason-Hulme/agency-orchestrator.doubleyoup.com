@@ -85,6 +85,8 @@ class FakeApp {
   failManifest = false;
   failReports = false;
   failDiscovery = false;
+  /** Simulate an eviction during a report POST: before app sees the batch, or after app applied it (lost ack). */
+  evictOnReportPost: "before-app" | "after-app" | null = null;
   reportPosts = 0;
   reportBatchSizes: number[] = [];
   manifestReads = 0;
@@ -189,6 +191,7 @@ class FakeApp {
     }
 
     this.reportPosts += 1;
+    if (this.evictOnReportPost === "before-app") throw new Error("evicted before the report POST reached app");
     if (this.failReports) return this.json(503, { error: "server_error" });
     const body = JSON.parse(request.body ?? "{}") as { reports: unknown[] };
     expect(body.reports.length).toBeLessThanOrEqual(appRules.UPTIME_REPORT_BATCH_MAX);
@@ -229,6 +232,7 @@ class FakeApp {
       }
       results.push({ index, siteId: report.siteId, result: "applied", state: applied.next.state, incident: applied.incident });
     }
+    if (this.evictOnReportPost === "after-app") throw new Error("evicted after app applied the reports (lost acknowledgement)");
     return this.json(200, { results });
   }
 }
@@ -563,6 +567,51 @@ describe("uptime cell: targets change, move and go", () => {
     });
   });
 
+  it("a monitored site whose host the Worker refuses stays expected: its slots are gaps with a site error, not 100 %", async () => {
+    const start = baseSlot() + 10_000;
+    const clock = fakeClock(start);
+    const app = new FakeApp(clock);
+    const network = new FakeNetwork(clock);
+    app.addCell("cell-refuse");
+    app.upsertSite("cell-refuse", "h1", {});
+    await withCell({ clock, app, network }, async (make) => {
+      const harness = make();
+      await harness.engine.sync("cell-refuse");
+      await runDueAlarms(harness, clock);
+      expect(app.applied).toHaveLength(1);
+
+      // app (which accepts it) adds a same-site redirect host the Worker refuses.
+      app.upsertSite("cell-refuse", "h1", { redirectHosts: ["service.onion"] });
+      for (let slot = 1; slot <= 3; slot += 1) {
+        clock.set(slotOf(start) + slot * UPTIME_SLOT_MS + 1_000);
+        harness.alarms.at = clock.now();
+        await runDueAlarms(harness, clock);
+      }
+      // Not probed and not reported (app shows unknown, not a fabricated failure), and no tight alarm loop.
+      expect(network.checksOf("h1.customer-site.com")).toBe(1);
+      expect(network.requests).toHaveLength(1);
+      expect(app.applied).toHaveLength(1);
+      expect(harness.alarms.at).toBeGreaterThanOrEqual(slotOf(clock.now()) + UPTIME_SLOT_MS);
+
+      clock.set(slotOf(start) + 4 * UPTIME_SLOT_MS + 1_000);
+      const history = harness.engine.history("cell-refuse", "h1", "24h")!;
+      expect(history.coverage).toMatchObject({ expectedChecks: 4, measuredChecks: 1, gapBuckets: 3, monitoredNow: false });
+      expect(history.coverage.siteError).toMatch(/^unsupported-host/);
+      const verdict = appHistory.parseUptimeHistory(JSON.parse(JSON.stringify(history)), { siteId: "h1", cellId: "cell-refuse", range: "24h" });
+      expect(verdict.ok).toBe(true);
+      if (!verdict.ok) return;
+      expect(appHistory.summarizeUptimeHistory(verdict.history).coveragePercent).toBe(25);
+
+      // The host becomes acceptable again: probing resumes in the same generation.
+      app.upsertSite("cell-refuse", "h1", { redirectHosts: [] });
+      clock.set(slotOf(start) + 4 * UPTIME_SLOT_MS + 2_000);
+      harness.alarms.at = clock.now();
+      await runDueAlarms(harness, clock);
+      expect(network.checksOf("h1.customer-site.com")).toBe(2);
+      expect(harness.engine.history("cell-refuse", "h1", "24h")!.coverage.siteError).toBeNull();
+    });
+  });
+
   it("app's not_found stops the cell: no more probes, the queue is dropped and counted", async () => {
     const clock = fakeClock(baseSlot() + 10_000);
     const app = new FakeApp(clock);
@@ -660,7 +709,73 @@ describe("uptime cell: report retry when app fails", () => {
       expect(app.reportPosts).toBe(2);
     });
   });
+
+  it("a confirmed outage survives a restart before delivery: the report is queued with its check", async () => {
+    const start = baseSlot() + 10_000;
+    const clock = fakeClock(start);
+    const app = new FakeApp(clock);
+    const network = new FakeNetwork(clock);
+    app.addCell("cell-crash");
+    app.upsertSite("cell-crash", "c1", {});
+    await withCell({ clock, app, network }, async (make) => {
+      const first = make();
+      await first.engine.sync("cell-crash");
+      network.behaviour.set("c1.customer-site.com", "down");
+      await runDueAlarms(first, clock);
+      expect(app.applied.map((entry) => entry.outcome)).toEqual(["down"]);
+
+      // The confirming failure: the invocation records the check, then dies before app sees the report.
+      clock.set(slotOf(start) + UPTIME_SLOT_MS + 1_000);
+      app.evictOnReportPost = "before-app";
+      await expect(first.engine.runAlarm()).rejects.toThrow("evicted");
+      expect(siteCount(first.storage, "uptime_reports")).toBe(1);
+
+      // The retried alarm (a new engine: only storage survives) skips the already-checked site but delivers its
+      // queued report, so app opens the outage.
+      app.evictOnReportPost = null;
+      const second = make();
+      second.alarms.at = clock.now();
+      await runDueAlarms(second, clock);
+      expect(network.checksOf("c1.customer-site.com")).toBe(2);
+      expect(app.incidents.map((incident) => incident.event)).toEqual(["open"]);
+      expect(second.engine.status().reportQueueLength).toBe(0);
+
+      // The recovery closes it.
+      network.behaviour.set("c1.customer-site.com", "up");
+      clock.set(slotOf(start) + 2 * UPTIME_SLOT_MS + 1_000);
+      second.alarms.at = clock.now();
+      await runDueAlarms(second, clock);
+      expect(app.incidents.map((incident) => incident.event)).toEqual(["open", "close"]);
+    });
+  });
+
+  it("a lost acknowledgement resends the report; app answers duplicate and nothing is applied twice", async () => {
+    const start = baseSlot() + 10_000;
+    const clock = fakeClock(start);
+    const app = new FakeApp(clock);
+    const network = new FakeNetwork(clock);
+    app.addCell("cell-ack");
+    app.upsertSite("cell-ack", "a1", {});
+    await withCell({ clock, app, network }, async (make) => {
+      const first = make();
+      await first.engine.sync("cell-ack");
+      app.evictOnReportPost = "after-app";
+      await expect(first.engine.runAlarm()).rejects.toThrow("lost acknowledgement");
+      expect(app.applied).toHaveLength(1);
+      expect(siteCount(first.storage, "uptime_reports")).toBe(1);
+
+      app.evictOnReportPost = null;
+      const second = make();
+      second.alarms.at = clock.now();
+      await runDueAlarms(second, clock);
+      expect(app.reportPosts).toBe(2);
+      expect(app.applied).toHaveLength(1);
+      expect(network.checksOf("a1.customer-site.com")).toBe(1);
+      expect(second.engine.status().reportQueueLength).toBe(0);
+    });
+  });
 });
+
 
 describe("uptime cell: retention and rollups", () => {
   it("keeps checks 24 hours and hourly aggregates 30 days; failed checks and gaps stay in the aggregates", async () => {
@@ -705,6 +820,59 @@ describe("uptime cell: retention and rollups", () => {
       harness.alarms.at = clock.now();
       await runDueAlarms(harness, clock);
       expect(harness.storage.sql.exec<{ total: number }>("SELECT COUNT(*) AS total FROM uptime_hourly WHERE hour = ?", start).one().total).toBe(0);
+    });
+  });
+
+  it("retention sweeps read only expired rows (index range scans) and clean a large backlog over several slots", async () => {
+    const start = Date.now() - (Date.now() % UPTIME_HOUR_MS) - 40 * UPTIME_DAY_MS;
+    const clock = fakeClock(start + 10_000);
+    const app = new FakeApp(clock);
+    const network = new FakeNetwork(clock);
+    app.addCell("cell-sweep");
+    await withCell({ clock, app, network }, async (make) => {
+      const harness = make();
+      const sql = harness.storage.sql;
+      await harness.engine.sync("cell-sweep");
+
+      // The sweeps' row selections use the time indexes, not a scan of the table (the site_id-first primary key).
+      const plans: Array<[string, string]> = [
+        ["SELECT rowid FROM uptime_samples WHERE slot < 1 LIMIT 2000", "uptime_samples_slot"],
+        ["SELECT rowid FROM uptime_hourly WHERE hour < 1 LIMIT 2000", "uptime_hourly_hour"],
+        ["SELECT rowid FROM uptime_intervals WHERE end_ms IS NOT NULL AND end_ms < 1 LIMIT 2000", "uptime_intervals_end"],
+        ["SELECT rowid FROM uptime_reports WHERE slot < 1 LIMIT 2000", "uptime_reports_slot"],
+      ];
+      for (const [query, index] of plans) {
+        const detail = sql.exec<{ detail: string }>(`EXPLAIN QUERY PLAN ${query}`).toArray().map((row) => row.detail).join(" | ");
+        expect(detail, query).toContain(`USING COVERING INDEX ${index}`);
+        expect(detail, query).not.toMatch(/^SCAN uptime_/);
+      }
+
+      // 5,000 expired hourly rows (more than one sweep deletes) and 100 retained ones.
+      const expiredHour = start - 31 * UPTIME_DAY_MS;
+      for (let index = 0; index < 5_000; index += 1) {
+        sql.exec(
+          "INSERT INTO uptime_hourly (site_id, hour, checks, up, down, latency_sum, latency_max) VALUES (?, ?, 1, 1, 0, 1, 1)",
+          `old${index}`,
+          expiredHour - (index % 24) * UPTIME_HOUR_MS,
+        );
+      }
+      for (let index = 0; index < 100; index += 1) {
+        sql.exec(
+          "INSERT INTO uptime_hourly (site_id, hour, checks, up, down, latency_sum, latency_max) VALUES (?, ?, 1, 1, 0, 1, 1)",
+          `kept${index}`,
+          start,
+        );
+      }
+      const countOf = (query: string) => sql.exec<{ total: number }>(query).one().total;
+      const slotsToClean = Math.ceil(5_000 / 2_000);
+      for (let slot = 0; slot < slotsToClean; slot += 1) {
+        clock.set(start + slot * UPTIME_SLOT_MS + 1_000);
+        harness.alarms.at = clock.now();
+        await runDueAlarms(harness, clock);
+        const remaining = countOf(`SELECT COUNT(*) AS total FROM uptime_hourly WHERE site_id LIKE 'old%'`);
+        expect(remaining).toBe(Math.max(0, 5_000 - (slot + 1) * 2_000));
+      }
+      expect(countOf(`SELECT COUNT(*) AS total FROM uptime_hourly WHERE site_id LIKE 'kept%'`)).toBe(100);
     });
   });
 
@@ -786,6 +954,15 @@ describe("uptime discovery", () => {
       // Known cells are not synced again within the hour.
       expect(cells.synced).toHaveLength(651);
       expect(make().status()).toMatchObject({ walkInProgress: false, knownCells: 649 });
+
+      // Finishing a walk reads only the unseen cells, through the seen_walk index, not every known cell.
+      const plan = state.storage.sql
+        .exec<{ detail: string }>("EXPLAIN QUERY PLAN SELECT cell_id FROM discovery_cells WHERE seen_walk < 5 ORDER BY seen_walk LIMIT 50")
+        .toArray()
+        .map((row) => row.detail)
+        .join(" | ");
+      expect(plan).toContain("discovery_cells_seen");
+      expect(plan).not.toMatch(/^SCAN discovery_cells$/);
 
       // After an hour every listed cell is synced again (a lost cell alarm is re-armed).
       clock.advance(UPTIME_HOUR_MS);

@@ -66,6 +66,9 @@ export class UptimeDiscoveryEngine {
     this.sql.exec(
       "CREATE TABLE IF NOT EXISTS discovery_cells (cell_id TEXT PRIMARY KEY, seen_walk INTEGER NOT NULL, synced_at INTEGER NOT NULL)",
     );
+    // finishWalk looks for cells the finished walk did not see (seen_walk < walk). Through this index that is a range
+    // read of the unseen cells only, so finishing a walk does not read every known cell.
+    this.sql.exec("CREATE INDEX IF NOT EXISTS discovery_cells_seen ON discovery_cells (seen_walk)");
   }
 
   private meta(key: string): SqlStorageValue | null {
@@ -207,7 +210,7 @@ export class UptimeDiscoveryEngine {
   private async finishWalk(walk: number): Promise<void> {
     const gone = this.sql
       .exec<{ cell_id: string }>(
-        "SELECT cell_id FROM discovery_cells WHERE seen_walk < ? ORDER BY cell_id LIMIT ?",
+        "SELECT cell_id FROM discovery_cells WHERE seen_walk < ? ORDER BY seen_walk LIMIT ?",
         walk,
         UPTIME_CELL_STOPS_PER_INVOCATION,
       )

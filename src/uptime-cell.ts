@@ -18,7 +18,9 @@
 //   3. probes a bounded batch of sites that have no check in this slot yet, least recently checked first, with at
 //      most 6 probes in flight. A probe is claimed for 30 seconds before it starts, so a duplicate or retried alarm
 //      never probes the same site twice in a slot, and a claim lost to an eviction is taken again;
-//   4. sends this invocation's reports, and the queued ones, in one batch;
+//   4. sends the queued reports in one batch. Every check writes its report to the queue in the same transaction as
+//      the sample and the observation state, and a report leaves the queue only after app's answer for it, so a
+//      restart between the check and the delivery never loses a report;
 //   5. sets the next alarm: at once while this slot has work left, else at the next slot plus a fixed per-cell
 //      offset, so the cells of an agency do not all call app in the same second.
 // Every number of work per invocation is bounded (probes, app reads, report batch), and the rest of a slot's work
@@ -150,6 +152,7 @@ interface SiteRow {
   obs_failures: number;
   obs_open: number;
   last_checked_slot: number;
+  unprobeable: number;
   [key: string]: SqlStorageValue;
 }
 
@@ -175,16 +178,21 @@ const SCHEMA = [
     "site_id TEXT PRIMARY KEY, cell_seq INTEGER NOT NULL, target_revision INTEGER NOT NULL, generation INTEGER NOT NULL, " +
     "host TEXT NOT NULL, redirect_hosts TEXT NOT NULL, " +
     "obs_state TEXT NOT NULL, obs_last_slot INTEGER, obs_failures INTEGER NOT NULL, obs_open INTEGER NOT NULL, " +
-    "last_checked_slot INTEGER NOT NULL, claim_until INTEGER NOT NULL)",
-  "CREATE INDEX IF NOT EXISTS uptime_sites_due ON uptime_sites (last_checked_slot, site_id)",
+    "last_checked_slot INTEGER NOT NULL, claim_until INTEGER NOT NULL, unprobeable INTEGER NOT NULL DEFAULT 0)",
+  "CREATE INDEX IF NOT EXISTS uptime_sites_due ON uptime_sites (unprobeable, last_checked_slot, site_id)",
   "CREATE TABLE IF NOT EXISTS uptime_intervals (site_id TEXT NOT NULL, start_ms INTEGER NOT NULL, end_ms INTEGER, " +
     "PRIMARY KEY (site_id, start_ms))",
+  // The retention sweeps select expired rows by time across all sites. These indexes make each sweep a range read
+  // of the expired rows only, so its LIMIT bounds the rows READ, not just the rows deleted.
+  "CREATE INDEX IF NOT EXISTS uptime_intervals_end ON uptime_intervals (end_ms)",
   "CREATE TABLE IF NOT EXISTS uptime_samples (site_id TEXT NOT NULL, slot INTEGER NOT NULL, checked_at INTEGER NOT NULL, " +
     "outcome TEXT NOT NULL, latency_ms INTEGER, http_status INTEGER, failure TEXT, target_revision INTEGER NOT NULL, " +
     "generation INTEGER NOT NULL, PRIMARY KEY (site_id, slot))",
+  "CREATE INDEX IF NOT EXISTS uptime_samples_slot ON uptime_samples (slot)",
   "CREATE TABLE IF NOT EXISTS uptime_hourly (site_id TEXT NOT NULL, hour INTEGER NOT NULL, checks INTEGER NOT NULL, " +
     "up INTEGER NOT NULL, down INTEGER NOT NULL, latency_sum INTEGER NOT NULL, latency_max INTEGER, " +
     "PRIMARY KEY (site_id, hour))",
+  "CREATE INDEX IF NOT EXISTS uptime_hourly_hour ON uptime_hourly (hour)",
   "CREATE TABLE IF NOT EXISTS uptime_reports (site_id TEXT NOT NULL, slot INTEGER NOT NULL, generation INTEGER NOT NULL, " +
     "significant INTEGER NOT NULL, body TEXT NOT NULL, PRIMARY KEY (site_id, slot))",
   "CREATE INDEX IF NOT EXISTS uptime_reports_slot ON uptime_reports (slot)",
@@ -321,15 +329,15 @@ export class UptimeCellEngine {
       this.beginSlot(currentSlot);
     }
 
-    const pendingReports: PendingReport[] = [];
     const manifestStopped = await this.readManifestStep(cellId);
     if (manifestStopped) {
       return;
     }
 
-    await this.probeBatch(currentSlot, invocationStart, pendingReports);
+    await this.probeBatch(currentSlot, invocationStart);
+    this.trimReportQueueToCellCap();
 
-    const deliveryStopped = await this.deliverReports(cellId, pendingReports);
+    const deliveryStopped = await this.deliverReports(cellId);
     if (deliveryStopped) {
       return;
     }
@@ -355,7 +363,7 @@ export class UptimeCellEngine {
     }
     // The last batch was full and app accepted it: more backlog is waiting, so drain it now, one batch per
     // invocation. A partial or failed batch never loops: it waits for the next slot or its backoff.
-    if (this.metaNumber("report_batch_full") === 1 && this.queueLength() > 0) {
+    if (this.metaNumber("report_batch_full") === 1 && this.hasQueuedReports()) {
       await this.deps.alarms.set(now);
       return;
     }
@@ -363,7 +371,7 @@ export class UptimeCellEngine {
     // A site of this slot still held by another invocation's claim (a duplicate alarm, or one that was evicted):
     // wake when the claim ends, so the site is still checked in this slot if that invocation never records it.
     const heldClaimEnd = this.sql
-      .exec<{ claim: number | null }>("SELECT MIN(claim_until) AS claim FROM uptime_sites WHERE last_checked_slot < ?", currentSlot)
+      .exec<{ claim: number | null }>("SELECT MIN(claim_until) AS claim FROM uptime_sites WHERE unprobeable = 0 AND last_checked_slot < ?", currentSlot)
       .one().claim;
     if (stillInSlot && heldClaimEnd !== null && heldClaimEnd > now && heldClaimEnd < next) {
       next = heldClaimEnd;
@@ -374,7 +382,7 @@ export class UptimeCellEngine {
     }
     // A report retry that is due before the next slot gets its own earlier wake-up.
     const retryAt = this.metaNumber("report_retry_at");
-    if (this.queueLength() > 0 && retryAt !== null && retryAt > now && retryAt < next) {
+    if (this.hasQueuedReports() && retryAt !== null && retryAt > now && retryAt < next) {
       next = retryAt;
     }
     await this.deps.alarms.set(next);
@@ -383,13 +391,14 @@ export class UptimeCellEngine {
   private async runStoppedCleanup(): Promise<void> {
     const now = this.deps.now();
     this.sweepRetention(slotOf(now));
+    // Existence checks, not counts: each reads at most one row.
     const remaining = this.sql
-      .exec<{ total: number }>(
-        "SELECT (SELECT COUNT(*) FROM uptime_samples) + (SELECT COUNT(*) FROM uptime_hourly) + " +
-          "(SELECT COUNT(*) FROM uptime_intervals) AS total",
+      .exec<{ remaining: number }>(
+        "SELECT EXISTS (SELECT 1 FROM uptime_samples) OR EXISTS (SELECT 1 FROM uptime_hourly) OR " +
+          "EXISTS (SELECT 1 FROM uptime_intervals) AS remaining",
       )
-      .one().total;
-    if (remaining > 0) {
+      .one().remaining;
+    if (remaining === 1) {
       await this.deps.alarms.set(now + STOPPED_CELL_CLEANUP_MS);
       return;
     }
@@ -507,10 +516,8 @@ export class UptimeCellEngine {
       .exec<SiteRow>("SELECT * FROM uptime_sites WHERE site_id = ?", entry.siteId)
       .toArray()[0];
 
-    if (!entry.monitored) {
-      if (entry.refusedHost) {
-        console.warn(`uptime: cell ${cellId}: site ${entry.siteId} has a host the Worker does not probe (not a public HTTPS name); not monitored`);
-      }
+    if (!entry.monitored && !entry.refusedHost) {
+      // app does not monitor the site on this cell (moved, deleted, stopped, suspended...): no slot is expected.
       if (existing === undefined) {
         return;
       }
@@ -518,22 +525,42 @@ export class UptimeCellEngine {
       return;
     }
 
-    const redirectHostsText = JSON.stringify(entry.redirectHosts);
+    // app monitors the site. When the Worker refuses its host (or a redirect host), the site stays in the cached
+    // manifest and its monitoring interval stays open, so every slot is still EXPECTED and shows as a gap, and the
+    // history names the cause. It is not probed and nothing is reported, so app shows "unknown", never "up".
+    let host = "";
+    let redirectHosts: string[] = [];
+    let unprobeable = 1;
+    if (entry.monitored && entry.host !== null) {
+      host = entry.host;
+      redirectHosts = entry.redirectHosts;
+      unprobeable = 0;
+    }
+    if (unprobeable === 1) {
+      console.warn(
+        `uptime: cell ${cellId}: site ${entry.siteId} has a host the Worker does not probe (not a public HTTPS name); ` +
+          "it stays expected and shows as a monitoring gap",
+      );
+    }
+
+    const redirectHostsText = JSON.stringify(redirectHosts);
     if (existing === undefined) {
       const initial = initialLocalObservation();
       this.sql.exec(
         "INSERT INTO uptime_sites (site_id, cell_seq, target_revision, generation, host, redirect_hosts, obs_state, " +
-          "obs_last_slot, obs_failures, obs_open, last_checked_slot, claim_until) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0)",
+          "obs_last_slot, obs_failures, obs_open, last_checked_slot, claim_until, unprobeable) " +
+          "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?)",
         entry.siteId,
         entry.cellSeq,
         entry.targetRevision,
         entry.generation,
-        entry.host,
+        host,
         redirectHostsText,
         initial.state,
         initial.lastSlot,
         initial.consecutiveFailures,
         0,
+        unprobeable,
       );
       // Monitoring is expected from the current slot on. An interval that ended at or after this slot (a stop and a
       // restart close together) is reopened instead, so two intervals never overlap and no slot counts twice.
@@ -554,15 +581,16 @@ export class UptimeCellEngine {
       const initial = initialLocalObservation();
       this.sql.exec(
         "UPDATE uptime_sites SET cell_seq = ?, target_revision = ?, generation = ?, host = ?, redirect_hosts = ?, " +
-          "obs_state = ?, obs_last_slot = ?, obs_failures = ?, obs_open = 0 WHERE site_id = ?",
+          "obs_state = ?, obs_last_slot = ?, obs_failures = ?, obs_open = 0, unprobeable = ? WHERE site_id = ?",
         entry.cellSeq,
         entry.targetRevision,
         entry.generation,
-        entry.host,
+        host,
         redirectHostsText,
         initial.state,
         initial.lastSlot,
         initial.consecutiveFailures,
+        unprobeable,
         entry.siteId,
       );
       this.sql.exec("DELETE FROM uptime_reports WHERE site_id = ? AND generation <> ?", entry.siteId, entry.generation);
@@ -570,11 +598,12 @@ export class UptimeCellEngine {
     }
 
     this.sql.exec(
-      "UPDATE uptime_sites SET cell_seq = ?, target_revision = ?, host = ?, redirect_hosts = ? WHERE site_id = ?",
+      "UPDATE uptime_sites SET cell_seq = ?, target_revision = ?, host = ?, redirect_hosts = ?, unprobeable = ? WHERE site_id = ?",
       entry.cellSeq,
       entry.targetRevision,
-      entry.host,
+      host,
       redirectHostsText,
+      unprobeable,
       entry.siteId,
     );
   }
@@ -594,7 +623,7 @@ export class UptimeCellEngine {
 
   private hasDueSites(slot: number): boolean {
     const rows = this.sql
-      .exec("SELECT 1 AS due FROM uptime_sites WHERE last_checked_slot < ? AND claim_until <= ? LIMIT 1", slot, this.deps.now())
+      .exec("SELECT 1 AS due FROM uptime_sites WHERE unprobeable = 0 AND last_checked_slot < ? AND claim_until <= ? LIMIT 1", slot, this.deps.now())
       .toArray();
     return rows.length > 0;
   }
@@ -605,7 +634,7 @@ export class UptimeCellEngine {
     return this.storage.transactionSync(() => {
       const rows = this.sql
         .exec<SiteRow>(
-          "SELECT * FROM uptime_sites WHERE last_checked_slot < ? AND claim_until <= ? " +
+          "SELECT * FROM uptime_sites WHERE unprobeable = 0 AND last_checked_slot < ? AND claim_until <= ? " +
             "ORDER BY last_checked_slot ASC, site_id ASC LIMIT ?",
           slot,
           now,
@@ -633,7 +662,7 @@ export class UptimeCellEngine {
     });
   }
 
-  private async probeBatch(slot: number, invocationStart: number, pendingReports: PendingReport[]): Promise<void> {
+  private async probeBatch(slot: number, invocationStart: number): Promise<void> {
     const jobs = this.claimBatch(slot, UPTIME_PROBES_PER_INVOCATION);
     let nextJobIndex = 0;
 
@@ -662,10 +691,7 @@ export class UptimeCellEngine {
           console.error(`uptime: probe of site ${job.siteId} could not run: ${errorMessage(error)}`);
           continue;
         }
-        const report = this.recordCheck(job, slotOf(startedAt), startedAt, result);
-        if (report !== null) {
-          pendingReports.push(report);
-        }
+        this.recordCheck(job, slotOf(startedAt), startedAt, result);
       }
     };
 
@@ -683,18 +709,20 @@ export class UptimeCellEngine {
   }
 
   /**
-   * Store one check: the sample, the hourly aggregate, the site's local observation. Returns the report for app, or
-   * null when the result is stale (the site left the manifest, or its generation changed while the probe ran) and so
-   * is dropped as a gap: a check of an old host is never reported for the new one.
+   * Store one check: the sample, the hourly aggregate, the site's local observation AND its report for app, all in
+   * one transaction. The report goes into the durable queue here, before any delivery attempt, so a restart after
+   * this commit cannot lose it: the site is marked checked for the slot only together with its queued report.
+   * A stale result (the site left the manifest, or its generation changed while the probe ran) stores nothing and
+   * is a gap: a check of an old host is never reported for the new one.
    */
-  private recordCheck(job: ProbeJob, slot: number, startedAt: number, result: ProbeResult): PendingReport | null {
-    return this.storage.transactionSync(() => {
+  private recordCheck(job: ProbeJob, slot: number, startedAt: number, result: ProbeResult): void {
+    this.storage.transactionSync(() => {
       const site = this.sql.exec<SiteRow>("SELECT * FROM uptime_sites WHERE site_id = ?", job.siteId).toArray()[0];
       if (site === undefined || site.generation !== job.generation || site.host !== job.host) {
         if (site !== undefined) {
           this.sql.exec("UPDATE uptime_sites SET claim_until = 0 WHERE site_id = ?", job.siteId);
         }
-        return null;
+        return;
       }
 
       let latencyMs: number | null = null;
@@ -723,7 +751,7 @@ export class UptimeCellEngine {
       if (inserted === 0) {
         // This slot of the site has a check already (a duplicate alarm): keep the first one.
         this.sql.exec("UPDATE uptime_sites SET last_checked_slot = ?, claim_until = 0 WHERE site_id = ?", slot, job.siteId);
-        return null;
+        return;
       }
 
       let upCount = 0;
@@ -787,7 +815,7 @@ export class UptimeCellEngine {
         httpStatus,
         failureCategory: reportFailure,
       };
-      return { siteId: job.siteId, slot, generation: job.generation, significant: step.significant, body };
+      this.enqueueReportInTransaction({ siteId: job.siteId, slot, generation: job.generation, significant: step.significant, body });
     });
   }
 
@@ -797,71 +825,78 @@ export class UptimeCellEngine {
     return this.sql.exec<{ total: number }>("SELECT COUNT(*) AS total FROM uptime_reports").one().total;
   }
 
-  /**
-   * Put reports in the retry queue. Bounded: an older queued report of the same site that app does not need for its
-   * state (not significant) is dropped when a newer one arrives, so the queue keeps the transitions and the latest
-   * check of each site, not every sample. Past the per-site and per-cell caps the oldest is dropped and counted.
-   */
-  private enqueueReports(reports: PendingReport[]): void {
-    if (reports.length === 0) {
-      return;
-    }
-    this.storage.transactionSync(() => {
-      let dropped = 0;
-      for (const report of reports) {
-        this.sql.exec(
-          "DELETE FROM uptime_reports WHERE site_id = ? AND slot < ? AND significant = 0",
-          report.siteId,
-          report.slot,
-        );
-        this.sql.exec(
-          "INSERT INTO uptime_reports (site_id, slot, generation, significant, body) VALUES (?, ?, ?, ?, ?) " +
-            "ON CONFLICT(site_id, slot) DO NOTHING",
-          report.siteId,
-          report.slot,
-          report.generation,
-          report.significant ? 1 : 0,
-          JSON.stringify(report.body),
-        );
-        dropped += this.sql.exec(
-          "DELETE FROM uptime_reports WHERE site_id = ? AND slot IN " +
-            "(SELECT slot FROM uptime_reports WHERE site_id = ? ORDER BY slot DESC LIMIT -1 OFFSET ?)",
-          report.siteId,
-          report.siteId,
-          UPTIME_REPORT_QUEUE_PER_SITE_MAX,
-        ).rowsWritten;
-      }
-      const total = this.queueLength();
-      if (total > UPTIME_REPORT_QUEUE_MAX) {
-        dropped += this.sql.exec(
-          "DELETE FROM uptime_reports WHERE rowid IN (SELECT rowid FROM uptime_reports ORDER BY slot ASC LIMIT ?)",
-          total - UPTIME_REPORT_QUEUE_MAX,
-        ).rowsWritten;
-      }
-      if (dropped > 0) {
-        this.addToMetaCounter("reports_dropped", dropped);
-        console.warn(`uptime: cell ${this.metaString("cell_id")}: report queue full, ${dropped} oldest reports dropped`);
-      }
-    });
+  private hasQueuedReports(): boolean {
+    return this.sql.exec("SELECT 1 AS queued FROM uptime_reports LIMIT 1").toArray().length > 0;
   }
 
   /**
-   * Send this invocation's reports together with the queued ones, oldest slot first (app applies a report only when
-   * its slot is newer than the last applied one, so order matters). Fresh reports are sent at once and written to the
-   * queue only when app does not accept them, so a healthy app costs no queue writes. One POST per invocation at
-   * most. Returns true when app said the cell is gone and the cell stopped.
+   * Put one report in the durable queue. The caller holds the transaction (recordCheck), so the report commits with
+   * its check. Bounded: an older queued report of the same site that app does not need for its state (not
+   * significant) is dropped when a newer one arrives, so the queue keeps the transitions and the latest check of each
+   * site, not every sample. Past the per-site cap the oldest is dropped and counted; the per-cell cap is applied
+   * once per invocation (trimReportQueueToCellCap), not on every check.
    */
-  private async deliverReports(cellId: string, fresh: PendingReport[]): Promise<boolean> {
+  private enqueueReportInTransaction(report: PendingReport): void {
+    let dropped = 0;
+    this.sql.exec(
+      "DELETE FROM uptime_reports WHERE site_id = ? AND slot < ? AND significant = 0",
+      report.siteId,
+      report.slot,
+    );
+    this.sql.exec(
+      "INSERT INTO uptime_reports (site_id, slot, generation, significant, body) VALUES (?, ?, ?, ?, ?) " +
+        "ON CONFLICT(site_id, slot) DO NOTHING",
+      report.siteId,
+      report.slot,
+      report.generation,
+      report.significant ? 1 : 0,
+      JSON.stringify(report.body),
+    );
+    // Reads at most the site's own queued rows, through the primary key (site_id, slot).
+    dropped += this.sql.exec(
+      "DELETE FROM uptime_reports WHERE site_id = ? AND slot IN " +
+        "(SELECT slot FROM uptime_reports WHERE site_id = ? ORDER BY slot DESC LIMIT -1 OFFSET ?)",
+      report.siteId,
+      report.siteId,
+      UPTIME_REPORT_QUEUE_PER_SITE_MAX,
+    ).rowsWritten;
+    if (dropped > 0) {
+      this.addToMetaCounter("reports_dropped", dropped);
+      console.warn(`uptime: cell ${this.metaString("cell_id")}: report queue full, ${dropped} oldest reports dropped`);
+    }
+  }
+
+  /**
+   * The per-cell queue cap. Run once per invocation, after the probes, so the queue exceeds the cap by at most one
+   * invocation's checks between trims. The oldest reports go first, counted and logged.
+   */
+  private trimReportQueueToCellCap(): void {
+    const total = this.queueLength();
+    if (total <= UPTIME_REPORT_QUEUE_MAX) {
+      return;
+    }
+    const dropped = this.sql.exec(
+      "DELETE FROM uptime_reports WHERE rowid IN (SELECT rowid FROM uptime_reports ORDER BY slot ASC LIMIT ?)",
+      total - UPTIME_REPORT_QUEUE_MAX,
+    ).rowsWritten;
+    this.addToMetaCounter("reports_dropped", dropped);
+    console.warn(`uptime: cell ${this.metaString("cell_id")}: report queue over the cell cap, ${dropped} oldest reports dropped`);
+  }
+
+  /**
+   * Send the oldest queued reports, at most one batch (app applies a report only when its slot is newer than the
+   * last applied one, so order matters). A report leaves the queue only after app's answer for it (applied, duplicate
+   * or rejected), so a lost acknowledgement resends it and app answers "duplicate". One POST per invocation at most.
+   * Returns true when app said the cell is gone and the cell stopped.
+   */
+  private async deliverReports(cellId: string): Promise<boolean> {
     const now = this.deps.now();
     this.setMeta("report_batch_full", 0);
-    const retryAt = this.metaNumber("report_retry_at") ?? 0;
-    const queueLength = this.queueLength();
-    const backingOff = queueLength > 0 && now < retryAt;
-    if (backingOff) {
-      this.enqueueReports(fresh);
+    if (!this.hasQueuedReports()) {
       return false;
     }
-    if (fresh.length === 0 && queueLength === 0) {
+    const retryAt = this.metaNumber("report_retry_at") ?? 0;
+    if (now < retryAt) {
       return false;
     }
 
@@ -872,7 +907,6 @@ export class UptimeCellEngine {
       )
       .toArray();
     const batch: PendingReport[] = [];
-    const queuedKeys = new Set<string>();
     for (const row of queued) {
       batch.push({
         siteId: row.site_id,
@@ -881,21 +915,7 @@ export class UptimeCellEngine {
         significant: row.significant === 1,
         body: JSON.parse(row.body) as UptimeReportBody,
       });
-      queuedKeys.add(`${row.site_id}|${row.slot}`);
     }
-    const leftover: PendingReport[] = [];
-    for (const report of fresh) {
-      if (queuedKeys.has(`${report.siteId}|${report.slot}`)) {
-        continue;
-      }
-      if (batch.length < UPTIME_REPORT_BATCH_MAX) {
-        batch.push(report);
-      } else {
-        leftover.push(report);
-      }
-    }
-    batch.sort((first, second) => first.slot - second.slot);
-    this.enqueueReports(leftover);
 
     const outcome = await this.deps.app(`/api/agency/uptime/cells/${encodeURIComponent(cellId)}/reports`, {
       method: "POST",
@@ -906,29 +926,28 @@ export class UptimeCellEngine {
       return true;
     }
 
-    const unsent: PendingReport[] = [];
-    for (const report of batch) {
-      if (!queuedKeys.has(`${report.siteId}|${report.slot}`)) {
-        unsent.push(report);
-      }
-    }
-
     if (outcome.kind === "answered" && outcome.status === 400) {
       // app refused the batch itself. Sending it again unchanged cannot succeed: drop it, count it, log it.
-      this.removeQueued(batch, queuedKeys);
-      this.addToMetaCounter("reports_dropped", batch.length);
-      this.setMeta("last_report_error", "app refused the report batch as malformed (400)");
+      this.storage.transactionSync(() => {
+        this.removeQueued(batch);
+        this.addToMetaCounter("reports_dropped", batch.length);
+        this.setMeta("last_report_error", "app refused the report batch as malformed (400)");
+      });
       console.error(`uptime: cell ${cellId}: app refused a report batch of ${batch.length} as malformed; dropped`);
       return false;
     }
     if (outcome.kind === "failed" || outcome.status !== 200) {
-      this.enqueueReports(unsent);
-      this.recordDeliveryFailure(cellId, outcome.kind === "failed" ? outcome.detail : `HTTP ${outcome.status}`);
+      let detail = "";
+      if (outcome.kind === "failed") {
+        detail = outcome.detail;
+      } else {
+        detail = `HTTP ${outcome.status}`;
+      }
+      this.recordDeliveryFailure(cellId, detail);
       return false;
     }
     const results = parseUptimeReportResults(outcome.body, batch.length);
     if (!results.ok) {
-      this.enqueueReports(unsent);
       this.recordDeliveryFailure(cellId, `invalid report answer: ${results.reason}`);
       return false;
     }
@@ -942,18 +961,17 @@ export class UptimeCellEngine {
         console.warn(`uptime: cell ${cellId}: app rejected the report of site ${batch[result.index].siteId}: ${result.reason ?? "no reason"}`);
       }
     }
+    // A report app did not answer stays queued for the next delivery.
     const finished: PendingReport[] = [];
-    const unanswered: PendingReport[] = [];
     batch.forEach((report, index) => {
       if (answered.has(index)) {
         finished.push(report);
-      } else if (!queuedKeys.has(`${report.siteId}|${report.slot}`)) {
-        unanswered.push(report);
       }
     });
+    const wholeBatchFinished = batch.length === UPTIME_REPORT_BATCH_MAX && finished.length === batch.length;
     this.storage.transactionSync(() => {
-      this.removeQueued(finished, queuedKeys);
-      this.setMeta("report_batch_full", batch.length === UPTIME_REPORT_BATCH_MAX && finished.length === batch.length ? 1 : 0);
+      this.removeQueued(finished);
+      this.setMeta("report_batch_full", wholeBatchFinished ? 1 : 0);
       this.setMeta("last_report_ok_at", now);
       this.setMeta("last_report_error", null);
       this.setMeta("report_failures", 0);
@@ -962,15 +980,12 @@ export class UptimeCellEngine {
         this.addToMetaCounter("reports_rejected", rejected);
       }
     });
-    this.enqueueReports(unanswered);
     return false;
   }
 
-  private removeQueued(reports: PendingReport[], queuedKeys: Set<string>): void {
+  private removeQueued(reports: PendingReport[]): void {
     for (const report of reports) {
-      if (queuedKeys.has(`${report.siteId}|${report.slot}`)) {
-        this.sql.exec("DELETE FROM uptime_reports WHERE site_id = ? AND slot = ?", report.siteId, report.slot);
-      }
+      this.sql.exec("DELETE FROM uptime_reports WHERE site_id = ? AND slot = ?", report.siteId, report.slot);
     }
   }
 

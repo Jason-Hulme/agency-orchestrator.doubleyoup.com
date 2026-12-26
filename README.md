@@ -1197,6 +1197,9 @@ multi-region browser SLA**. Latency is the time from the start of the first requ
   wake-up checks the current slot only, and the missed slots are gaps.
 - A failed manifest read is not a gap: the checks continue from the cached manifest. A new generation (host or cell
   change) restarts the site's observation; a check of the old host that was in flight is dropped, never reported.
+- A site app monitors but whose host or a redirect host the Worker refuses (for example `.onion`) is not probed and
+  not reported, so app shows it as unknown. It stays expected: every slot is a gap, and the history's
+  `coverage.siteError` starts with `unsupported-host`.
 
 **The probe** (`src/uptime-probe.ts`): only `accept` and a fixed `user-agent` header, never a token, cookie or agency
 secret. 10 seconds for the whole chain; at most 3 redirects, each only to `https://` on the default port and only to
@@ -1209,12 +1212,15 @@ non-2xx answer, a DNS, TLS or connect error, a timeout, a refused redirect and a
 challenges this Worker shows as failing with `challenge`.
 
 **History and retention.** Each check (24 hours) and an hourly aggregate per site (30 days) are in the cell object's
-SQLite storage, with the site's monitoring intervals. Each new slot deletes at most 2,000 expired rows per table.
+SQLite storage, with the site's monitoring intervals. Each new slot deletes at most 2,000 expired rows per table,
+selected through time indexes, so a sweep reads only expired rows, not the retained history.
 A failed check stays a failed check in the aggregate; a slot with no check is a gap (`checks < expected`), never uptime.
 
-**Reports to app.** Each invocation sends its reports, with any queued ones, in one batch of at most 200. A report app
-did not accept (5xx, 401, network) goes into a bounded retry queue (64 per site, 20,000 per cell) with a backoff from
-30 seconds to 5 minutes. A queued report that only repeats a state (up after up, a failure during an open outage) is
+**Reports to app.** Each check writes its report into a durable queue in the same transaction as the sample, and the
+report leaves the queue only after app answered for it (applied, duplicate or rejected). So a restart between a check
+and its delivery never loses the report, and a lost acknowledgement only resends it (app answers duplicate). Each
+invocation sends the oldest queued reports in one batch of at most 200. The queue is bounded (64 per site, 20,000 per
+cell); after a failed POST (5xx, 401, network) the next one waits for a backoff from 30 seconds to 5 minutes. A queued report that only repeats a state (up after up, a failure during an open outage) is
 replaced by the next report of the same site, so the queue holds the transitions and the latest check, and app opens
 and closes the same incidents once it answers again. A report older than 23 hours is dropped (app refuses reports
 older than 24 hours). Every drop is counted and logged. Raw history is never uploaded.
@@ -1236,7 +1242,7 @@ cron, with no account id. The cron does nothing until `DY_CLIENT_ID` and `DY_CLI
 | Homepage requests to the site | 288 (+1 per redirect hop) | At the site's own Cloudflare edge. A cached homepage does not reach the origin; an uncached one costs one origin request each |
 | Worker subrequests | 288-1,152 | Inside the alarm invocations; subrequests are not billed separately |
 | Durable Object alarm invocations | about 6 (288 checks / 48 per invocation) | Plus a fixed 288 per cell per day (one per slot), and 288 manifest reads and about 288 report POSTs per cell per day, shared by its sites |
-| Durable Object rows written | about 3-4 per check: the sample, the hourly aggregate, the site row (and a queue row only while app fails) | About 1,000 rows a day |
+| Durable Object rows written | about 5-6 per check: the sample, the hourly aggregate, the site row, the queue row written and deleted, plus index entries | About 1,500 rows a day |
 | Durable Object storage | about 288 samples × ~100 B + 720 hourly rows × ~80 B: about 90 KB | Bounded by retention |
 | Reports to app | 288 small JSON reports, batched up to 200 per POST | No samples are uploaded |
 
