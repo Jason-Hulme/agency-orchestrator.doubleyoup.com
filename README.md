@@ -519,7 +519,12 @@ failure also writes one Worker log line (op, action, slug, agent host, reason; n
 **Concurrency.** `bot-header-rule-upsert` holds a per-zone lease in the existing `NONCE_STORE` Durable
 Object (one instance per zone). A second run for the same zone while the first runs answers `ok:false`
 with `busy` and writes nothing; re-run it. After its writes, a run reads the phase again and reports a
-duplicate of our rules as `ok:false` instead of success.
+duplicate of our rules as `ok:false` instead of success. A run ends inside its 2-minute lease: every
+Cloudflare call has a 10 s timeout (the reply body included), and a run that reaches its 60 s limit stops
+before its next call and reports `run time limit reached`. A write with no definite answer (no reply, a
+timeout, a Cloudflare gateway status such as 502, or an accepted write whose reply cannot be read) is
+reported as `UNKNOWN:`, and the run keeps the zone's lease until it expires, so a late landing cannot undo
+a newer run such as a rollback. Re-run after 2 minutes; the run re-reads the zone and converges.
 
 ### Token scope (operators)
 

@@ -18,6 +18,13 @@ import worker from "../src/index.js";
 import { canonicalizeDispatchJob, type DispatchJob } from "../src/dispatch-verify.js";
 import { validateBotCacheControlParams, validateBotHeaderRuleUpsertParams } from "../src/dispatch-params.js";
 import {
+  BOT_HEADER_LEASE_TTL_MS,
+  BOT_HEADER_REQUEST_TIMEOUT_MS,
+  BOT_HEADER_RUN_DEADLINE_MS,
+  actuateBotHeaderRuleUpsert,
+  type BotHeaderRunLimits,
+} from "../src/actuate-bot-cache.js";
+import {
   BOT_HEADER_MARK_RULE_DESCRIPTION,
   BOT_HEADER_PHASE,
   BOT_HEADER_STRIP_RULE_DESCRIPTION,
@@ -368,27 +375,39 @@ afterEach(() => {
   vi.useRealTimers();
   heldLeases.clear();
   leaseCalls.length = 0;
+  clockOffsetMs = 0;
 });
 
+// The tests' clock: Date.now() (frozen inside actuate()) plus an offset a test moves forward to let time pass.
+let clockOffsetMs = 0;
+function testNow(): number {
+  return Date.now() + clockOffsetMs;
+}
+
 // An in-memory NonceStore: every nonce is fresh, and the leases behave like the Durable Object's
-// (acquireLease is "busy" while another holder has the key). One map for all instances: the tests use one zone.
-const heldLeases = new Map<string, string>();
+// (acquireLease drops expired leases on the test clock, then is "busy" while another holder has the key).
+// One map for all instances: the tests use one zone.
+const heldLeases = new Map<string, { holder: string; expiresAtMs: number }>();
 const leaseCalls: Array<{ kind: "acquire" | "release"; instance: string; leaseKey: string }> = [];
 
 function leaseStoreFor(instance: string) {
   return {
     consume: async () => "fresh" as const,
-    acquireLease: async (leaseKey: string, holder: string): Promise<"acquired" | "busy"> => {
+    acquireLease: async (leaseKey: string, holder: string, ttlMs: number): Promise<"acquired" | "busy"> => {
       leaseCalls.push({ kind: "acquire", instance, leaseKey });
+      const held = heldLeases.get(leaseKey);
+      if (held !== undefined && held.expiresAtMs <= testNow()) {
+        heldLeases.delete(leaseKey);
+      }
       if (heldLeases.has(leaseKey)) {
         return "busy";
       }
-      heldLeases.set(leaseKey, holder);
+      heldLeases.set(leaseKey, { holder, expiresAtMs: testNow() + ttlMs });
       return "acquired";
     },
     releaseLease: async (leaseKey: string, holder: string): Promise<void> => {
       leaseCalls.push({ kind: "release", instance, leaseKey });
-      if (heldLeases.get(leaseKey) === holder) {
+      if (heldLeases.get(leaseKey)?.holder === holder) {
         heldLeases.delete(leaseKey);
       }
     },
@@ -468,6 +487,24 @@ interface RulesetApiOptions {
   holdZoneLookup?: Promise<void>;
   /** An append of a rule with this description stores two copies (a writer outside the Worker's lease). */
   duplicateOnAppend?: string;
+  /**
+   * Runs at each phase read (1-based count) AFTER the answer was taken from the state, before it is returned:
+   * a test parks a run here, so the run resumes with a snapshot that other runs may have made stale.
+   */
+  onEntrypointRead?: (readNumber: number) => void | Promise<void>;
+  /** Runs at each zone lookup (1-based count), before the answer: a test moves the clock or parks a run here. */
+  onZoneLookup?: (lookupNumber: number) => void | Promise<void>;
+  /**
+   * The write of a rule with this description gets no definite answer: the connection fails, Cloudflare's edge
+   * answers a gateway status, the API accepts it with an unreadable body, or no answer comes before the call's
+   * timeout. `lands` says whether the write is applied now, later (`deliverDelayed`), or never. Only the
+   * first such write is ambiguous.
+   */
+  ambiguousWrite?: {
+    description: string;
+    kind: "connection-lost" | "gateway-502" | "unreadable-200" | "hang";
+    lands: "now" | "later" | "never";
+  };
 }
 
 interface Call {
@@ -476,10 +513,25 @@ interface Call {
   body?: Record<string, unknown>;
 }
 
-function mockRulesetApi(options: RulesetApiOptions): { calls: Call[]; state: () => StoredRule[] | null } {
+interface RulesetApi {
+  calls: Call[];
+  state: () => StoredRule[] | null;
+  /** Apply the ambiguous write that Cloudflare is still processing (ambiguousWrite.lands "later"). */
+  deliverDelayed: () => void;
+}
+
+function mockRulesetApi(options: RulesetApiOptions): RulesetApi {
   let stored: StoredRule[] | null = options.rules === null ? null : options.rules.map((rule) => ({ ...rule }));
   let nextId = 0;
+  let zoneLookups = 0;
+  let entrypointReads = 0;
+  let ambiguousWriteDone = false;
+  let delayed: (() => void) | null = null;
   const calls: Call[] = [];
+  const appendRule = (rule: StoredRule): void => {
+    nextId += 1;
+    stored = [...(stored ?? []), { ...rule, id: `new-${nextId}` }];
+  };
   const entrypointPath = `/client/v4/zones/zone-1/rulesets/phases/${BOT_HEADER_PHASE}/entrypoint`;
   vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
     const parsed = new URL(urlOf(input));
@@ -492,19 +544,47 @@ function mockRulesetApi(options: RulesetApiOptions): { calls: Call[]; state: () 
 
     if (parsed.pathname === "/client/v4/zones" && method === "GET") {
       expect(parsed.searchParams.get("name")).toBe("example.com");
+      zoneLookups += 1;
+      if (options.onZoneLookup !== undefined) await options.onZoneLookup(zoneLookups);
       if (options.holdZoneLookup !== undefined) await options.holdZoneLookup;
       return jsonReply({ success: true, result: [{ id: "zone-1", name: "example.com", plan: { legacy_id: options.plan ?? "pro" } }] });
     }
     if (parsed.pathname === entrypointPath && method === "GET") {
       if (options.denyRead !== undefined) return jsonReply({ success: false, errors: [{ code: 10000, message: "Authentication error" }] }, options.denyRead);
-      if (stored === null) return jsonReply({ success: false, errors: [{ code: 10003, message: "could not find entrypoint ruleset" }] }, 404);
-      return jsonReply({ success: true, result: { id: "rs-late", rules: stored } });
+      entrypointReads += 1;
+      let reply: Response;
+      if (stored === null) {
+        reply = jsonReply({ success: false, errors: [{ code: 10003, message: "could not find entrypoint ruleset" }] }, 404);
+      } else {
+        reply = jsonReply({ success: true, result: { id: "rs-late", rules: stored } });
+      }
+      if (options.onEntrypointRead !== undefined) await options.onEntrypointRead(entrypointReads);
+      return reply;
     }
     if (method !== "GET") {
       if (options.denyWrite !== undefined) return jsonReply({ success: false, errors: [{ code: 10000, message: "Authentication error" }] }, options.denyWrite);
       const ruleDescription = (body?.description ?? (body?.rules as StoredRule[] | undefined)?.[0]?.description) as string | undefined;
       if (options.refuseDescription !== undefined && ruleDescription === options.refuseDescription) {
         return jsonReply({ success: false, errors: [{ code: 20120, message: "unknown field cf.verified_bot_category in this phase" }] }, 400);
+      }
+      const ambiguous = options.ambiguousWrite;
+      if (ambiguous !== undefined && !ambiguousWriteDone && ruleDescription === ambiguous.description) {
+        // Only the first write of that rule is ambiguous; later runs get normal answers.
+        ambiguousWriteDone = true;
+        // Only appends are made ambiguous here: the tests start from a phase that already has its entrypoint.
+        expect(parsed.pathname).toBe("/client/v4/zones/zone-1/rulesets/rs-late/rules");
+        const land = (): void => appendRule(body as unknown as StoredRule);
+        if (ambiguous.lands === "now") land();
+        if (ambiguous.lands === "later") delayed = land;
+        if (ambiguous.kind === "connection-lost") throw new TypeError("Network connection lost.");
+        if (ambiguous.kind === "gateway-502") return new Response("<html>502 Bad Gateway</html>", { status: 502 });
+        if (ambiguous.kind === "unreadable-200") return new Response("{\"success\":tr", { status: 200 });
+        // "hang": no answer until the Worker's own timeout aborts the call.
+        return await new Promise<Response>((_resolve, reject) => {
+          const signal = init?.signal;
+          if (!signal) throw new Error("a write without a timeout signal");
+          signal.addEventListener("abort", () => reject(signal.reason));
+        });
       }
     }
     if (parsed.pathname === "/client/v4/zones/zone-1/rulesets" && method === "POST") {
@@ -515,11 +595,10 @@ function mockRulesetApi(options: RulesetApiOptions): { calls: Call[]; state: () 
       return jsonReply({ success: true, result: { id: "rs-late", rules: stored } });
     }
     if (parsed.pathname === "/client/v4/zones/zone-1/rulesets/rs-late/rules" && method === "POST") {
-      nextId += 1;
-      stored = [...(stored ?? []), { ...(body as unknown as StoredRule), id: `new-${nextId}` }];
+      appendRule(body as unknown as StoredRule);
       if (options.duplicateOnAppend !== undefined && body?.description === options.duplicateOnAppend) {
         nextId += 1;
-        stored = [...stored, { ...(body as unknown as StoredRule), id: `other-writer-${nextId}` }];
+        stored = [...(stored ?? []), { ...(body as unknown as StoredRule), id: `other-writer-${nextId}` }];
       }
       return jsonReply({ success: true, result: { id: "rs-late", rules: stored } });
     }
@@ -540,7 +619,12 @@ function mockRulesetApi(options: RulesetApiOptions): { calls: Call[]; state: () 
     }
     throw new Error(`unexpected fetch ${method} ${parsed.pathname}`);
   });
-  return { calls, state: () => stored };
+  const deliverDelayed = (): void => {
+    if (delayed === null) throw new Error("no delayed write");
+    delayed();
+    delayed = null;
+  };
+  return { calls, state: () => stored, deliverDelayed };
 }
 
 function writesOf(calls: Call[]): Call[] {
@@ -756,6 +840,158 @@ describe("bot-header-rule-upsert through POST /actuate", () => {
     expect(String(result.detail)).toContain(BOT_HEADER_MARK_RULE_DESCRIPTION);
     expect((result.rules as unknown[]).length).toBe(2);
     expect(heldLeases.size).toBe(0);
+  });
+
+  // ── the lease is a real guarantee: the run ends inside it, and an UNKNOWN write keeps it ──
+
+  // A run limit on the tests' clock, so a test can let time pass without waiting.
+  const testLimits = (overrides: Partial<BotHeaderRunLimits> = {}): BotHeaderRunLimits => ({
+    runDeadlineMs: BOT_HEADER_RUN_DEADLINE_MS,
+    requestTimeoutMs: BOT_HEADER_REQUEST_TIMEOUT_MS,
+    now: testNow,
+    ...overrides,
+  });
+
+  it("the run's deadline and every call's timeout end well inside the lease", () => {
+    // Five calls at most (zone, read, two writes, check read), each bounded, inside the deadline.
+    expect(5 * BOT_HEADER_REQUEST_TIMEOUT_MS).toBeLessThanOrEqual(BOT_HEADER_RUN_DEADLINE_MS);
+    expect(BOT_HEADER_RUN_DEADLINE_MS * 2).toBeLessThanOrEqual(BOT_HEADER_LEASE_TTL_MS);
+  });
+
+  it("every Cloudflare call of a run carries a timeout signal", async () => {
+    mockRulesetApi({ rules: [FOREIGN_RULE] });
+    const fetchSpy = vi.mocked(globalThis.fetch);
+    const result = await resultOf(await actuate("bot-header-rule-upsert", params));
+    expect(result.ok).toBe(true);
+    expect(fetchSpy.mock.calls.length).toBe(5);
+    for (const call of fetchSpy.mock.calls) {
+      expect(call[1]?.signal).toBeInstanceOf(AbortSignal);
+    }
+  });
+
+  it("lease expiry: a run that stalled past its lease never writes from its stale read, so a newer run's MARK is not duplicated", async () => {
+    const { strip } = withIds();
+    let resumeStalledRead = (): void => {};
+    const stalledRead = new Promise<void>((resolve) => {
+      resumeStalledRead = resolve;
+    });
+    let newerRun: Promise<unknown> | null = null;
+    const api = mockRulesetApi({
+      rules: [FOREIGN_RULE, strip],
+      onEntrypointRead: async (readNumber) => {
+        if (readNumber !== 1) return;
+        // Run A has read the phase without MARK. Its reply stalls until its lease has expired.
+        clockOffsetMs += BOT_HEADER_LEASE_TTL_MS + 1000;
+        // Run B takes the expired lease, appends MARK and reports ok, while A is parked.
+        newerRun = actuateBotHeaderRuleUpsert(params, agencyEnv(), testLimits());
+        await newerRun;
+        await stalledRead;
+      },
+    });
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const runA = actuateBotHeaderRuleUpsert(params, agencyEnv(), testLimits());
+    for (let tick = 0; tick < 100 && newerRun === null; tick += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
+    const runB = (await (newerRun as unknown as Promise<unknown>)) as Record<string, unknown>;
+    expect(runB).toMatchObject({ ok: true, enabled: true });
+    resumeStalledRead();
+    const resultA = await runA;
+    expect(resultA.ok).toBe(false);
+    if (resultA.ok) return;
+    expect(resultA.detail).toMatch(/run time limit reached/);
+    expect(resultA.detail).toMatch(/the MARK rule was not written/);
+    expect(resultA.rules).toEqual([expect.objectContaining({ role: "strip", action: "unchanged" })]);
+    // Exactly one MARK (B's): A started no write after its deadline.
+    const marks = (api.state() ?? []).filter((rule) => rule.description === BOT_HEADER_MARK_RULE_DESCRIPTION);
+    expect(marks).toHaveLength(1);
+    const markAppends = writesOf(api.calls).filter((write) => write.body?.description === BOT_HEADER_MARK_RULE_DESCRIPTION);
+    expect(markAppends).toHaveLength(1);
+    expect(warn.mock.calls.some((call) => String(call[0]).includes("run time limit reached"))).toBe(true);
+  });
+
+  it("a slow zone lookup that uses up the run's time stops the run before its first phase call", async () => {
+    const api = mockRulesetApi({
+      rules: [FOREIGN_RULE],
+      onZoneLookup: () => {
+        clockOffsetMs += BOT_HEADER_RUN_DEADLINE_MS;
+      },
+    });
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const result = await actuateBotHeaderRuleUpsert(params, agencyEnv(), testLimits());
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.detail).toMatch(/run time limit reached/);
+    expect(api.calls.map((call) => call.path)).toEqual(["/client/v4/zones"]);
+    // A definite stop with no write in the air: the lease is released at once.
+    expect(heldLeases.size).toBe(0);
+  });
+
+  for (const kind of ["connection-lost", "gateway-502", "unreadable-200", "hang"] as const) {
+    it(`an UNKNOWN write (${kind}) is reported as UNKNOWN and keeps the zone's lease, so the next run is busy`, async () => {
+      const { strip } = withIds();
+      mockRulesetApi({
+        rules: [FOREIGN_RULE, strip],
+        ambiguousWrite: { description: BOT_HEADER_MARK_RULE_DESCRIPTION, kind, lands: "never" },
+      });
+      const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+      const result = await actuateBotHeaderRuleUpsert(params, agencyEnv(), testLimits({ requestTimeoutMs: 50 }));
+      expect(result.ok).toBe(false);
+      if (result.ok) return;
+      expect(result.detail).toContain("the MARK rule may or may not have been written: UNKNOWN:");
+      expect(result.detail).toContain("lease is kept");
+      expect(result.rules).toEqual([expect.objectContaining({ role: "strip", action: "unchanged" })]);
+      expect(heldLeases.size).toBe(1);
+      expect(leaseCalls.filter((call) => call.kind === "release")).toEqual([]);
+      expect(warn.mock.calls.some((call) => String(call[0]).includes("ended UNKNOWN; its lease is kept"))).toBe(true);
+
+      const next = await actuateBotHeaderRuleUpsert({ ...params, enabled: false }, agencyEnv(), testLimits());
+      expect(next.ok).toBe(false);
+      if (next.ok) return;
+      expect(next.detail).toContain("busy");
+    });
+  }
+
+  it("a definite refusal (HTTP 400 or 500) is not UNKNOWN: the lease is released", async () => {
+    mockRulesetApi({ rules: [], refuseDescription: BOT_HEADER_MARK_RULE_DESCRIPTION });
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const result = await actuateBotHeaderRuleUpsert(params, agencyEnv(), testLimits());
+    expect(result.ok).toBe(false);
+    if (result.ok) return;
+    expect(result.detail).not.toContain("UNKNOWN");
+    expect(heldLeases.size).toBe(0);
+  });
+
+  it("a delayed MARK landing after a 502 cannot undo a rollback: the rollback waits for the lease, then switches the landed MARK off", async () => {
+    const { strip } = withIds();
+    const api = mockRulesetApi({
+      rules: [FOREIGN_RULE, strip],
+      ambiguousWrite: { description: BOT_HEADER_MARK_RULE_DESCRIPTION, kind: "gateway-502", lands: "later" },
+    });
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const enable = await actuateBotHeaderRuleUpsert(params, agencyEnv(), testLimits());
+    expect(enable.ok).toBe(false);
+    if (enable.ok) return;
+    expect(enable.detail).toContain("UNKNOWN:");
+
+    // The rollback right after the 502 is refused: it cannot read the phase without MARK and report ok.
+    const earlyRollback = await actuateBotHeaderRuleUpsert({ ...params, enabled: false }, agencyEnv(), testLimits());
+    expect(earlyRollback.ok).toBe(false);
+    if (earlyRollback.ok) return;
+    expect(earlyRollback.detail).toContain("busy");
+
+    // Cloudflare applies the enabled MARK late, inside the lease.
+    api.deliverDelayed();
+    expect((api.state() ?? []).find((rule) => rule.description === BOT_HEADER_MARK_RULE_DESCRIPTION)?.enabled).toBe(true);
+
+    // After the lease expires, the rollback reads the landed MARK and switches it off.
+    clockOffsetMs += BOT_HEADER_LEASE_TTL_MS;
+    const rollback = await actuateBotHeaderRuleUpsert({ ...params, enabled: false }, agencyEnv(), testLimits());
+    expect(rollback).toMatchObject({ ok: true, enabled: false });
+    const marks = (api.state() ?? []).filter((rule) => rule.description === BOT_HEADER_MARK_RULE_DESCRIPTION);
+    expect(marks).toHaveLength(1);
+    expect(marks[0]?.enabled).toBe(false);
+    expect((api.state() ?? []).find((rule) => rule.description === BOT_HEADER_STRIP_RULE_DESCRIPTION)?.enabled).toBe(true);
   });
 
   it("refuses an expression, a phase, a header or a ruleset smuggled into the params, with no API call", async () => {

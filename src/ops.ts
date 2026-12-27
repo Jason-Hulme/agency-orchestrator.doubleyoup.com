@@ -132,7 +132,9 @@
 // node's inventory report, directly or through its cell's relay.
 // The two hub#284 bot page cache ops (actuate-bot-cache.ts) are idempotent. `bot-header-rule-upsert` finds its
 // two Transform Rules by their exact descriptions and writes only on drift or order drift, so a re-run converges,
-// also after a partial write, under a per-zone lease so two runs cannot both append. `bot-cache-control` relays on/off/purge to the cell-agent, whose three actions
+// also after a partial write, under a per-zone lease so two runs cannot both append. A run ends inside its lease
+// (a run deadline), and a write with no definite answer is reported as "UNKNOWN:" and keeps the lease until it
+// expires: the caller re-runs after the lease time. `bot-cache-control` relays on/off/purge to the cell-agent, whose three actions
 // converge: on and off answer changed:false when already in place, and a repeated purge only starts another
 // cache generation.
 

@@ -248,14 +248,26 @@ export type BotHeaderApplyOutcome =
   | { kind: "applied"; plan: string | null; rules: BotHeaderRuleOutcome[] }
   | { kind: "refused"; reason: string };
 
-/** Thrown by a BotHeaderZoneAccess write or read; the apply adds what it already wrote and rethrows. */
+/**
+ * Thrown by a BotHeaderZoneAccess write or read; the apply adds what it already wrote and rethrows.
+ * `unknown` marks a write with no definite answer: Cloudflare may have applied it, or may still apply it.
+ */
 export class BotHeaderWriteError extends Error {
   constructor(
     message: string,
     readonly completed: readonly BotHeaderRuleOutcome[] = [],
+    readonly unknown: boolean = false,
   ) {
     super(message);
   }
+}
+
+/** The run's text for a rule whose write failed: "not written", or "may or may not be written" when UNKNOWN. */
+function failedWriteText(err: BotHeaderWriteError): string {
+  if (err.unknown) {
+    return "may or may not have been written";
+  }
+  return "was not written";
 }
 
 function findByDescription(rules: readonly ListedBotPhaseRule[], description: string): ListedBotPhaseRule | undefined {
@@ -307,7 +319,7 @@ export async function applyBotHeaderRules(rules: BotHeaderRuleSet, access: BotHe
     }
   } catch (err) {
     if (err instanceof BotHeaderWriteError) {
-      throw new BotHeaderWriteError(`the STRIP rule was not written: ${err.message}`, outcomes);
+      throw new BotHeaderWriteError(`the STRIP rule ${failedWriteText(err)}: ${err.message}`, outcomes, err.unknown);
     }
     throw err;
   }
@@ -352,7 +364,11 @@ export async function applyBotHeaderRules(rules: BotHeaderRuleSet, access: BotHe
     }
   } catch (err) {
     if (err instanceof BotHeaderWriteError) {
-      throw new BotHeaderWriteError(`the STRIP rule is in place (${stripAction}), but the MARK rule was not written: ${err.message}`, outcomes);
+      throw new BotHeaderWriteError(
+        `the STRIP rule is in place (${stripAction}), but the MARK rule ${failedWriteText(err)}: ${err.message}`,
+        outcomes,
+        err.unknown,
+      );
     }
     throw err;
   }

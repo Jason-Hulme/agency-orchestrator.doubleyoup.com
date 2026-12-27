@@ -21,7 +21,16 @@
 // our rules and both append them, leaving duplicates that every later run refuses. So the run takes a
 // per-zone lease in the NonceStore Durable Object (one instance per zone, like waf-edge-sync), refuses with
 // "busy" and writes nothing while another run holds it, and re-reads the phase after its writes to prove no
-// duplicate exists.
+// duplicate exists. Two rules keep the lease a real guarantee:
+//   - THE RUN ENDS INSIDE ITS LEASE. Every Cloudflare call carries a timeout signal, which also aborts the
+//     reading of the reply body, and a call starts only when that timeout ends before the run's deadline
+//     (BOT_HEADER_RUN_DEADLINE_MS, half the lease). A run that was slowed past its deadline stops before
+//     its next call, so it never writes from a stale read after another run took the expired lease.
+//   - AN UNKNOWN WRITE KEEPS THE LEASE. A write with no definite answer (no reply, a timeout, a gateway
+//     status of Cloudflare's edge, or an accepted write whose reply cannot be read) may still land later.
+//     The run then reports "UNKNOWN:" and does not release the lease, so no newer run (say a rollback) can
+//     read the zone and report ok before the late write lands and undoes it. Same as waf-edge-sync and the
+//     guarded dns-record-upsert.
 //
 // IDEMPOTENT. The rule upsert finds each rule by its stable description and writes only on drift, so a
 // re-signed retry converges, also after a partial write. The cell-agent's on/off/purge are idempotent (a
@@ -57,6 +66,7 @@ import {
   type BotHeaderWrite,
   type ListedBotPhaseRule,
 } from "./edge-bot-header-rule.js";
+import { EDGE_SYNC_AMBIGUOUS_WRITE_STATUSES, EDGE_SYNC_UNKNOWN_MARKER } from "./edge-sync-budget.js";
 import { errorMessage } from "./util.js";
 
 // ── bot-header-rule-upsert ──────────────────────────────────────────────────────────────────────
@@ -94,9 +104,67 @@ function botHeaderFailure(zone: string, detail: string, rules: BotHeaderRuleOutc
   return { ok: false, op: "bot-header-rule-upsert", zone, detail, rules };
 }
 
-// A run makes at most 3 reads and 3 writes with no retry loop; 2 minutes covers slow Cloudflare answers. A run
-// that dies without releasing the lease frees the zone after this time.
+// A run makes at most 5 Cloudflare calls (zone lookup, phase read, two writes, the check read) and no retry
+// loop. A run that dies without releasing the lease frees the zone after this time.
 export const BOT_HEADER_LEASE_TTL_MS = 2 * 60 * 1000;
+
+/** The run's wall-time limit, from the start of the actuator (before the lease is taken). Half the lease. */
+export const BOT_HEADER_RUN_DEADLINE_MS = 60 * 1000;
+
+/** The timeout of one Cloudflare call, body read included. Five of them fit inside the deadline. */
+export const BOT_HEADER_REQUEST_TIMEOUT_MS = 10 * 1000;
+
+export interface BotHeaderRunLimits {
+  runDeadlineMs: number;
+  requestTimeoutMs: number;
+  /** The clock, in milliseconds. Tests pass their own. */
+  now: () => number;
+}
+
+export const BOT_HEADER_RUN_LIMITS: BotHeaderRunLimits = {
+  runDeadlineMs: BOT_HEADER_RUN_DEADLINE_MS,
+  requestTimeoutMs: BOT_HEADER_REQUEST_TIMEOUT_MS,
+  now: () => Date.now(),
+};
+
+/**
+ * The wall time of one run, and whether one of its writes ended UNKNOWN. Every Cloudflare call asks for a
+ * signal first (signalForNextCall); the call is refused when its timeout would end after the deadline.
+ */
+class BotHeaderRun {
+  private readonly limits: BotHeaderRunLimits;
+  private readonly deadlineAtMs: number;
+  unknownWrite = false;
+
+  constructor(limits: BotHeaderRunLimits) {
+    this.limits = limits;
+    this.deadlineAtMs = limits.now() + limits.runDeadlineMs;
+  }
+
+  /** The timeout signal of the next call; throws BotHeaderWriteError when the call could outlive the deadline. */
+  signalForNextCall(): AbortSignal {
+    const callEndsAtMs = this.limits.now() + this.limits.requestTimeoutMs;
+    if (callEndsAtMs > this.deadlineAtMs) {
+      throw new BotHeaderWriteError(
+        `run time limit reached (${this.limits.runDeadlineMs / 1000} s) before the next Cloudflare call; that call was not started. ` +
+          "Re-run: the next run re-reads the zone and continues.",
+      );
+    }
+    return AbortSignal.timeout(this.limits.requestTimeoutMs);
+  }
+
+  /** Record a write with no definite answer and return its error (the run keeps the lease). */
+  unknownWriteError(reason: string): BotHeaderWriteError {
+    this.unknownWrite = true;
+    return new BotHeaderWriteError(
+      `${EDGE_SYNC_UNKNOWN_MARKER} ${reason}; the Transform Rule write may or may not have landed. The zone's lease is kept ` +
+        `until it expires (${BOT_HEADER_LEASE_TTL_MS / 1000} s after the run began), so a late landing cannot undo a newer run; ` +
+        "re-run after that, and the run re-reads the zone.",
+      [],
+      true,
+    );
+  }
+}
 
 interface PhaseRuleset {
   id?: string;
@@ -104,11 +172,13 @@ interface PhaseRuleset {
 }
 
 /** Read the phase entrypoint: null when the phase has no rules yet (404). Throws BotHeaderWriteError otherwise. */
-async function readBotPhaseEntrypoint(token: string, zonePath: string): Promise<PhaseRuleset | null> {
+async function readBotPhaseEntrypoint(run: BotHeaderRun, token: string, zonePath: string): Promise<PhaseRuleset | null> {
+  const signal = run.signalForNextCall();
   let response: Response;
   try {
     response = await fetch(`${zonePath}/rulesets/phases/${BOT_HEADER_PHASE}/entrypoint`, {
       headers: { authorization: `Bearer ${token}`, accept: "application/json" },
+      signal,
     });
   } catch (err) {
     throw new BotHeaderWriteError(`could not reach Cloudflare to read the ${BOT_HEADER_PHASE} rules: ${errorMessage(err)}`);
@@ -129,19 +199,43 @@ async function readBotPhaseEntrypoint(token: string, zonePath: string): Promise<
   return ruleset;
 }
 
-/** One ruleset write; returns the ruleset Cloudflare answered. Throws BotHeaderWriteError on any failure. */
-async function writeBotRuleset(token: string, method: "POST" | "PATCH", url: string, body: unknown): Promise<PhaseRuleset> {
+/**
+ * One ruleset write; returns the ruleset Cloudflare answered. Throws BotHeaderWriteError on any failure. A
+ * failure that does not say whether Cloudflare applied the write is UNKNOWN (BotHeaderRun.unknownWriteError):
+ * no answer or a timeout, a gateway status of Cloudflare's edge, or a 2xx whose body cannot be read. A 4xx or
+ * a 500 is the API's own answer: a definite refusal.
+ */
+async function writeBotRuleset(
+  run: BotHeaderRun,
+  token: string,
+  method: "POST" | "PATCH",
+  url: string,
+  body: unknown,
+): Promise<PhaseRuleset> {
+  const signal = run.signalForNextCall();
   let response: Response;
   try {
-    response = await fetch(url, { method, headers: cloudflareHeaders(token), body: JSON.stringify(body) });
+    response = await fetch(url, { method, headers: cloudflareHeaders(token), body: JSON.stringify(body), signal });
   } catch (err) {
-    throw new BotHeaderWriteError(`could not reach Cloudflare to write the Transform Rule: ${errorMessage(err)}`);
+    if (isTimeoutError(err) || signal.aborted) {
+      throw run.unknownWriteError(`Cloudflare did not answer the write within ${BOT_HEADER_REQUEST_TIMEOUT_MS / 1000} s`);
+    }
+    throw run.unknownWriteError(`the connection failed before Cloudflare answered the write (${errorMessage(err)})`);
   }
   if (response.status === 401 || response.status === 403) {
     await response.text().catch(() => "");
     throw new BotHeaderWriteError(TRANSFORM_RULES_DENIED_DETAIL);
   }
+  if (EDGE_SYNC_AMBIGUOUS_WRITE_STATUSES.includes(response.status)) {
+    await response.text().catch(() => "");
+    throw run.unknownWriteError(`Cloudflare answered the write with HTTP ${response.status}, which does not say whether it was applied`);
+  }
   const envelope = (await response.json().catch(() => null)) as CloudflareEnvelope | null;
+  const answeredSuccess = response.status >= 200 && response.status < 300;
+  if (answeredSuccess && envelope === null) {
+    // The API accepted the request, but the reply (or its read, cut by the timeout) is unreadable.
+    throw run.unknownWriteError(`Cloudflare accepted the write (HTTP ${response.status}), but its reply could not be read`);
+  }
   if (!envelope?.success) {
     throw new BotHeaderWriteError(
       `Cloudflare refused the Transform Rule write with HTTP ${response.status}${cloudflareErrorMessage(envelope)}.${RULE_REFUSED_HINT}`,
@@ -155,7 +249,13 @@ async function writeBotRuleset(token: string, method: "POST" | "PATCH", url: str
  * the zone, never replaces the phase's ruleset (an absent entrypoint is created with POST, which fails
  * cleanly if one appeared since the read).
  */
-export async function actuateBotHeaderRuleUpsert(params: BotHeaderRuleUpsertParams, env: Env): Promise<BotHeaderRuleUpsertResult> {
+export async function actuateBotHeaderRuleUpsert(
+  params: BotHeaderRuleUpsertParams,
+  env: Env,
+  limits: BotHeaderRunLimits = BOT_HEADER_RUN_LIMITS,
+): Promise<BotHeaderRuleUpsertResult> {
+  // The deadline counts from here, before the lease is taken, so the run ends before its lease can expire.
+  const run = new BotHeaderRun(limits);
   const built = buildBotHeaderRules({ hostSuffix: params.hostSuffix, enabled: params.enabled });
   if (!built.ok) {
     return botHeaderFailure(params.hostSuffix, built.reason);
@@ -179,26 +279,44 @@ export async function actuateBotHeaderRuleUpsert(params: BotHeaderRuleUpsertPara
     );
   }
   try {
-    return await upsertBotHeaderRulesHoldingLease(built.rules, zoneName, token);
+    return await upsertBotHeaderRulesHoldingLease(run, built.rules, zoneName, token);
   } finally {
-    // A failed release must not lose the run's result (the writes have happened): log it, and let the lease
-    // expire on its own. This catch exists for that reason only.
-    try {
-      await leaseStore.releaseLease(zoneName, leaseHolder);
-    } catch (err) {
-      console.error(`bot-header-rule-upsert: could not release the lease of zone ${zoneName}; it expires on its own. ${errorMessage(err)}`);
+    if (run.unknownWrite) {
+      // A write of this run got no definite answer, and Cloudflare may still apply it. Keep the lease until
+      // it expires: a newer run (a rollback, say) starting now could read the zone, write and report ok, and
+      // then the late write would land and undo its work.
+      console.warn(`bot-header-rule-upsert: a write to zone ${zoneName} ended UNKNOWN; its lease is kept until it expires.`);
+    } else {
+      // A failed release must not lose the run's result (the writes have happened): log it, and let the
+      // lease expire on its own. This catch exists for that reason only.
+      try {
+        await leaseStore.releaseLease(zoneName, leaseHolder);
+      } catch (err) {
+        console.error(`bot-header-rule-upsert: could not release the lease of zone ${zoneName}; it expires on its own. ${errorMessage(err)}`);
+      }
     }
   }
 }
 
 /** The upsert itself. Runs only while this run holds the zone's lease. */
 async function upsertBotHeaderRulesHoldingLease(
+  run: BotHeaderRun,
   rules: BotHeaderRuleSet,
   zoneName: string,
   token: string,
 ): Promise<BotHeaderRuleUpsertResult> {
-  // Fail closed unless the agency's own token can see EXACTLY this zone. The plan rides along.
-  const zone = await resolveZoneId(token, zoneName);
+  // Fail closed unless the agency's own token can see EXACTLY this zone. The plan rides along. The signal
+  // also makes the lookup a single attempt, so its retries cannot outlive the run.
+  let zoneLookupSignal: AbortSignal;
+  try {
+    zoneLookupSignal = run.signalForNextCall();
+  } catch (err) {
+    if (err instanceof BotHeaderWriteError) {
+      return botHeaderFailure(zoneName, err.message);
+    }
+    throw err;
+  }
+  const zone = await resolveZoneId(token, zoneName, zoneLookupSignal);
   if ("error" in zone) {
     return botHeaderFailure(zoneName, zone.error);
   }
@@ -209,7 +327,7 @@ async function upsertBotHeaderRulesHoldingLease(
 
   const performWrite = async (write: BotHeaderWrite): Promise<ListedBotPhaseRule[]> => {
     if (write.kind === "create-entrypoint") {
-      const created = await writeBotRuleset(token, "POST", `${zonePath}/rulesets`, {
+      const created = await writeBotRuleset(run, token, "POST", `${zonePath}/rulesets`, {
         name: "default",
         kind: "zone",
         phase: BOT_HEADER_PHASE,
@@ -225,7 +343,7 @@ async function upsertBotHeaderRulesHoldingLease(
     const rulesetPath = `${zonePath}/rulesets/${encodeURIComponent(current.id)}`;
     const currentRules = current.rules ?? [];
     if (write.kind === "append") {
-      const appended = await writeBotRuleset(token, "POST", `${rulesetPath}/rules`, write.rule);
+      const appended = await writeBotRuleset(run, token, "POST", `${rulesetPath}/rules`, write.rule);
       let nextRules = appended.rules;
       if (!Array.isArray(nextRules)) {
         nextRules = [...currentRules, { ...write.rule, id: "" }];
@@ -238,7 +356,7 @@ async function upsertBotHeaderRulesHoldingLease(
     if (write.afterRuleId !== null) {
       body.position = { after: write.afterRuleId };
     }
-    await writeBotRuleset(token, "PATCH", `${rulesetPath}/rules/${encodeURIComponent(write.ruleId)}`, body);
+    await writeBotRuleset(run, token, "PATCH", `${rulesetPath}/rules/${encodeURIComponent(write.ruleId)}`, body);
     const nextRules: ListedBotPhaseRule[] = [];
     for (const rule of currentRules) {
       if (rule.id === write.ruleId) {
@@ -261,7 +379,7 @@ async function upsertBotHeaderRulesHoldingLease(
     outcome = await applyBotHeaderRules(rules, {
       readPlan: async () => zone.planLegacyId,
       listPhaseRules: async () => {
-        ruleset = await readBotPhaseEntrypoint(token, zonePath);
+        ruleset = await readBotPhaseEntrypoint(run, token, zonePath);
         if (ruleset === null) {
           return null;
         }
@@ -284,7 +402,7 @@ async function upsertBotHeaderRulesHoldingLease(
   // added a copy of one of our rules. A duplicate is reported now, while the run that made it is known.
   let afterRules: ListedBotPhaseRule[] = [];
   try {
-    const after = await readBotPhaseEntrypoint(token, zonePath);
+    const after = await readBotPhaseEntrypoint(run, token, zonePath);
     afterRules = after?.rules ?? [];
   } catch (err) {
     if (err instanceof BotHeaderWriteError) {
