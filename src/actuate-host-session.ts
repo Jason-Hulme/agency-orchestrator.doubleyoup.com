@@ -16,6 +16,9 @@
 //     marker ("// dy-session-gate v"), and never puts an older gate over a newer one (the edge-gate-deploy rules).
 //   - The route ops never take over, and never delete, a route with the same pattern that points at another
 //     script (`foreign: true`). An absent route on delete is "already-absent".
+//   - hub#268: with the job's optional routeId (the id an earlier upsert returned), the route ops read that ONE
+//     route by id instead of listing every route of the zone (findWorkerRouteOfPattern in actuate.ts). The list
+//     is only the recovery path: no routeId, or a stale one (404).
 //
 // IDEMPOTENT: all six converge on a re-run (planning/62 §9.1).
 
@@ -31,7 +34,7 @@ import {
   hostSessionOriginHostFor,
 } from "./dispatch-params-host-session.js";
 import { workersRoutePatternFor } from "./dispatch-params.js";
-import { CF_API, type CloudflareEnvelope, cloudflareErrorMessage, cloudflareHeaders, findWorkerRoutesByPattern, resolveZoneId } from "./actuate.js";
+import { CF_API, type CloudflareEnvelope, cloudflareErrorMessage, cloudflareHeaders, findWorkerRouteOfPattern, resolveZoneId } from "./actuate.js";
 import { type HostAgentResult, callHostAgent, withoutUrl } from "./actuate-host.js";
 import {
   BINDING_KEY_FINGERPRINT,
@@ -280,18 +283,15 @@ export async function actuateHostSessionRouteUpsert(params: HostSessionRouteUpse
   if ("error" in zone) {
     return failure(zone.error);
   }
-  const existing = await findWorkerRoutesByPattern(token, zone.id, pattern);
-  if ("error" in existing) {
-    return failure(existing.error);
-  }
-  if (existing.routes.length > 1) {
-    return failure(`${existing.routes.length} Workers routes already match "${pattern}" — ambiguous, refusing to change any of them.`);
+  const lookup = await findWorkerRouteOfPattern(token, zone.id, pattern, params.routeId);
+  if ("error" in lookup) {
+    return failure(lookup.error);
   }
 
-  const existingRoute = existing.routes[0];
-  if (existingRoute) {
+  const existingRoute = lookup.route;
+  if (existingRoute !== null) {
     if (existingRoute.script === script) {
-      return { ok: true, op, pattern, script, routeId: existingRoute.id as string, status: "unchanged" };
+      return { ok: true, op, pattern, script, routeId: existingRoute.id, status: "unchanged" };
     }
     const otherScript = existingRoute.script ?? "(no script)";
     return failure(`a Workers route for "${pattern}" already points at "${otherScript}", not "${script}". It was left unchanged.`, true);
@@ -344,18 +344,15 @@ export async function actuateHostSessionRouteDelete(params: HostSessionRouteDele
   if ("error" in zone) {
     return failure(zone.error);
   }
-  const existing = await findWorkerRoutesByPattern(token, zone.id, pattern);
-  if ("error" in existing) {
-    return failure(existing.error);
+  const lookup = await findWorkerRouteOfPattern(token, zone.id, pattern, params.routeId);
+  if ("error" in lookup) {
+    return failure(lookup.error);
   }
-  if (existing.routes.length === 0) {
+  if (lookup.route === null) {
     return { ok: true, op, pattern, script, status: "already-absent" };
   }
-  if (existing.routes.length > 1) {
-    return failure(`${existing.routes.length} Workers routes match "${pattern}" — ambiguous, refusing to delete one.`);
-  }
 
-  const route = existing.routes[0];
+  const route = lookup.route;
   if (route.script !== script) {
     const otherScript = route.script ?? "(no script)";
     return failure(`the Workers route for "${pattern}" points at "${otherScript}", not "${script}", so this platform did not make it. It was left in place.`, true);
@@ -363,14 +360,14 @@ export async function actuateHostSessionRouteDelete(params: HostSessionRouteDele
 
   let response: Response;
   try {
-    response = await fetch(`${CF_API}/zones/${encodeURIComponent(zone.id)}/workers/routes/${encodeURIComponent(route.id as string)}`, {
+    response = await fetch(`${CF_API}/zones/${encodeURIComponent(zone.id)}/workers/routes/${encodeURIComponent(route.id)}`, {
       method: "DELETE",
       headers: cloudflareHeaders(token),
     });
   } catch (err) {
     return failure(`could not reach Cloudflare to delete the Workers route: ${errorMessage(err)}`);
   }
-  // A delete converges: gone between the list and the delete is still the desired state.
+  // A delete converges: gone between the lookup and the delete is still the desired state.
   if (response.status === 404) {
     return { ok: true, op, pattern, script, status: "already-absent" };
   }

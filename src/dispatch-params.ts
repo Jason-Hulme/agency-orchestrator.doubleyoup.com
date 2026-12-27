@@ -7057,6 +7057,14 @@ export function validateCloudRunProbeInvokeParams(raw: unknown): ParamsVerdict<C
 //
 // IDEMPOTENT: upsert creates an absent route and leaves a correct one alone; delete treats an absent
 // route as "already-absent".
+//
+// THE ROUTE ID (hub#268, OPTIONAL). The id an earlier workers-route-upsert returned. With it, the actuator
+// reads that ONE route by id instead of listing every route of the zone. It is a hint, never an authority:
+// the actuator refuses a route whose pattern is not `<host>/*`, never touches one on another script, and
+// falls back to the list when the id is stale (404). So a wrong id selects nothing it could not find anyway.
+
+/** A Cloudflare Workers route id: 32 lowercase hex characters. */
+const WORKERS_ROUTE_ID_RE = /^[0-9a-f]{32}$/;
 
 /** The longest edge-gate script name: one DNS label, so the script can also have a workers.dev route. */
 export const EDGE_GATE_SCRIPT_NAME_MAX_LENGTH = 63;
@@ -7099,6 +7107,8 @@ export interface WorkersRouteParams {
   project: string;
   /** The cell's Compute region. */
   region: string;
+  /** OPTIONAL (hub#268): the route id an earlier workers-route-upsert returned. Re-checked, never trusted. */
+  routeId?: string;
 }
 
 export type WorkersRouteUpsertParams = WorkersRouteParams;
@@ -7114,7 +7124,7 @@ function validateWorkersRouteParams(raw: unknown): ParamsVerdict<WorkersRoutePar
   if (!isPlainObject(raw)) {
     return { ok: false, reason: "params must be a JSON object" };
   }
-  const { zone, host, project, region } = raw;
+  const { zone, host, project, region, routeId } = raw;
 
   if (typeof zone !== "string" || zone.length > DNS_NAME_MAX_LENGTH || !DNS_ZONE_RE.test(zone)) {
     return { ok: false, reason: "zone must be a lowercase DNS zone name (e.g. example.com)" };
@@ -7139,7 +7149,13 @@ function validateWorkersRouteParams(raw: unknown): ParamsVerdict<WorkersRoutePar
   }
 
   // A FRESH object of only the known keys — never the caller's object.
-  return { ok: true, params: { zone, host, project, region } };
+  if (routeId === undefined) {
+    return { ok: true, params: { zone, host, project, region } };
+  }
+  if (typeof routeId !== "string" || !WORKERS_ROUTE_ID_RE.test(routeId)) {
+    return { ok: false, reason: "routeId must be a Workers route id (32 lowercase hex characters)" };
+  }
+  return { ok: true, params: { zone, host, project, region, routeId } };
 }
 
 export function validateWorkersRouteUpsertParams(raw: unknown): ParamsVerdict<WorkersRouteUpsertParams> {
