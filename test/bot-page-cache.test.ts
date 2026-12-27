@@ -9,7 +9,8 @@
 //   - bot-header-rule-upsert through the real POST /actuate route against a stateful ruleset API mock:
 //     missing/existing entrypoints, foreign rules untouched, idempotence, drift and order repair,
 //     rollback, duplicates, permission and plan failures, a refused field, partial writes and retry;
-//   - bot-cache-control through POST /actuate: forwarding, validation and failure propagation.
+//   - bot-cache-control through POST /actuate: routing to the site's own cell agent (two cells, a moved site),
+//     forwarding, validation, failure propagation and the failure log.
 
 import { describe, it, expect, vi, afterEach, beforeAll } from "vitest";
 import type { Env } from "../src/env.js";
@@ -365,11 +366,38 @@ beforeAll(async () => {
 afterEach(() => {
   vi.restoreAllMocks();
   vi.useRealTimers();
+  heldLeases.clear();
+  leaseCalls.length = 0;
 });
 
+// An in-memory NonceStore: every nonce is fresh, and the leases behave like the Durable Object's
+// (acquireLease is "busy" while another holder has the key). One map for all instances: the tests use one zone.
+const heldLeases = new Map<string, string>();
+const leaseCalls: Array<{ kind: "acquire" | "release"; instance: string; leaseKey: string }> = [];
+
+function leaseStoreFor(instance: string) {
+  return {
+    consume: async () => "fresh" as const,
+    acquireLease: async (leaseKey: string, holder: string): Promise<"acquired" | "busy"> => {
+      leaseCalls.push({ kind: "acquire", instance, leaseKey });
+      if (heldLeases.has(leaseKey)) {
+        return "busy";
+      }
+      heldLeases.set(leaseKey, holder);
+      return "acquired";
+    },
+    releaseLease: async (leaseKey: string, holder: string): Promise<void> => {
+      leaseCalls.push({ kind: "release", instance, leaseKey });
+      if (heldLeases.get(leaseKey) === holder) {
+        heldLeases.delete(leaseKey);
+      }
+    },
+  };
+}
+
 const freshNonceStore = {
-  idFromName: () => ({}),
-  get: () => ({ consume: async () => "fresh" as const }),
+  idFromName: (name: string) => ({ name }),
+  get: (id: { name: string }) => leaseStoreFor(id.name),
 } as unknown as Env["NONCE_STORE"];
 
 function agencyEnv(overrides: Partial<Env> = {}): Env {
@@ -436,6 +464,10 @@ interface RulesetApiOptions {
   denyWrite?: number;
   /** A Cloudflare 400 for a write whose rule has this description. */
   refuseDescription?: string;
+  /** The zone lookup waits for this promise (holds a run inside its lease). */
+  holdZoneLookup?: Promise<void>;
+  /** An append of a rule with this description stores two copies (a writer outside the Worker's lease). */
+  duplicateOnAppend?: string;
 }
 
 interface Call {
@@ -460,6 +492,7 @@ function mockRulesetApi(options: RulesetApiOptions): { calls: Call[]; state: () 
 
     if (parsed.pathname === "/client/v4/zones" && method === "GET") {
       expect(parsed.searchParams.get("name")).toBe("example.com");
+      if (options.holdZoneLookup !== undefined) await options.holdZoneLookup;
       return jsonReply({ success: true, result: [{ id: "zone-1", name: "example.com", plan: { legacy_id: options.plan ?? "pro" } }] });
     }
     if (parsed.pathname === entrypointPath && method === "GET") {
@@ -484,6 +517,10 @@ function mockRulesetApi(options: RulesetApiOptions): { calls: Call[]; state: () 
     if (parsed.pathname === "/client/v4/zones/zone-1/rulesets/rs-late/rules" && method === "POST") {
       nextId += 1;
       stored = [...(stored ?? []), { ...(body as unknown as StoredRule), id: `new-${nextId}` }];
+      if (options.duplicateOnAppend !== undefined && body?.description === options.duplicateOnAppend) {
+        nextId += 1;
+        stored = [...stored, { ...(body as unknown as StoredRule), id: `other-writer-${nextId}` }];
+      }
       return jsonReply({ success: true, result: { id: "rs-late", rules: stored } });
     }
     const patch = /^\/client\/v4\/zones\/zone-1\/rulesets\/rs-late\/rules\/([^/]+)$/.exec(parsed.pathname);
@@ -680,6 +717,47 @@ describe("bot-header-rule-upsert through POST /actuate", () => {
     expect(writesOf(retryApi.calls)).toHaveLength(1);
   });
 
+  it("overlapping upserts for one zone: the second is refused as busy with no write, so no duplicate is created; a later run converges", async () => {
+    let releaseZoneLookup = (): void => {};
+    const holdZoneLookup = new Promise<void>((resolve) => {
+      releaseZoneLookup = resolve;
+    });
+    const api = mockRulesetApi({ rules: [FOREIGN_RULE], holdZoneLookup });
+    const firstRun = actuate("bot-header-rule-upsert", params);
+    // Let the first run take the lease and park on the zone lookup.
+    for (let tick = 0; tick < 50 && leaseCalls.length === 0; tick += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
+    expect(leaseCalls[0]).toEqual({ kind: "acquire", instance: "bot-header-lease:example.com", leaseKey: "example.com" });
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const second = await resultOf(await actuate("bot-header-rule-upsert", params));
+    expect(second).toMatchObject({ ok: false, op: "bot-header-rule-upsert", zone: "example.com", rules: [] });
+    expect(String(second.detail)).toContain("busy");
+    expect(warn.mock.calls.some((call) => String(call[0]).includes("bot-header-rule-upsert example.com: busy"))).toBe(true);
+
+    releaseZoneLookup();
+    const first = await resultOf(await firstRun);
+    expect(first.ok).toBe(true);
+    const descriptions = (api.state() ?? []).map((rule) => rule.description);
+    expect(descriptions).toEqual([FOREIGN_RULE.description, BOT_HEADER_STRIP_RULE_DESCRIPTION, BOT_HEADER_MARK_RULE_DESCRIPTION]);
+    expect(heldLeases.size).toBe(0);
+
+    const third = await resultOf(await actuate("bot-header-rule-upsert", params));
+    expect(third.ok).toBe(true);
+    expect((third.rules as Array<{ action: string }>).map((rule) => rule.action)).toEqual(["unchanged", "unchanged"]);
+  });
+
+  it("a duplicate that appears during the run (a writer outside the lease) is reported after the write, not as success", async () => {
+    mockRulesetApi({ rules: [FOREIGN_RULE], duplicateOnAppend: BOT_HEADER_MARK_RULE_DESCRIPTION });
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    const result = await resultOf(await actuate("bot-header-rule-upsert", params));
+    expect(result).toMatchObject({ ok: false, zone: "example.com" });
+    expect(String(result.detail)).toContain("after the write");
+    expect(String(result.detail)).toContain(BOT_HEADER_MARK_RULE_DESCRIPTION);
+    expect((result.rules as unknown[]).length).toBe(2);
+    expect(heldLeases.size).toBe(0);
+  });
+
   it("refuses an expression, a phase, a header or a ruleset smuggled into the params, with no API call", async () => {
     const fetchSpy = vi.spyOn(globalThis, "fetch");
     for (const extra of [
@@ -745,7 +823,7 @@ describe("bot-cache-control through POST /actuate", () => {
       }
       return onAnswer(call);
     });
-    const on = await resultOf(await actuate("bot-cache-control", { slug: "acme", action: "on", ttlSeconds: 86400 }));
+    const on = await resultOf(await actuate("bot-cache-control", { agentUrl: AGENT_URL, slug: "acme", action: "on", ttlSeconds: 86400 }));
     expect(on).toEqual({
       ok: true,
       op: "bot-cache-control",
@@ -756,9 +834,9 @@ describe("bot-cache-control through POST /actuate", () => {
       generation: "1767000000-0a1b2c3d",
       changed: true,
     });
-    const off = await resultOf(await actuate("bot-cache-control", { slug: "acme", action: "off" }));
+    const off = await resultOf(await actuate("bot-cache-control", { agentUrl: AGENT_URL, slug: "acme", action: "off" }));
     expect(off).toMatchObject({ ok: true, state: "off", ttlSeconds: null, generation: null, changed: false });
-    const purge = await resultOf(await actuate("bot-cache-control", { slug: "acme", action: "purge" }));
+    const purge = await resultOf(await actuate("bot-cache-control", { agentUrl: AGENT_URL, slug: "acme", action: "purge" }));
     expect(purge).toMatchObject({ ok: true, action: "purge", state: "on" });
 
     expect(calls).toHaveLength(3);
@@ -770,6 +848,7 @@ describe("bot-cache-control through POST /actuate", () => {
       expect(call.hasSignal).toBe(true);
     }
     expect(calls[0]?.body).toEqual({ slug: "acme", action: "on", ttlSeconds: 86400 });
+    // The agent URL is the routing selector only: it never reaches the agent.
     expect(calls[1]?.body).toEqual({ slug: "acme", action: "off" });
     expect(JSON.stringify([on, off, purge])).not.toContain(AGENT_TOKEN);
   });
@@ -786,7 +865,7 @@ describe("bot-cache-control through POST /actuate", () => {
     ];
     for (const [status, body, reason] of cases) {
       mockAgent(() => jsonReply(body, status));
-      const result = await resultOf(await actuate("bot-cache-control", { slug: "acme", action: "purge" }));
+      const result = await resultOf(await actuate("bot-cache-control", { agentUrl: AGENT_URL, slug: "acme", action: "purge" }));
       expect(result, reason).toMatchObject({ ok: false, op: "bot-cache-control", reason, agentStatus: status });
       vi.restoreAllMocks();
     }
@@ -794,68 +873,111 @@ describe("bot-cache-control through POST /actuate", () => {
 
   it("an agent without the endpoint, a rejected token, a redirect or an unreachable agent each fail by name", async () => {
     mockAgent(() => new Response("Not Found", { status: 404 }));
-    expect(await resultOf(await actuate("bot-cache-control", { slug: "acme", action: "on" }))).toMatchObject({ ok: false, reason: "endpoint-missing" });
+    expect(await resultOf(await actuate("bot-cache-control", { agentUrl: AGENT_URL, slug: "acme", action: "on" }))).toMatchObject({ ok: false, reason: "endpoint-missing" });
     vi.restoreAllMocks();
 
     mockAgent(() => jsonReply({ error: "unauthorized" }, 401));
-    expect(await resultOf(await actuate("bot-cache-control", { slug: "acme", action: "on" }))).toMatchObject({ ok: false, reason: "agent-auth" });
+    expect(await resultOf(await actuate("bot-cache-control", { agentUrl: AGENT_URL, slug: "acme", action: "on" }))).toMatchObject({ ok: false, reason: "agent-auth" });
     vi.restoreAllMocks();
 
     mockAgent(() => new Response(null, { status: 302, headers: { location: "https://elsewhere.example/" } }));
-    expect(await resultOf(await actuate("bot-cache-control", { slug: "acme", action: "on" }))).toMatchObject({ ok: false, reason: "agent-redirect" });
+    expect(await resultOf(await actuate("bot-cache-control", { agentUrl: AGENT_URL, slug: "acme", action: "on" }))).toMatchObject({ ok: false, reason: "agent-redirect" });
     vi.restoreAllMocks();
 
     mockAgent(() => {
       throw new TypeError("network down");
     });
-    expect(await resultOf(await actuate("bot-cache-control", { slug: "acme", action: "on" }))).toMatchObject({ ok: false, reason: "agent-unreachable" });
+    expect(await resultOf(await actuate("bot-cache-control", { agentUrl: AGENT_URL, slug: "acme", action: "on" }))).toMatchObject({ ok: false, reason: "agent-unreachable" });
     vi.restoreAllMocks();
 
     mockAgent(() => {
       throw new DOMException("timed out", "TimeoutError");
     });
-    expect(await resultOf(await actuate("bot-cache-control", { slug: "acme", action: "on" }))).toMatchObject({ ok: false, reason: "agent-timeout" });
+    expect(await resultOf(await actuate("bot-cache-control", { agentUrl: AGENT_URL, slug: "acme", action: "on" }))).toMatchObject({ ok: false, reason: "agent-timeout" });
   });
 
   it("a 200 that does not match the request, or an oversized reply, is never a success", async () => {
     mockAgent(() => jsonReply({ ok: true, slug: "other", action: "on", state: "on", ttlSeconds: 86400, generation: "1767000000-0a1b2c3d", changed: true }));
-    expect(await resultOf(await actuate("bot-cache-control", { slug: "acme", action: "on" }))).toMatchObject({ ok: false, reason: "result-unknown" });
+    expect(await resultOf(await actuate("bot-cache-control", { agentUrl: AGENT_URL, slug: "acme", action: "on" }))).toMatchObject({ ok: false, reason: "result-unknown" });
     vi.restoreAllMocks();
 
     mockAgent((call) => jsonReply({ ok: true, slug: call.body.slug, action: "on", state: "on", ttlSeconds: 3600, generation: "1767000000-0a1b2c3d", changed: true }));
-    expect(await resultOf(await actuate("bot-cache-control", { slug: "acme", action: "on", ttlSeconds: 86400 }))).toMatchObject({ ok: false, reason: "result-unknown" });
+    expect(await resultOf(await actuate("bot-cache-control", { agentUrl: AGENT_URL, slug: "acme", action: "on", ttlSeconds: 86400 }))).toMatchObject({ ok: false, reason: "result-unknown" });
     vi.restoreAllMocks();
 
     mockAgent(() => jsonReply({ ok: true, slug: "acme", action: "off", state: "on", ttlSeconds: 86400, generation: "1767000000-0a1b2c3d", changed: true }));
-    expect(await resultOf(await actuate("bot-cache-control", { slug: "acme", action: "off" }))).toMatchObject({ ok: false, reason: "result-unknown" });
+    expect(await resultOf(await actuate("bot-cache-control", { agentUrl: AGENT_URL, slug: "acme", action: "off" }))).toMatchObject({ ok: false, reason: "result-unknown" });
     vi.restoreAllMocks();
 
     mockAgent(() => new Response("x".repeat(70 * 1024), { status: 200 }));
-    expect(await resultOf(await actuate("bot-cache-control", { slug: "acme", action: "on" }))).toMatchObject({ ok: false, reason: "agent-error" });
+    expect(await resultOf(await actuate("bot-cache-control", { agentUrl: AGENT_URL, slug: "acme", action: "on" }))).toMatchObject({ ok: false, reason: "agent-error" });
   });
 
-  it("sends nothing when the agency's cell-agent pair is not configured", async () => {
+  it("sends nothing when this Worker holds no bearer for the job's agent host", async () => {
     const fetchSpy = vi.spyOn(globalThis, "fetch");
-    const result = await resultOf(await actuate("bot-cache-control", { slug: "acme", action: "on" }, agencyEnv({ CELL_AGENT_TOKEN: undefined })));
-    expect(result).toMatchObject({ ok: false, reason: "not-configured" });
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const unpaired = await resultOf(await actuate("bot-cache-control", { agentUrl: AGENT_URL, slug: "acme", action: "on" }, agencyEnv({ CELL_AGENT_TOKEN: undefined })));
+    expect(unpaired).toMatchObject({ ok: false, reason: "not-configured" });
+    const unknownHost = await resultOf(await actuate("bot-cache-control", { agentUrl: "https://cell-other.evil.example", slug: "acme", action: "purge" }));
+    expect(unknownHost).toMatchObject({ ok: false, reason: "not-configured" });
+    expect(String(unknownHost.detail)).toContain("cell-other.evil.example");
     expect(fetchSpy).not.toHaveBeenCalled();
+    const lines = warn.mock.calls.map((call) => String(call[0])).filter((line) => line.startsWith("bot-cache-control"));
+    expect(lines).toHaveLength(2);
+  });
+
+  it("two cells: each job reaches the site's own cell agent with that cell's bearer, also after the site moved", async () => {
+    const CELL_B_URL = "https://cell-b-web.agency.example";
+    const CELL_B_TOKEN = "cell-b-web-agent-bearer-0123456789abcdef";
+    const env = agencyEnv({
+      SOFTWARE_INVENTORY_CREDENTIALS: JSON.stringify({ agents: { "cell-b-web.agency.example": CELL_B_TOKEN } }),
+    });
+    const calls = mockAgent((call) => onAnswer(call));
+    // The site lives on cell A; then it moves to cell B and app's registry names B's agent.
+    const onCellA = await resultOf(await actuate("bot-cache-control", { agentUrl: AGENT_URL, slug: "moved-site", action: "purge" }, env));
+    const onCellB = await resultOf(await actuate("bot-cache-control", { agentUrl: CELL_B_URL, slug: "moved-site", action: "purge" }, env));
+    expect(onCellA.ok).toBe(true);
+    expect(onCellB.ok).toBe(true);
+    expect(calls.map((call) => [call.url, call.auth])).toEqual([
+      [`${AGENT_URL}/nginx-bot-cache`, `Bearer ${AGENT_TOKEN}`],
+      [`${CELL_B_URL}/nginx-bot-cache`, `Bearer ${CELL_B_TOKEN}`],
+    ]);
+  });
+
+  it("every failure writes one token-free log line (unreachable agent on a purge)", async () => {
+    mockAgent(() => {
+      throw new TypeError("network down");
+    });
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const result = await resultOf(await actuate("bot-cache-control", { agentUrl: AGENT_URL, slug: "acme", action: "purge" }));
+    expect(result).toMatchObject({ ok: false, reason: "agent-unreachable" });
+    const lines = warn.mock.calls.map((call) => call.map(String).join(" ")).filter((line) => line.startsWith("bot-cache-control"));
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toContain("bot-cache-control purge acme via cell-web.agency.example: agent-unreachable");
+    expect(lines[0]).not.toContain(AGENT_TOKEN);
   });
 
   it("refuses a URL, a command, a bad slug, a bad action or a TTL out of bounds, with no call", async () => {
     const fetchSpy = vi.spyOn(globalThis, "fetch");
     const refused: unknown[] = [
-      { slug: "acme", action: "on", url: "https://evil.example/" },
-      { slug: "acme", action: "on", agentUrl: AGENT_URL },
-      { slug: "acme", action: "on", command: "rm -rf /" },
-      { slug: "../etc", action: "on" },
-      { slug: "Acme", action: "on" },
-      { slug: "a".repeat(51), action: "on" },
-      { slug: "acme", action: "flush" },
-      { slug: "acme", action: "purge", ttlSeconds: 3600 },
-      { slug: "acme", action: "on", ttlSeconds: 59 },
-      { slug: "acme", action: "on", ttlSeconds: 604801 },
-      { slug: "acme", action: "on", ttlSeconds: 3600.5 },
-      { slug: "acme", action: "on", ttlSeconds: "3600" },
+      { agentUrl: AGENT_URL, slug: "acme", action: "on", url: "https://evil.example/" },
+      { slug: "acme", action: "on" },
+      { agentUrl: `${AGENT_URL}/exec`, slug: "acme", action: "on" },
+      { agentUrl: `${AGENT_URL}:8443`, slug: "acme", action: "on" },
+      { agentUrl: `${AGENT_URL}/`, slug: "acme", action: "on" },
+      { agentUrl: "http://cell-web.agency.example", slug: "acme", action: "on" },
+      { agentUrl: "https://10.0.0.5", slug: "acme", action: "on" },
+      { agentUrl: AGENT_URL, agentToken: "x".repeat(64), slug: "acme", action: "on" },
+      { agentUrl: AGENT_URL, slug: "acme", action: "on", command: "rm -rf /" },
+      { agentUrl: AGENT_URL, slug: "../etc", action: "on" },
+      { agentUrl: AGENT_URL, slug: "Acme", action: "on" },
+      { agentUrl: AGENT_URL, slug: "a".repeat(51), action: "on" },
+      { agentUrl: AGENT_URL, slug: "acme", action: "flush" },
+      { agentUrl: AGENT_URL, slug: "acme", action: "purge", ttlSeconds: 3600 },
+      { agentUrl: AGENT_URL, slug: "acme", action: "on", ttlSeconds: 59 },
+      { agentUrl: AGENT_URL, slug: "acme", action: "on", ttlSeconds: 604801 },
+      { agentUrl: AGENT_URL, slug: "acme", action: "on", ttlSeconds: 3600.5 },
+      { agentUrl: AGENT_URL, slug: "acme", action: "on", ttlSeconds: "3600" },
     ];
     for (const params of refused) {
       expect(validateBotCacheControlParams(params).ok, JSON.stringify(params)).toBe(false);
@@ -863,9 +985,9 @@ describe("bot-cache-control through POST /actuate", () => {
       expect(response.status).toBe(400);
     }
     expect(fetchSpy).not.toHaveBeenCalled();
-    expect(validateBotCacheControlParams({ slug: "acme-2", action: "on", ttlSeconds: 604800 })).toEqual({
+    expect(validateBotCacheControlParams({ agentUrl: AGENT_URL, slug: "acme-2", action: "on", ttlSeconds: 604800 })).toEqual({
       ok: true,
-      params: { slug: "acme-2", action: "on", ttlSeconds: 604800 },
+      params: { agentUrl: AGENT_URL, slug: "acme-2", action: "on", ttlSeconds: 604800 },
     });
   });
 });

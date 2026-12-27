@@ -6,12 +6,29 @@
 //   bot-cache-control      {slug, action, ttlSeconds?}   on, off or purge ONE site's node-local bot cache through
 //                                                        the agency's web-node cell-agent POST /nginx-bot-cache.
 //
-// Both use only the agency's own credentials: CF_DNS_API_TOKEN (needs Zone → Transform Rules: Edit) and
-// CELL_AGENT_URL + CELL_AGENT_TOKEN. The platform sends no URL, expression, header or command.
+// Both use only the agency's own credentials: CF_DNS_API_TOKEN (needs Zone → Transform Rules: Edit) and the
+// web-node cell-agent bearers this Worker already holds. The platform sends no expression, header, path,
+// command or token.
+//
+// WHICH CELL (bot-cache-control). The signed job names the site's web-node agent (`agentUrl`), which app reads
+// from its cell registry for that site, so an agency with cells A and B reaches the cell that serves the
+// site, also after a move. The Worker sends only to a host it holds a bearer for (resolveBotCacheAgent):
+// CELL_AGENT_URL's host with CELL_AGENT_TOKEN, or an `agents` entry of SOFTWARE_INVENTORY_CREDENTIALS (the
+// same per-cell web-agent bearer). Any other host is refused before a request, and the bearer of one host is
+// never sent to another.
+//
+// ONE WRITER PER ZONE (bot-header-rule-upsert). Two signed jobs for one zone could both read a phase without
+// our rules and both append them, leaving duplicates that every later run refuses. So the run takes a
+// per-zone lease in the NonceStore Durable Object (one instance per zone, like waf-edge-sync), refuses with
+// "busy" and writes nothing while another run holds it, and re-reads the phase after its writes to prove no
+// duplicate exists.
 //
 // IDEMPOTENT. The rule upsert finds each rule by its stable description and writes only on drift, so a
 // re-signed retry converges, also after a partial write. The cell-agent's on/off/purge are idempotent (a
 // purge writes a new generation each time, which only costs cache hits).
+//
+// LOGS. Every ok:false writes one console.warn line with the op, the zone or slug + agent host, the reason
+// and the locally written detail. No token or upstream body is in it.
 //
 // Each actuator runs only after index.ts::handleActuate verified the signature, spent the nonce and
 // validated the params. Each returns ok:false + detail for a failure and never throws. No detail repeats a
@@ -33,12 +50,14 @@ import {
   BOT_HEADER_PHASE,
   BotHeaderWriteError,
   applyBotHeaderRules,
+  botHeaderDuplicateRefusal,
   buildBotHeaderRules,
   type BotHeaderRuleOutcome,
+  type BotHeaderRuleSet,
   type BotHeaderWrite,
   type ListedBotPhaseRule,
 } from "./edge-bot-header-rule.js";
-import { errorMessage, stripTrailingSlash } from "./util.js";
+import { errorMessage } from "./util.js";
 
 // ── bot-header-rule-upsert ──────────────────────────────────────────────────────────────────────
 
@@ -71,8 +90,13 @@ const RULE_REFUSED_HINT =
   "or a plan/entitlement limit, the zone cannot carry the bot marker on its current plan; leave the bot cache off for its sites.";
 
 function botHeaderFailure(zone: string, detail: string, rules: BotHeaderRuleOutcome[] = []): BotHeaderRuleUpsertResult {
+  console.warn(`bot-header-rule-upsert ${zone}: ${detail}`);
   return { ok: false, op: "bot-header-rule-upsert", zone, detail, rules };
 }
+
+// A run makes at most 3 reads and 3 writes with no retry loop; 2 minutes covers slow Cloudflare answers. A run
+// that dies without releasing the lease frees the zone after this time.
+export const BOT_HEADER_LEASE_TTL_MS = 2 * 60 * 1000;
 
 interface PhaseRuleset {
   id?: string;
@@ -143,6 +167,36 @@ export async function actuateBotHeaderRuleUpsert(params: BotHeaderRuleUpsertPara
     return botHeaderFailure(zoneName, "CF_DNS_API_TOKEN is not configured on this Worker.");
   }
 
+  // One instance per zone: runs for different zones never wait on each other, and there is no global lock.
+  const leaseStore = env.NONCE_STORE.get(env.NONCE_STORE.idFromName(`bot-header-lease:${zoneName}`));
+  const leaseHolder = crypto.randomUUID();
+  const lease = await leaseStore.acquireLease(zoneName, leaseHolder, BOT_HEADER_LEASE_TTL_MS);
+  if (lease === "busy") {
+    return botHeaderFailure(
+      zoneName,
+      `busy: another bot-header-rule-upsert run holds zone ${zoneName}'s lease — nothing was written. ` +
+        `Re-run when it ends (the lease expires after ${BOT_HEADER_LEASE_TTL_MS / 1000} s at most).`,
+    );
+  }
+  try {
+    return await upsertBotHeaderRulesHoldingLease(built.rules, zoneName, token);
+  } finally {
+    // A failed release must not lose the run's result (the writes have happened): log it, and let the lease
+    // expire on its own. This catch exists for that reason only.
+    try {
+      await leaseStore.releaseLease(zoneName, leaseHolder);
+    } catch (err) {
+      console.error(`bot-header-rule-upsert: could not release the lease of zone ${zoneName}; it expires on its own. ${errorMessage(err)}`);
+    }
+  }
+}
+
+/** The upsert itself. Runs only while this run holds the zone's lease. */
+async function upsertBotHeaderRulesHoldingLease(
+  rules: BotHeaderRuleSet,
+  zoneName: string,
+  token: string,
+): Promise<BotHeaderRuleUpsertResult> {
   // Fail closed unless the agency's own token can see EXACTLY this zone. The plan rides along.
   const zone = await resolveZoneId(token, zoneName);
   if ("error" in zone) {
@@ -204,7 +258,7 @@ export async function actuateBotHeaderRuleUpsert(params: BotHeaderRuleUpsertPara
 
   let outcome;
   try {
-    outcome = await applyBotHeaderRules(built.rules, {
+    outcome = await applyBotHeaderRules(rules, {
       readPlan: async () => zone.planLegacyId,
       listPhaseRules: async () => {
         ruleset = await readBotPhaseEntrypoint(token, zonePath);
@@ -217,21 +271,40 @@ export async function actuateBotHeaderRuleUpsert(params: BotHeaderRuleUpsertPara
     });
   } catch (err) {
     if (err instanceof BotHeaderWriteError) {
-      console.warn(`bot-header-rule-upsert ${zoneName}: ${err.message}`);
       return botHeaderFailure(zoneName, err.message, [...err.completed]);
     }
     throw err;
   }
 
   if (outcome.kind === "refused") {
-    console.warn(`bot-header-rule-upsert ${zoneName}: refused before any write: ${outcome.reason}`);
     return botHeaderFailure(zoneName, `refused before any write: ${outcome.reason}`);
+  }
+
+  // Prove the result: a writer outside this Worker's lease (a hand edit, an older Worker) could still have
+  // added a copy of one of our rules. A duplicate is reported now, while the run that made it is known.
+  let afterRules: ListedBotPhaseRule[] = [];
+  try {
+    const after = await readBotPhaseEntrypoint(token, zonePath);
+    afterRules = after?.rules ?? [];
+  } catch (err) {
+    if (err instanceof BotHeaderWriteError) {
+      return botHeaderFailure(zoneName, `the rules were written, but the check read after the write failed: ${err.message}`, outcome.rules);
+    }
+    throw err;
+  }
+  const duplicateAfter = botHeaderDuplicateRefusal(afterRules);
+  if (duplicateAfter !== null) {
+    return botHeaderFailure(
+      zoneName,
+      `after the write, ${duplicateAfter} Delete the extra copy in the zone's request-header Transform Rules, then re-run.`,
+      outcome.rules,
+    );
   }
   return {
     ok: true,
     op: "bot-header-rule-upsert",
     zone: zoneName,
-    enabled: params.enabled,
+    enabled: rules.mark.enabled,
     plan: outcome.plan,
     rules: outcome.rules,
   };
@@ -287,6 +360,13 @@ function botCacheFailure(
   detail: string,
   agentStatus?: number,
 ): BotCacheControlResult {
+  // The one failure log of this op (the edge-case fallback: a clear error plus a log line). Only locally
+  // written text and the agent host: no token, and the agent's text is already capped in the detail.
+  let statusText = "";
+  if (agentStatus !== undefined) {
+    statusText = ` (HTTP ${agentStatus})`;
+  }
+  console.warn(`bot-cache-control ${params.action} ${params.slug} via ${botCacheAgentHost(params.agentUrl)}: ${reason}${statusText}: ${detail}`);
   const result: BotCacheControlResult = { ok: false, op: "bot-cache-control", slug: params.slug, action: params.action, reason, detail };
   if (agentStatus !== undefined) {
     result.agentStatus = agentStatus;
@@ -349,15 +429,79 @@ function agentErrorText(reply: Record<string, unknown> | null): string {
   return parts.join("; ").slice(0, BOT_CACHE_DETAIL_MAX_CHARS);
 }
 
+/** The lowercase host of an agent URL the validator accepted (https://<host>, nothing else). */
+function botCacheAgentHost(agentUrl: string): string {
+  return new URL(agentUrl).host;
+}
+
+// The bearer grammar of SOFTWARE_INVENTORY_CREDENTIALS (actuate-software-inventory.ts): a value outside it
+// counts as missing.
+const BOT_CACHE_AGENT_BEARER_RE = /^[A-Za-z0-9._~+/=-]{16,512}$/;
+
+/** The host of CELL_AGENT_URL, or null when it is unset or not a URL. */
+function configuredCellAgentHost(env: Env): string | null {
+  const configured = env.CELL_AGENT_URL;
+  if (!configured || !URL.canParse(configured)) {
+    return null;
+  }
+  return new URL(configured).host.toLowerCase();
+}
+
+/** The bearer `agents[host]` of SOFTWARE_INVENTORY_CREDENTIALS, or null (unset, not JSON, no entry, bad grammar). */
+function inventoryAgentBearer(env: Env, host: string): string | null {
+  const raw = env.SOFTWARE_INVENTORY_CREDENTIALS;
+  if (typeof raw !== "string" || raw.trim() === "") {
+    return null;
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    return null;
+  }
+  const agents = (parsed as Record<string, unknown>).agents;
+  if (typeof agents !== "object" || agents === null || Array.isArray(agents)) {
+    return null;
+  }
+  const bearer = (agents as Record<string, unknown>)[host];
+  if (typeof bearer !== "string" || !BOT_CACHE_AGENT_BEARER_RE.test(bearer)) {
+    return null;
+  }
+  return bearer;
+}
+
 /**
- * Relay one bot-cache action to the agency's web-node cell-agent. The bearer goes only to CELL_AGENT_URL;
- * a redirect is refused, never followed. The reply is read through a byte cap and a timeout.
+ * The bearer for the job's agent host, or null when this Worker holds none for it. Only the agency's own
+ * configured web agents qualify: CELL_AGENT_URL's host (with CELL_AGENT_TOKEN), or an `agents` entry of
+ * SOFTWARE_INVENTORY_CREDENTIALS (each cell's web-agent bearer, agency-orchestrator#182). A bearer is only
+ * ever paired with its own host.
+ */
+export function resolveBotCacheAgentBearer(agentUrl: string, env: Env): string | null {
+  const host = botCacheAgentHost(agentUrl);
+  if (configuredCellAgentHost(env) === host && env.CELL_AGENT_TOKEN) {
+    return env.CELL_AGENT_TOKEN;
+  }
+  return inventoryAgentBearer(env, host);
+}
+
+/**
+ * Relay one bot-cache action to the site's own web-node cell-agent, named by the signed job's `agentUrl`
+ * (the cell registry's record for the site). The bearer goes only to that host; a redirect is refused, never
+ * followed. The reply is read through a byte cap and a timeout.
  */
 export async function actuateBotCacheControl(params: BotCacheControlParams, env: Env): Promise<BotCacheControlResult> {
-  const cellAgentUrl = env.CELL_AGENT_URL;
-  const cellAgentToken = env.CELL_AGENT_TOKEN;
-  if (!cellAgentUrl || !cellAgentToken) {
-    return botCacheFailure(params, "not-configured", "CELL_AGENT_URL / CELL_AGENT_TOKEN are not configured on this Worker; nothing was sent.");
+  const agentHost = botCacheAgentHost(params.agentUrl);
+  const agentBearer = resolveBotCacheAgentBearer(params.agentUrl, env);
+  if (agentBearer === null) {
+    return botCacheFailure(
+      params,
+      "not-configured",
+      `this Worker holds no bearer for the agent host ${agentHost} (neither CELL_AGENT_URL + CELL_AGENT_TOKEN nor an ` +
+        "agents entry of SOFTWARE_INVENTORY_CREDENTIALS); nothing was sent.",
+    );
   }
 
   const requestBody: Record<string, unknown> = { slug: params.slug, action: params.action };
@@ -368,10 +512,10 @@ export async function actuateBotCacheControl(params: BotCacheControlParams, env:
   const signal = AbortSignal.timeout(BOT_CACHE_AGENT_TIMEOUT_MS);
   let response: Response;
   try {
-    response = await fetch(stripTrailingSlash(cellAgentUrl) + "/nginx-bot-cache", {
+    response = await fetch(`https://${agentHost}/nginx-bot-cache`, {
       method: "POST",
       headers: {
-        authorization: `Bearer ${cellAgentToken}`,
+        authorization: `Bearer ${agentBearer}`,
         "content-type": "application/json",
         accept: "application/json",
       },
@@ -399,7 +543,7 @@ export async function actuateBotCacheControl(params: BotCacheControlParams, env:
   }
   if (response.status === 401 || response.status === 403) {
     await response.body?.cancel().catch(() => {});
-    return botCacheFailure(params, "agent-auth", "the cell-agent rejected CELL_AGENT_TOKEN (bearer auth failed).", response.status);
+    return botCacheFailure(params, "agent-auth", `the cell-agent ${agentHost} rejected this Worker's bearer for that host (bearer auth failed).`, response.status);
   }
 
   const read = await readBodyCapped(response, BOT_CACHE_AGENT_REPLY_MAX_BYTES);

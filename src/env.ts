@@ -221,6 +221,8 @@ export interface Env {
   // agency-orchestrator#182: each value is a token the node already has (its CELL_AGENT_TOKEN, or the data
   // node's DY_METRICS_TOKEN), which the orchestrator derives per cell; the Worker derives nothing here.
   // Unset => the op answers ok:false (not-configured) and sends nothing. Set only as a Worker secret.
+  // hub#284: bot-cache-control also reads the `agents` entries, to reach the web agent of the site's own cell
+  // when it is not CELL_AGENT_URL's host (actuate-bot-cache.ts resolveBotCacheAgentBearer).
   SOFTWARE_INVENTORY_CREDENTIALS?: string;
   /** hub#43 L7: the Cloudflare account id R2_PROVISION_API_TOKEN must belong to. When set, the media ops refuse any other account. */
   R2_EXPECTED_ACCOUNT_ID?: string;

@@ -51,7 +51,7 @@ Worker never persists them anywhere else and we never hold them. See
 | `DY_SIGNING_PUBLIC_KEY` | secret | your account's ed25519 public key (SPKI PEM) from onboarding. `/actuate` checks each job with it. Unset, `/actuate` refuses every job |
 | `DY_SETUP_SECRET` | secret | agency-orchestrator#79: a secret you choose, at least 32 characters (for example `openssl rand -hex 32`). `POST /validate`, `GET /whoami` and `POST /complete` answer only a request with `Authorization: Bearer <DY_SETUP_SECRET>` or a signed control-plane job (header `X-DY-Dispatch-Proof`: base64 of the `{job, signature}` that `/actuate` takes; its nonce is spent). Any other request gets 401 before the Worker calls out. Type the value on the setup page (`GET /`) to use **Check my setup**. Unset, only a signed job is accepted. Proven requests to the three routes share a limit of 30 a minute per Worker (429 above it) |
 | `CELL_AGENT_URL` / `CELL_AGENT_TOKEN` | secrets | your **web-node** cell-agent base URL and bearer token. The `wp-cli`, `db-export` and `db-import` ops post to its `/exec` endpoint. The pair serves one cell only. `provision-ssh-keys` does not use it: see [SSH keys](#ssh-keys-provision-ssh-keys) |
-| `SOFTWARE_INVENTORY_CREDENTIALS` | secret (optional) | app#236: the bearers of the read-only `software-inventory-get` op, one JSON value: `{ "agents": { "<agent host>": "<bearer>" }, "relayTargets": { "<relay agent host>": { "<private IPv4>": "<target bearer>" } } }`. Each cell's web agent has its own entry, and a private node (the data node) has its own bearer under its own cell's relay only. A host or target with no entry is refused before any request; the op never uses `CELL_AGENT_URL` / `CELL_AGENT_TOKEN`. See [Software inventory](#software-inventory-software-inventory-get) |
+| `SOFTWARE_INVENTORY_CREDENTIALS` | secret (optional) | app#236: the bearers of the read-only `software-inventory-get` op, one JSON value: `{ "agents": { "<agent host>": "<bearer>" }, "relayTargets": { "<relay agent host>": { "<private IPv4>": "<target bearer>" } } }`. Each cell's web agent has its own entry, and a private node (the data node) has its own bearer under its own cell's relay only. A host or target with no entry is refused before any request; the op never uses `CELL_AGENT_URL` / `CELL_AGENT_TOKEN`. See [Software inventory](#software-inventory-software-inventory-get). `bot-cache-control` (hub#284) also reads the `agents` entries, to reach the web agent of a cell other than `CELL_AGENT_URL`'s |
 | `CELL_FILE_AGENT_URL` / `CELL_FILE_AGENT_TOKEN` | secrets (optional) | a fallback file-node agent for `r2-site-key-install`. A current job names its own agent, and the job's pair wins, so most agencies do not set them. Set both or neither |
 | `R2_EXPECTED_ACCOUNT_ID` | var (optional) | the Cloudflare account id that `R2_PROVISION_API_TOKEN` must belong to. When set, the `r2-media-*` and `r2-site-key-*` ops refuse any other account, and the media store ops (`media-*`, `/media/*`) use it as the account without a `GET /accounts` call and verify the token under it |
 | `MEDIA_SITE_SECRET` | secret | hub#222: at least 32 characters (for example `openssl rand -hex 32`). The root of every site's media credential for `POST /media/*`, see [Media soft delete](#media-soft-delete). Changing it invalidates every site's credential until `media-site-credential-install` runs again |
@@ -502,13 +502,24 @@ category; an unknown key is refused.
   Cloudflare refuses (for example an unsupported field) each answer `ok:false` with the reason and the
   rules already written (`rules`). A re-run converges.
 
-**`bot-cache-control` `{slug, action, ttlSeconds?}`.** Forwards `on`, `off` or `purge` for one site to
-your web-node cell-agent's `POST /nginx-bot-cache` with `CELL_AGENT_URL` + `CELL_AGENT_TOKEN`. `slug` is
+**`bot-cache-control` `{agentUrl, slug, action, ttlSeconds?}`.** Forwards `on`, `off` or `purge` for one
+site to the `POST /nginx-bot-cache` of the site's own web-node cell-agent. `agentUrl` is the web agent of
+the cell that serves the site, as the platform's cell registry records it (exactly `https://<host>`, no
+path or port), so an agency with more than one cell reaches the right one, also after a site moves. The
+Worker sends only to a host it holds a bearer for: the host of `CELL_AGENT_URL` (with `CELL_AGENT_TOKEN`),
+or an `agents` entry of `SOFTWARE_INVENTORY_CREDENTIALS` (each cell's web-agent bearer, see
+[Where the credentials come from](#where-the-credentials-come-from)). Any other host is `not-configured`,
+and nothing is sent. For a second cell, add its web agent to `SOFTWARE_INVENTORY_CREDENTIALS`. `slug` is
 1-50 of `[a-z0-9-]`; `ttlSeconds` (60-604800, default 86400 on the node) only with `on`. The job carries no
-URL, node or command. The answer is read with a 60 s timeout and a 64 KiB cap. The agent's named refusals
-(`not-hosted-here`, `edge-cache-off`, `maps-outdated`, `disk-low`, `nginx-config-refused`, ...) come back in
-`reason`; a 200 that does not match the request is `result-unknown`, never a success. Same single-cell
-limit as the other `CELL_AGENT_URL` ops.
+token, path or command. The answer is read with a 60 s timeout and a 64 KiB cap. The agent's named
+refusals (`not-hosted-here`, `edge-cache-off`, `maps-outdated`, `disk-low`, `nginx-config-refused`, ...)
+come back in `reason`; a 200 that does not match the request is `result-unknown`, never a success. Every
+failure also writes one Worker log line (op, action, slug, agent host, reason; no token).
+
+**Concurrency.** `bot-header-rule-upsert` holds a per-zone lease in the existing `NONCE_STORE` Durable
+Object (one instance per zone). A second run for the same zone while the first runs answers `ok:false`
+with `busy` and writes nothing; re-run it. After its writes, a run reads the phase again and reports a
+duplicate of our rules as `ok:false` instead of success.
 
 ### Token scope (operators)
 

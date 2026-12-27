@@ -625,9 +625,11 @@ export function validateBotHeaderRuleUpsertParams(raw: unknown): ParamsVerdict<B
 
 // ── bot-cache-control (hub#284, agency-orchestrator#16) ─────────────────────────────
 // Switch ONE site's node-local bot page cache on or off, or purge it, through the agency's own web-node
-// cell-agent POST /nginx-bot-cache (infra#109). The job carries a slug, an action and, only with "on", an
-// optional TTL. NEVER a URL, a node, a command or a token: the Worker sends to its own CELL_AGENT_URL with
-// its own CELL_AGENT_TOKEN. The grammar and bounds are the cell-agent's own (agent.php /nginx-bot-cache).
+// cell-agent POST /nginx-bot-cache (infra#109). The job carries a slug, an action, only with "on" an optional
+// TTL, and `agentUrl`: the registry-recorded web-node agent of the site's OWN cell (app reads it from its cell
+// registry for the site, so a site on cell B never goes to cell A's agent). NEVER a path, a command or a token:
+// the Worker appends the fixed path and sends only to an agent host it holds a bearer for
+// (actuate-bot-cache.ts resolveBotCacheAgent). The grammar and bounds are the cell-agent's own.
 
 /** The cell-agent's slug grammar for /nginx-bot-cache. */
 export const BOT_CACHE_SLUG_RE = /^[a-z0-9-]{1,50}$/;
@@ -637,13 +639,18 @@ export type BotCacheAction = (typeof BOT_CACHE_ACTIONS)[number];
 export const BOT_CACHE_TTL_MIN_SECONDS = 60;
 export const BOT_CACHE_TTL_MAX_SECONDS = 604800;
 
-const BOT_CACHE_CONTROL_KEYS: readonly string[] = ["slug", "action", "ttlSeconds"];
+// https://<lowercase DNS host>: no port, path, query, fragment or user part.
+const BOT_CACHE_AGENT_URL_RE = /^https:\/\/(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
+
+const BOT_CACHE_CONTROL_KEYS: readonly string[] = ["slug", "action", "ttlSeconds", "agentUrl"];
 
 export interface BotCacheControlParams {
   slug: string;
   action: BotCacheAction;
   /** Only with action "on". Absent => the cell-agent's default TTL. */
   ttlSeconds?: number;
+  /** The site's own web-node cell-agent from the cell registry, exactly https://<lowercase host>. */
+  agentUrl: string;
 }
 
 export function validateBotCacheControlParams(raw: unknown): ParamsVerdict<BotCacheControlParams> {
@@ -655,14 +662,20 @@ export function validateBotCacheControlParams(raw: unknown): ParamsVerdict<BotCa
       return { ok: false, reason: `unknown param "${key}" — bot-cache-control takes only ${BOT_CACHE_CONTROL_KEYS.join(", ")}` };
     }
   }
-  const { slug, action, ttlSeconds } = raw;
+  const { slug, action, ttlSeconds, agentUrl } = raw;
   if (typeof slug !== "string" || !BOT_CACHE_SLUG_RE.test(slug)) {
     return { ok: false, reason: "slug must be 1-50 lowercase letters, digits and hyphens" };
   }
   if (typeof action !== "string" || !(BOT_CACHE_ACTIONS as readonly string[]).includes(action)) {
     return { ok: false, reason: `action must be one of ${BOT_CACHE_ACTIONS.join(", ")}` };
   }
-  const params: BotCacheControlParams = { slug, action: action as BotCacheAction };
+  if (typeof agentUrl !== "string" || !BOT_CACHE_AGENT_URL_RE.test(agentUrl)) {
+    return {
+      ok: false,
+      reason: "agentUrl must be the site's web-node cell-agent, exactly https://<lowercase DNS host> (no path, port, query or trailing slash)",
+    };
+  }
+  const params: BotCacheControlParams = { slug, action: action as BotCacheAction, agentUrl };
   if (ttlSeconds === undefined) {
     return { ok: true, params };
   }
