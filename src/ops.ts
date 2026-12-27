@@ -130,6 +130,13 @@
 // with another dy-spec; `cloudrun-pwt-delete` treats an absent service as "already-absent".
 // `software-inventory-get` (app#236 Zero Wire, actuate-software-inventory.ts) is a read: one fixed GET of a
 // node's inventory report, directly or through its cell's relay.
+// The two hub#284 bot page cache ops (actuate-bot-cache.ts) are idempotent. `bot-header-rule-upsert` finds its
+// two Transform Rules by their exact descriptions and writes only on drift or order drift, so a re-run converges,
+// also after a partial write, under a per-zone lease so two runs cannot both append. A run ends inside its lease
+// (a run deadline), and a write with no definite answer is reported as "UNKNOWN:" and keeps the lease until it
+// expires: the caller re-runs after the lease time. `bot-cache-control` relays on/off/purge to the cell-agent, whose three actions
+// converge: on and off answer changed:false when already in place, and a repeated purge only starts another
+// cache generation.
 
 import type { Env } from "./env.js";
 import { actuateZoneCacheStats, type ZoneCacheStatsResult } from "./actuate-zone-cache-stats.js";
@@ -161,6 +168,12 @@ import {
   type AgentCliRemoveParams,
 } from "./dispatch-params-agent-cli.js";
 import { actuateAgentCliEventKeyInstall, actuateAgentCliRemove, type AgentCliOpResult } from "./actuate-agent-cli.js";
+import {
+  actuateBotCacheControl,
+  actuateBotHeaderRuleUpsert,
+  type BotCacheControlResult,
+  type BotHeaderRuleUpsertResult,
+} from "./actuate-bot-cache.js";
 import { validateSoftwareInventoryGetParams, type SoftwareInventoryGetParams } from "./dispatch-params-software-inventory.js";
 import { actuateSoftwareInventoryGet, type SoftwareInventoryGetResult } from "./actuate-software-inventory.js";
 import type { DispatchOp } from "./dispatch-verify.js";
@@ -196,6 +209,8 @@ import {
   type CachePurgeParams,
   type CacheRuleUpsertParams,
   type TrackingParamRuleUpsertParams,
+  type BotHeaderRuleUpsertParams,
+  type BotCacheControlParams,
   type WafRuleUpsertParams,
   type WafEdgeSyncParams,
   type CfTunnelCreateParams,
@@ -240,6 +255,8 @@ import {
   validateCachePurgeParams,
   validateCacheRuleUpsertParams,
   validateTrackingParamRuleUpsertParams,
+  validateBotHeaderRuleUpsertParams,
+  validateBotCacheControlParams,
   validateWafRuleUpsertParams,
   validateWafEdgeSyncParams,
   validateCfTunnelCreateParams,
@@ -485,7 +502,7 @@ export interface ActuateContext {
 /** A fully-typed op definition: validate/actuate agree on the params type P. */
 interface OpDefinition<P> {
   validateParams(raw: unknown): ParamsVerdict<P>;
-  actuate(params: P, env: Env, context?: ActuateContext): Promise<ActuateResult | HostOpResult | HostSessionOpResult | ZoneCacheStatsResult | CfGraphqlReadResult | IpLockOpResult | AgentCliOpResult | SoftwareInventoryGetResult>;
+  actuate(params: P, env: Env, context?: ActuateContext): Promise<ActuateResult | HostOpResult | HostSessionOpResult | ZoneCacheStatsResult | CfGraphqlReadResult | IpLockOpResult | AgentCliOpResult | SoftwareInventoryGetResult | BotHeaderRuleUpsertResult | BotCacheControlResult>;
 }
 
 /**
@@ -495,7 +512,7 @@ interface OpDefinition<P> {
  */
 export interface RegisteredOp {
   validateParams(raw: unknown): ParamsVerdict<unknown>;
-  actuate(params: unknown, env: Env, context?: ActuateContext): Promise<ActuateResult | HostOpResult | HostSessionOpResult | ZoneCacheStatsResult | CfGraphqlReadResult | IpLockOpResult | AgentCliOpResult | SoftwareInventoryGetResult>;
+  actuate(params: unknown, env: Env, context?: ActuateContext): Promise<ActuateResult | HostOpResult | HostSessionOpResult | ZoneCacheStatsResult | CfGraphqlReadResult | IpLockOpResult | AgentCliOpResult | SoftwareInventoryGetResult | BotHeaderRuleUpsertResult | BotCacheControlResult>;
 }
 
 function defineOp<P>(definition: OpDefinition<P>): RegisteredOp {
@@ -539,6 +556,14 @@ export const DISPATCH_OP_REGISTRY: Record<DispatchOp, RegisteredOp> = {
   "tracking-param-rule-upsert": defineOp<TrackingParamRuleUpsertParams>({
     validateParams: validateTrackingParamRuleUpsertParams,
     actuate: (params, env) => actuateTrackingParamRuleUpsert(params, env),
+  }),
+  "bot-header-rule-upsert": defineOp<BotHeaderRuleUpsertParams>({
+    validateParams: validateBotHeaderRuleUpsertParams,
+    actuate: (params, env) => actuateBotHeaderRuleUpsert(params, env),
+  }),
+  "bot-cache-control": defineOp<BotCacheControlParams>({
+    validateParams: validateBotCacheControlParams,
+    actuate: (params, env) => actuateBotCacheControl(params, env),
   }),
   "waf-rule-upsert": defineOp<WafRuleUpsertParams>({
     validateParams: validateWafRuleUpsertParams,

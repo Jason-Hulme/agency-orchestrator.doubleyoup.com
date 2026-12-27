@@ -475,12 +475,13 @@ describe("validateCfDns", () => {
           u === "https://api.cloudflare.com/client/v4/zones/z1/rulesets/phases/http_request_firewall_custom/entrypoint",
         respond: () => jsonResponse({ success: false, errors: [{ code: 10003 }] }, 404),
       },
-      // agency-orchestrator#140: READ-ONLY probes of the two Transform Rules phase entrypoints the
-      // tracking-parameter rules live in. 404 = no rules yet, which still proves read access.
+      // agency-orchestrator#140 + #16: READ-ONLY probes of the three Transform Rules phase entrypoints the
+      // tracking-parameter and bot-marker rules live in. 404 = no rules yet, which still proves read access.
       {
         match: (u) =>
           u === "https://api.cloudflare.com/client/v4/zones/z1/rulesets/phases/http_request_transform/entrypoint" ||
-          u === "https://api.cloudflare.com/client/v4/zones/z1/rulesets/phases/http_response_headers_transform/entrypoint",
+          u === "https://api.cloudflare.com/client/v4/zones/z1/rulesets/phases/http_response_headers_transform/entrypoint" ||
+          u === "https://api.cloudflare.com/client/v4/zones/z1/rulesets/phases/http_request_late_transform/entrypoint",
         respond: () => jsonResponse({ success: false, errors: [{ code: 10003 }] }, 404),
       },
       // planning/49 Phase 3: READ-ONLY probes of the session edge gate's Workers scopes.
@@ -546,11 +547,11 @@ describe("validateCfDns", () => {
     });
 
     // Strictly read-only: the zone read, the two tunnel-scope probes, the Cache Rules probe, the WAF
-    // probe, the two Transform Rules probes, the Workers probes (the account read again, scripts,
+    // probe, the three Transform Rules probes, the Workers probes (the account read again, scripts,
     // routes) and the branded-media probes (the account read again, KV namespaces), all GETs with the
     // bearer, plus the Analytics probe (zone discovery GET, one GraphQL query POST, which reads and
     // never writes).
-    expect(fetchMock.mock.calls.length).toBe(14);
+    expect(fetchMock.mock.calls.length).toBe(15);
     for (const call of fetchMock.mock.calls) {
       const [url, init] = call as unknown as [string, RequestInit | undefined];
       let expectedMethod = "GET";

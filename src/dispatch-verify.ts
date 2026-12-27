@@ -50,6 +50,11 @@ export const DISPATCH_OPS = [
   "cache-rule-upsert",
   // hub#747 — the three tracking-parameter Transform Rules of an agency zone (edge-cache-rule.ts).
   "tracking-param-rule-upsert",
+  // hub#284 (agency-orchestrator#16) — the bot page cache: the two x-dy-bot request-header Transform Rules of an
+  // agency zone (edge-bot-header-rule.ts), and on/off/purge of one site's node-local bot cache through the
+  // agency's own web-node cell-agent. Neither job carries an expression, a URL or a command.
+  "bot-header-rule-upsert",
+  "bot-cache-control",
   "waf-rule-upsert",
   // hub#44 phase 2 — ONE op owns every platform rule in an agency zone's firewall-custom phase: the six
   // baseline rules and the packed ban chunk rules. The job carries hosts, IPs and User-Agents, never rule text.

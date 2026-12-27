@@ -582,6 +582,118 @@ export function validateTrackingParamRuleUpsertParams(raw: unknown): ParamsVerdi
   return { ok: true, params: { hostSuffix, excludedHosts: cleanExcludedHosts, enabled, onlyIfPresent } };
 }
 
+// ── bot-header-rule-upsert (hub#284, agency-orchestrator#16) ───────────────────────
+// Upsert the TWO bot page cache marker rules of an agency zone (edge-bot-header-rule.ts): a request-header
+// Transform Rule that strips every client-supplied x-dy-bot, and one that sets x-dy-bot: 1 for eligible
+// verified bots (Google and Bing excluded). Actuated with the agency's own CF_DNS_API_TOKEN, which needs
+// Zone → Transform Rules: Edit.
+//
+// NARROW AUTHORITY (Direction-B, fail-closed): the job carries a host suffix and an on/off switch, NEVER an
+// expression, a phase, a header name or value, a category list or a ruleset body. Unknown keys are refused,
+// not dropped: a smuggled expression is a caller bug or an attack, and dropping it would hide which.
+
+const BOT_HEADER_RULE_UPSERT_KEYS: readonly string[] = ["hostSuffix", "enabled"];
+
+export interface BotHeaderRuleUpsertParams {
+  /** "-production." + the agency zone, e.g. "-production.example.com". */
+  hostSuffix: string;
+  /** false = rollback: the mark rule is switched off, the strip rule stays on. */
+  enabled: boolean;
+}
+
+export function validateBotHeaderRuleUpsertParams(raw: unknown): ParamsVerdict<BotHeaderRuleUpsertParams> {
+  if (!isPlainObject(raw)) {
+    return { ok: false, reason: "params must be a JSON object" };
+  }
+  for (const key of Object.keys(raw)) {
+    if (!BOT_HEADER_RULE_UPSERT_KEYS.includes(key)) {
+      return {
+        ok: false,
+        reason: `unknown param "${key}" — bot-header-rule-upsert takes only ${BOT_HEADER_RULE_UPSERT_KEYS.join(", ")}`,
+      };
+    }
+  }
+  const { hostSuffix, enabled } = raw;
+  if (typeof hostSuffix !== "string" || edgeCacheZoneFromHostSuffix(hostSuffix) === null) {
+    return { ok: false, reason: 'hostSuffix must be "-production." followed by a lowercase DNS zone name (e.g. -production.example.com)' };
+  }
+  if (typeof enabled !== "boolean") {
+    return { ok: false, reason: "enabled must be true or false" };
+  }
+  return { ok: true, params: { hostSuffix, enabled } };
+}
+
+// ── bot-cache-control (hub#284, agency-orchestrator#16) ─────────────────────────────
+// Switch ONE site's node-local bot page cache on or off, or purge it, through the agency's own web-node
+// cell-agent POST /nginx-bot-cache (infra#109). The job carries a slug, an action, only with "on" an optional
+// TTL, and `agentUrl`: the registry-recorded web-node agent of the site's OWN cell (app reads it from its cell
+// registry for the site, so a site on cell B never goes to cell A's agent). NEVER a path, a command or a token:
+// the Worker appends the fixed path and sends only to an agent host it holds a bearer for
+// (actuate-bot-cache.ts resolveBotCacheAgent). The grammar and bounds are the cell-agent's own.
+
+/** The cell-agent's slug grammar for /nginx-bot-cache. */
+export const BOT_CACHE_SLUG_RE = /^[a-z0-9-]{1,50}$/;
+export const BOT_CACHE_ACTIONS = ["on", "off", "purge"] as const;
+export type BotCacheAction = (typeof BOT_CACHE_ACTIONS)[number];
+/** The bot TTL bounds of the cell-agent (60 s .. 7 days). Absent => the agent's default, 86400 s. */
+export const BOT_CACHE_TTL_MIN_SECONDS = 60;
+export const BOT_CACHE_TTL_MAX_SECONDS = 604800;
+
+// https://<lowercase DNS host>: no port, path, query, fragment or user part.
+const BOT_CACHE_AGENT_URL_RE = /^https:\/\/(?=.{1,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/;
+
+const BOT_CACHE_CONTROL_KEYS: readonly string[] = ["slug", "action", "ttlSeconds", "agentUrl"];
+
+export interface BotCacheControlParams {
+  slug: string;
+  action: BotCacheAction;
+  /** Only with action "on". Absent => the cell-agent's default TTL. */
+  ttlSeconds?: number;
+  /** The site's own web-node cell-agent from the cell registry, exactly https://<lowercase host>. */
+  agentUrl: string;
+}
+
+export function validateBotCacheControlParams(raw: unknown): ParamsVerdict<BotCacheControlParams> {
+  if (!isPlainObject(raw)) {
+    return { ok: false, reason: "params must be a JSON object" };
+  }
+  for (const key of Object.keys(raw)) {
+    if (!BOT_CACHE_CONTROL_KEYS.includes(key)) {
+      return { ok: false, reason: `unknown param "${key}" — bot-cache-control takes only ${BOT_CACHE_CONTROL_KEYS.join(", ")}` };
+    }
+  }
+  const { slug, action, ttlSeconds, agentUrl } = raw;
+  if (typeof slug !== "string" || !BOT_CACHE_SLUG_RE.test(slug)) {
+    return { ok: false, reason: "slug must be 1-50 lowercase letters, digits and hyphens" };
+  }
+  if (typeof action !== "string" || !(BOT_CACHE_ACTIONS as readonly string[]).includes(action)) {
+    return { ok: false, reason: `action must be one of ${BOT_CACHE_ACTIONS.join(", ")}` };
+  }
+  if (typeof agentUrl !== "string" || !BOT_CACHE_AGENT_URL_RE.test(agentUrl)) {
+    return {
+      ok: false,
+      reason: "agentUrl must be the site's web-node cell-agent, exactly https://<lowercase DNS host> (no path, port, query or trailing slash)",
+    };
+  }
+  const params: BotCacheControlParams = { slug, action: action as BotCacheAction, agentUrl };
+  if (ttlSeconds === undefined) {
+    return { ok: true, params };
+  }
+  if (action !== "on") {
+    return { ok: false, reason: "ttlSeconds applies only to action on" };
+  }
+  if (
+    typeof ttlSeconds !== "number" ||
+    !Number.isInteger(ttlSeconds) ||
+    ttlSeconds < BOT_CACHE_TTL_MIN_SECONDS ||
+    ttlSeconds > BOT_CACHE_TTL_MAX_SECONDS
+  ) {
+    return { ok: false, reason: `ttlSeconds must be an integer from ${BOT_CACHE_TTL_MIN_SECONDS} to ${BOT_CACHE_TTL_MAX_SECONDS}` };
+  }
+  params.ttlSeconds = ttlSeconds;
+  return { ok: true, params };
+}
+
 // ── waf-rule-upsert ──────────────────────────────────────────────────────────────────
 // Upsert the edge-defense baseline in an agency zone: five WAF custom rules (block RU/CN/KP, block
 // the WordPress admin/login surface from outside the allow-list, managed-challenge the rest of the
