@@ -11344,7 +11344,11 @@ export async function actuateCloudRunProbeInvoke(params: CloudRunProbeInvokePara
 // Cloud Run managed-by label).
 //   0. PIN `project` to GCP_SERVICE_ACCOUNT_KEY's project_id (no network call)
 //   1. GET  /zones?name=<zone>                    -> exactly one zone id (resolveZoneId)
-//   2. GET  /zones/:zid/workers/routes            -> the routes with this EXACT pattern
+//   2. with the job's optional routeId (hub#268): GET /zones/:zid/workers/routes/:id -> that ONE route, refused
+//      when its pattern is not this EXACT pattern. Without a routeId, or on a 404 (a stale id):
+//      GET  /zones/:zid/workers/routes            -> the routes with this EXACT pattern (findWorkerRouteOfPattern)
+//      The read by id costs one request whatever the zone holds; the list costs O(routes in the zone), so it is
+//      only the recovery path. The upsert returns the routeId for the caller to pass back.
 //   3. upsert: none -> POST {pattern, script}; one on the gate -> unchanged; one elsewhere -> refused
 //      delete: none -> already-absent; one on the gate -> DELETE; one elsewhere -> refused
 // Two or more routes with one pattern is ambiguous and refused (Cloudflare should not allow it).
@@ -11385,6 +11389,85 @@ export async function findWorkerRoutesByPattern(
   return { routes };
 }
 
+/** ONE route read by its id: the route, null when Cloudflare has no route with that id (404), or the reason the read failed. */
+async function readWorkerRouteById(
+  token: string,
+  zoneId: string,
+  routeId: string,
+): Promise<{ route: CloudflareWorkerRoute | null } | { error: string }> {
+  // A read: retried on a network error, 5xx and 429 (hub#686).
+  const url = `${CF_API}/zones/${encodeURIComponent(zoneId)}/workers/routes/${encodeURIComponent(routeId)}`;
+  const outcome = await fetchCloudflareWithRetry(url, {
+    headers: { authorization: `Bearer ${token}`, accept: "application/json" },
+  });
+  if (outcome.kind === "network-error") {
+    return { error: `could not reach Cloudflare to read Workers route ${routeId}: ${errorMessage(outcome.error)}${attemptsNote(outcome)}` };
+  }
+  const response = outcome.response;
+  if (response.status === 404) {
+    await response.text().catch(() => "");
+    return { route: null };
+  }
+  const body = (await response.json().catch(() => null)) as CloudflareEnvelope | null;
+  if (response.status === 401 || response.status === 403) {
+    return { error: WORKERS_ROUTE_UNAUTHORIZED_HINT };
+  }
+  const route = body?.success ? (body.result as CloudflareWorkerRoute | null | undefined) : undefined;
+  if (!response.ok || !route || typeof route !== "object") {
+    return { error: `Workers route read failed with HTTP ${response.status}${cloudflareErrorMessage(body)}${attemptsNote(outcome)}.` };
+  }
+  return { route: { ...route, id: routeId } };
+}
+
+/** The outcome of findWorkerRouteOfPattern. */
+export type WorkerRouteLookup = { route: CloudflareWorkerRoute & { id: string } } | { route: null } | { error: string };
+
+/**
+ * hub#268: the ONE route of `pattern` in the zone, null when the zone has none, or the reason the lookup failed.
+ *
+ * Steady path: the job carries the routeId an earlier upsert returned, so the lookup is ONE read by id,
+ * whatever the zone holds. The id is a hint, never an authority: a live route with ANOTHER pattern is refused,
+ * so an id can not point an op at another host's route. The caller still checks the script.
+ * A 404 (a stale id) falls through to the list, so a replacement route made under a new id is still found and a
+ * stale id never turns into a false "already-absent".
+ *
+ * Recovery path (no routeId, or a stale one): one list of this agency zone's routes, filtered to the exact pattern.
+ * Two or more routes with one pattern is ambiguous and refused (Cloudflare should not allow it).
+ */
+export async function findWorkerRouteOfPattern(
+  token: string,
+  zoneId: string,
+  pattern: string,
+  jobRouteId: string | undefined,
+): Promise<WorkerRouteLookup> {
+  if (jobRouteId !== undefined) {
+    const byId = await readWorkerRouteById(token, zoneId, jobRouteId);
+    if ("error" in byId) {
+      return byId;
+    }
+    if (byId.route !== null) {
+      if (byId.route.pattern !== pattern) {
+        const otherPattern = byId.route.pattern ?? "(none)";
+        return { error: `Workers route ${jobRouteId} has the pattern "${otherPattern}", not "${pattern}" — refusing to act on it.` };
+      }
+      return { route: { ...byId.route, id: jobRouteId } };
+    }
+  }
+
+  const listed = await findWorkerRoutesByPattern(token, zoneId, pattern);
+  if ("error" in listed) {
+    return listed;
+  }
+  if (listed.routes.length === 0) {
+    return { route: null };
+  }
+  if (listed.routes.length > 1) {
+    return { error: `${listed.routes.length} Workers routes match "${pattern}" — ambiguous, refusing to change any of them.` };
+  }
+  const onlyRoute = listed.routes[0];
+  return { route: { ...onlyRoute, id: onlyRoute.id as string } };
+}
+
 export async function actuateWorkersRouteUpsert(params: WorkersRouteUpsertParams, env: Env): Promise<WorkersRouteUpsertResult> {
   const pattern = workersRoutePatternFor(params.host);
   const script = edgeGateScriptNameFor(params.project, params.region);
@@ -11402,18 +11485,15 @@ export async function actuateWorkersRouteUpsert(params: WorkersRouteUpsertParams
   if ("error" in zone) {
     return failure(zone.error);
   }
-  const existing = await findWorkerRoutesByPattern(token, zone.id, pattern);
-  if ("error" in existing) {
-    return failure(existing.error);
-  }
-  if (existing.routes.length > 1) {
-    return failure(`${existing.routes.length} Workers routes already match "${pattern}" — ambiguous, refusing to change any of them.`);
+  const lookup = await findWorkerRouteOfPattern(token, zone.id, pattern, params.routeId);
+  if ("error" in lookup) {
+    return failure(lookup.error);
   }
 
-  const existingRoute = existing.routes[0];
-  if (existingRoute) {
+  const existingRoute = lookup.route;
+  if (existingRoute !== null) {
     if (existingRoute.script === script) {
-      return { ok: true, op: "workers-route-upsert", pattern, script, routeId: existingRoute.id as string, status: "unchanged" };
+      return { ok: true, op: "workers-route-upsert", pattern, script, routeId: existingRoute.id, status: "unchanged" };
     }
     const otherScript = existingRoute.script ?? "(no script)";
     return {
@@ -11465,18 +11545,15 @@ export async function actuateWorkersRouteDelete(params: WorkersRouteDeleteParams
   if ("error" in zone) {
     return failure(zone.error);
   }
-  const existing = await findWorkerRoutesByPattern(token, zone.id, pattern);
-  if ("error" in existing) {
-    return failure(existing.error);
+  const lookup = await findWorkerRouteOfPattern(token, zone.id, pattern, params.routeId);
+  if ("error" in lookup) {
+    return failure(lookup.error);
   }
-  if (existing.routes.length === 0) {
+  if (lookup.route === null) {
     return { ok: true, op: "workers-route-delete", pattern, script, status: "already-absent" };
   }
-  if (existing.routes.length > 1) {
-    return failure(`${existing.routes.length} Workers routes match "${pattern}" — ambiguous, refusing to delete one.`);
-  }
 
-  const route = existing.routes[0];
+  const route = lookup.route;
   if (route.script !== script) {
     const otherScript = route.script ?? "(no script)";
     return {
@@ -11491,14 +11568,14 @@ export async function actuateWorkersRouteDelete(params: WorkersRouteDeleteParams
 
   let response: Response;
   try {
-    response = await fetch(`${CF_API}/zones/${encodeURIComponent(zone.id)}/workers/routes/${encodeURIComponent(route.id as string)}`, {
+    response = await fetch(`${CF_API}/zones/${encodeURIComponent(zone.id)}/workers/routes/${encodeURIComponent(route.id)}`, {
       method: "DELETE",
       headers: cloudflareHeaders(token),
     });
   } catch (err) {
     return failure(`could not reach Cloudflare to delete the Workers route: ${errorMessage(err)}`);
   }
-  // A delete CONVERGES: gone between the list and the delete is still the desired state.
+  // A delete CONVERGES: gone between the lookup and the delete is still the desired state.
   if (response.status === 404) {
     return { ok: true, op: "workers-route-delete", pattern, script, status: "already-absent" };
   }

@@ -624,7 +624,7 @@ const CLOUD_RUN_PROBE_REF_PARAMS = { project: "dy-agency-proof", region: "austra
 // including, the next section rule after it). What must not drift is the ACCEPTED PARAMS SHAPES:
 // test/twin-parity.test.ts runs both blocks over the same inputs and asserts the same verdicts.
 const TWIN_BLOCK_START_MARKER = "// ── planning/49: the agency-side ephemeral-compute ops";
-const TWIN_BLOCK_SHA256 = "04e3c8a76840cf954ecbcb89abffee257ddac213ebd8bcb138766321981c2ff2";
+const TWIN_BLOCK_SHA256 = "65a148820797fb600fd9e2dc8865f7ac3dd5bfae01ed8ca852c2f970bf646472";
 
 function planning49Job(op: DispatchJob["op"], params: unknown, nonce: string): DispatchJob {
   return sampleJob({ op, params: JSON.stringify(params), nonce });
@@ -4773,6 +4773,17 @@ describe("per-op params validation (Worker side — twin of the app's rules)", (
       expectRefused(validate({ ...params, region: "australia-southeast2-a" }), /^region must be a Compute Engine region name/);
     }
     expect(workersRoutePatternFor("term-docs-892769.example.com")).toBe("term-docs-892769.example.com/*");
+  });
+
+  it("workers-route-upsert/-delete (hub#268): an OPTIONAL routeId of 32 lowercase hex is kept; any other routeId is refused", () => {
+    const params = { zone: "example.com", host: "term-docs-892769.example.com", project: "example-project-123456", region: "australia-southeast2" };
+    const routeId = "0123456789abcdef0123456789abcdef";
+    for (const validate of [validateWorkersRouteUpsertParams, validateWorkersRouteDeleteParams]) {
+      expect(validate({ ...params, routeId })).toEqual({ ok: true, params: { ...params, routeId } });
+      for (const badRouteId of ["", "r-1", routeId.toUpperCase(), `${routeId}0`, routeId.slice(1), 42, null]) {
+        expectRefused(validate({ ...params, routeId: badRouteId }), /^routeId must be a Workers route id/);
+      }
+    }
   });
 
   it("workers-route ops (planning/49 Phase 3): the script is DERIVED per cell, dy-gate-<project>-<region>, capped at 63 characters", () => {
@@ -11081,10 +11092,23 @@ describe("POST /actuate route", () => {
       if (url.pathname === "/client/v4/zones/zone-example/workers/routes" && method === "GET") {
         return jsonResponse({ success: true, result: existingRoutes });
       }
+      const byIdPrefix = "/client/v4/zones/zone-example/workers/routes/";
+      if (url.pathname.startsWith(byIdPrefix) && method === "GET") {
+        const routeId = url.pathname.slice(byIdPrefix.length);
+        const found = existingRoutes.find((route) => route.id === routeId);
+        if (found === undefined) {
+          return jsonResponse({ success: false, errors: [{ code: 10020, message: "route not found" }] }, 404);
+        }
+        return jsonResponse({ success: true, result: found });
+      }
       return jsonResponse(writeReply.body, writeReply.status ?? 200);
     });
     return calls;
   }
+
+  const ROUTE_LIST_URL = "https://api.cloudflare.com/client/v4/zones/zone-example/workers/routes";
+  const KNOWN_ROUTE_ID = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+  const STALE_ROUTE_ID = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
   async function actuateRoute(
     op: "workers-route-upsert" | "workers-route-delete",
@@ -11176,6 +11200,86 @@ describe("POST /actuate route", () => {
       const foreignCalls = mockWorkersRoutesApi([{ id: "r-2", pattern: ROUTE_PATTERN, script: otherScript }], { status: 500, body: {} });
       expect(await actuateRoute("workers-route-delete", "f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7f7")).toMatchObject({ ok: false, foreign: true, script: ROUTE_SCRIPT });
       expect(foreignCalls.filter((call) => call.method === "DELETE")).toHaveLength(0);
+      vi.restoreAllMocks();
+    }
+  });
+
+  it("workers-route ops (hub#268): with a routeId, ONE read by id and no list of the zone's routes", async () => {
+    vi.setSystemTime(new Date(FREEZE_MS));
+    const ourRoute = { id: KNOWN_ROUTE_ID, pattern: ROUTE_PATTERN, script: ROUTE_SCRIPT };
+    const upsertCalls = mockWorkersRoutesApi([ourRoute], { status: 500, body: {} });
+    expect(await actuateRoute("workers-route-upsert", "f9a1f9a1f9a1f9a1f9a1f9a1f9a1f9a1", { ...ROUTE_PARAMS, routeId: KNOWN_ROUTE_ID })).toEqual({
+      ok: true,
+      op: "workers-route-upsert",
+      pattern: ROUTE_PATTERN,
+      script: ROUTE_SCRIPT,
+      routeId: KNOWN_ROUTE_ID,
+      status: "unchanged",
+    });
+    expect(upsertCalls.map((call) => call.url)).toContain(`${ROUTE_LIST_URL}/${KNOWN_ROUTE_ID}`);
+    expect(upsertCalls.filter((call) => call.url === ROUTE_LIST_URL)).toHaveLength(0);
+    expect(upsertCalls.filter((call) => call.method !== "GET")).toHaveLength(0);
+    vi.restoreAllMocks();
+
+    const deleteCalls = mockWorkersRoutesApi([ourRoute], { body: { success: true, result: { id: KNOWN_ROUTE_ID } } });
+    expect(await actuateRoute("workers-route-delete", "f9a2f9a2f9a2f9a2f9a2f9a2f9a2f9a2", { ...ROUTE_PARAMS, routeId: KNOWN_ROUTE_ID })).toMatchObject({
+      ok: true,
+      status: "deleted",
+    });
+    expect(deleteCalls.filter((call) => call.url === ROUTE_LIST_URL)).toHaveLength(0);
+    expect(deleteCalls.find((call) => call.method === "DELETE")?.url).toBe(`${ROUTE_LIST_URL}/${KNOWN_ROUTE_ID}`);
+  });
+
+  it("workers-route ops (hub#268): a stale routeId (404) falls back to the list, so a replacement route is still found", async () => {
+    vi.setSystemTime(new Date(FREEZE_MS));
+    const replacement = { id: "r-replacement", pattern: ROUTE_PATTERN, script: ROUTE_SCRIPT };
+    const upsertCalls = mockWorkersRoutesApi([replacement], { status: 500, body: {} });
+    expect(await actuateRoute("workers-route-upsert", "f9b1f9b1f9b1f9b1f9b1f9b1f9b1f9b1", { ...ROUTE_PARAMS, routeId: STALE_ROUTE_ID })).toMatchObject({
+      ok: true,
+      routeId: "r-replacement",
+      status: "unchanged",
+    });
+    expect(upsertCalls.filter((call) => call.url === ROUTE_LIST_URL)).toHaveLength(1);
+    vi.restoreAllMocks();
+
+    // A stale id never turns into a false "already-absent": the list finds the replacement and the delete removes it.
+    const deleteCalls = mockWorkersRoutesApi([replacement], { body: { success: true, result: { id: "r-replacement" } } });
+    expect(await actuateRoute("workers-route-delete", "f9b2f9b2f9b2f9b2f9b2f9b2f9b2f9b2", { ...ROUTE_PARAMS, routeId: STALE_ROUTE_ID })).toMatchObject({
+      ok: true,
+      status: "deleted",
+    });
+    expect(deleteCalls.find((call) => call.method === "DELETE")?.url).toBe(`${ROUTE_LIST_URL}/r-replacement`);
+    vi.restoreAllMocks();
+
+    // Stale id and no route at all: the upsert creates one.
+    mockWorkersRoutesApi([], { body: { success: true, result: { id: "r-new" } } });
+    expect(await actuateRoute("workers-route-upsert", "f9b3f9b3f9b3f9b3f9b3f9b3f9b3f9b3", { ...ROUTE_PARAMS, routeId: STALE_ROUTE_ID })).toMatchObject({
+      ok: true,
+      routeId: "r-new",
+      status: "created",
+    });
+  });
+
+  it("workers-route ops (hub#268): a routeId of ANOTHER host's route is refused, and a foreign script is still never touched", async () => {
+    vi.setSystemTime(new Date(FREEZE_MS));
+    const otherHostRoute = { id: KNOWN_ROUTE_ID, pattern: "pma-docs-892769.example.com/*", script: ROUTE_SCRIPT };
+    for (const op of ["workers-route-upsert", "workers-route-delete"] as const) {
+      const calls = mockWorkersRoutesApi([otherHostRoute], { status: 500, body: {} });
+      const refused = await actuateRoute(op, "f9c1f9c1f9c1f9c1f9c1f9c1f9c1f9c1", { ...ROUTE_PARAMS, routeId: KNOWN_ROUTE_ID });
+      expect(refused).toMatchObject({ ok: false, op, pattern: ROUTE_PATTERN });
+      expect(refused.detail).toContain(`has the pattern "pma-docs-892769.example.com/*", not "${ROUTE_PATTERN}"`);
+      expect(calls.filter((call) => call.method !== "GET")).toHaveLength(0);
+      vi.restoreAllMocks();
+    }
+
+    const foreignRoute = { id: KNOWN_ROUTE_ID, pattern: ROUTE_PATTERN, script: "agency-own-worker" };
+    for (const op of ["workers-route-upsert", "workers-route-delete"] as const) {
+      const calls = mockWorkersRoutesApi([foreignRoute], { status: 500, body: {} });
+      expect(await actuateRoute(op, "f9c2f9c2f9c2f9c2f9c2f9c2f9c2f9c2", { ...ROUTE_PARAMS, routeId: KNOWN_ROUTE_ID })).toMatchObject({
+        ok: false,
+        foreign: true,
+      });
+      expect(calls.filter((call) => call.method !== "GET")).toHaveLength(0);
       vi.restoreAllMocks();
     }
   });
