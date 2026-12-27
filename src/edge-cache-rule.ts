@@ -270,7 +270,7 @@ export function clampEdgeCacheTtl(seconds: number): number | null {
  * Both `hostSuffix` and `zone` must already be validated (they land inside quoted Rules-language
  * strings).
  */
-function edgeCacheHostClause(hostSuffix: string, zone: string): string {
+export function edgeCacheHostClause(hostSuffix: string, zone: string): string {
   const internalProductionHost = `ends_with(http.host, "${hostSuffix}")`;
   const notInThisZone = `not http.host contains ".${zone}"`;
   const notTheZoneApex = `http.host ne "${zone}"`;

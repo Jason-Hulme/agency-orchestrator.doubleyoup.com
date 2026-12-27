@@ -1276,6 +1276,8 @@ describe("per-op params validation (Worker side — twin of the app's rules)", (
       "agent-cli-event-key-install",
       "agent-cli-remove",
       "backup-bucket-lock",
+      "bot-cache-control",
+      "bot-header-rule-upsert",
       "cache-purge",
       "cache-rule-upsert",
       "cf-graphql-read",

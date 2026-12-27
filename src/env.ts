@@ -135,7 +135,8 @@ export interface Env {
 
   // Cloudflare API token for the agency's OWN zones — Zone:DNS:Edit + Zone:Read +
   // Zone:Cache Purge + Zone → Cache Rules: Edit + "Zone WAF Write" (Zone → WAF → Edit in the
-  // token editor) on the zone(s) the platform may manage.
+  // token editor) + Zone → Transform Rules: Edit (tracking-param-rule-upsert and, hub#284,
+  // bot-header-rule-upsert) on the zone(s) the platform may manage.
   // Used by the Direction-B actuators (src/actuate.ts): `dns-record-upsert` (create/update
   // DNS records), `cache-purge` (purge a zone's cache), `cache-rule-upsert` (the "edge page
   // cache" Cache Rules), `waf-rule-upsert` (the edge-defense WAF baseline + the opt-in Cloudflare

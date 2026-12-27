@@ -534,17 +534,18 @@ async function probeCacheRulesScope(token: string, zoneId: string | undefined): 
 }
 
 /**
- * READ-ONLY probe of the Zone → Transform Rules scope (the `tracking-param-rule-upsert` op, hub#747):
- * GET the entrypoint of BOTH phases the three tracking rules live in, http_request_transform (the
- * strip rules) and http_response_headers_transform (the redirect restore). Returns a short human
- * status string (never throws) folded into the cfDns detail. A 200 or 404 (no rules yet) on both
- * proves the token may READ Transform Rules; Edit is exercised on the first tracking-param-rule-upsert.
+ * READ-ONLY probe of the Zone → Transform Rules scope (the `tracking-param-rule-upsert` op, hub#747, and
+ * the `bot-header-rule-upsert` op, hub#284): GET the entrypoint of every phase those rules live in,
+ * http_request_transform (the tracking strip rules), http_response_headers_transform (the redirect
+ * restore) and http_request_late_transform (the x-dy-bot request-header rules). Returns a short human
+ * status string (never throws) folded into the cfDns detail. A 200 or 404 (no rules yet) on each proves
+ * the token may READ Transform Rules; Edit is exercised on the first write of either op.
  */
 async function probeTransformRulesScope(token: string, zoneId: string | undefined): Promise<string> {
   if (!zoneId) {
     return "Transform Rules: could not probe (the zone list returned no zone id).";
   }
-  const phases = ["http_request_transform", "http_response_headers_transform"];
+  const phases = ["http_request_transform", "http_response_headers_transform", "http_request_late_transform"];
   try {
     for (const phase of phases) {
       const response = await fetch(
@@ -552,13 +553,13 @@ async function probeTransformRulesScope(token: string, zoneId: string | undefine
         { headers: { authorization: `Bearer ${token}`, accept: "application/json" } },
       );
       if (response.status === 401 || response.status === 403) {
-        return `Transform Rules: NOT available (${phase}) — add Zone → Transform Rules: Edit for the tracking-parameter strip.`;
+        return `Transform Rules: NOT available (${phase}) — add Zone → Transform Rules: Edit for the tracking-parameter strip and the bot page cache marker.`;
       }
       if (response.status !== 200 && response.status !== 404) {
         return `Transform Rules: check inconclusive (${phase}, HTTP ${response.status}).`;
       }
     }
-    return "Transform Rules: read access OK (Zone → Transform Rules: Edit is exercised on the first tracking-parameter rule upsert).";
+    return "Transform Rules: read access OK (Zone → Transform Rules: Edit is exercised on the first tracking-parameter or bot-marker rule upsert).";
   } catch (err) {
     return `Transform Rules: probe could not be sent (${errorMessage(err)}).`;
   }
