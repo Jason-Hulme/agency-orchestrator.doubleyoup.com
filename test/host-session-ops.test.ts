@@ -50,7 +50,7 @@ const hostSessionParamsSource: string = rawHostSessionParamsSource as string;
 const TWIN_BLOCK_START_MARKER = "// ── self-hosted session ops (hub#622): twin block start";
 const TWIN_BLOCK_END_MARKER = "// ── self-hosted session ops (hub#622): twin block end";
 // planning/62 §9.8.
-const TWIN_BLOCK_SHA256 = "d1620647f9d0a7fa313c600c2383f2c480d0a1297a2a4a2e4b18edd56681b520";
+const TWIN_BLOCK_SHA256 = "4a050c3e54b4b3d2392f999fd941124bbd78629ca65b62245bd3f0c01ddd1084";
 
 // Example values only (planning/62 "Example values").
 const CELL_ID = "clh622testcell000000000001";
@@ -382,6 +382,21 @@ describe("self-hosted session op params", () => {
       expect(validateHostSessionRouteUpsertParams({ ...route, host }).ok, host).toBe(false);
     }
   });
+
+  it("host-session-route-upsert/-delete (hub#268): an OPTIONAL routeId of 32 lowercase hex is kept; any other routeId is refused", () => {
+    const route = { cellId: CELL_ID, zone: ZONE, host: `term-shop.${ZONE}` };
+    const routeId = "0123456789abcdef0123456789abcdef";
+    for (const validate of [validateHostSessionRouteUpsertParams, validateHostSessionRouteDeleteParams]) {
+      expect(validate({ ...route, routeId })).toEqual({ ok: true, params: { ...route, routeId } });
+      for (const badRouteId of ["", "r-1", routeId.toUpperCase(), `${routeId}0`, routeId.slice(1), 42, null]) {
+        const verdict = validate({ ...route, routeId: badRouteId });
+        expect(verdict.ok, JSON.stringify(badRouteId)).toBe(false);
+        if (!verdict.ok) {
+          expect(verdict.reason).toMatch(/^routeId must be a Workers route id/);
+        }
+      }
+    }
+  });
 });
 
 describe("planning/62 §6.2: an env value with a control character is refused", () => {
@@ -614,6 +629,15 @@ function fakeCloudflare(
 
       const routeMatch = /^\/client\/v4\/zones\/([^/]+)\/workers\/routes(?:\/([^/]+))?$/.exec(parsed.pathname);
       if (routeMatch !== null) {
+        if (method === "GET" && routeMatch[2] !== undefined) {
+          // hub#268: the read of ONE route by its id.
+          const routeId = decodeURIComponent(routeMatch[2]);
+          const found = routes.find((route) => route.id === routeId);
+          if (found === undefined) {
+            return Response.json({ success: false, errors: [{ code: 10005, message: "route not found" }] }, { status: 404 });
+          }
+          return Response.json({ success: true, result: found });
+        }
         if (method === "GET") {
           return Response.json({ success: true, result: routes });
         }
@@ -832,6 +856,62 @@ describe("host-session-route-upsert / -delete", () => {
     expect(result).toMatchObject({ ok: false, op: "host-session-route-delete", foreign: true });
     expect(calls.filter((call) => call.method === "DELETE")).toHaveLength(0);
     expect(routes).toHaveLength(1);
+  });
+
+  // hub#268: the steady path reads ONE route by id; the list of every route of the zone is only the recovery path.
+  const KNOWN_ROUTE_ID = "0123456789abcdef0123456789abcdef";
+  const STALE_ROUTE_ID = "fedcba9876543210fedcba9876543210";
+  const isRouteList = (call: RecordedCall) => call.method === "GET" && new URL(call.url).pathname.endsWith("/workers/routes");
+  const isRouteRead = (call: RecordedCall) => call.method === "GET" && /\/workers\/routes\/[^/]+$/.test(new URL(call.url).pathname);
+
+  it("with a routeId (hub#268), upsert and delete read ONE route by id and never list the zone's routes", async () => {
+    const { calls } = fakeCloudflare({ routes: [{ id: KNOWN_ROUTE_ID, pattern: PATTERN, script: GATE_SCRIPT }] });
+    expect(await actuateHostSessionRouteUpsert({ ...ROUTE_PARAMS, routeId: KNOWN_ROUTE_ID }, env())).toEqual({
+      ok: true,
+      op: "host-session-route-upsert",
+      pattern: PATTERN,
+      script: GATE_SCRIPT,
+      routeId: KNOWN_ROUTE_ID,
+      status: "unchanged",
+    });
+    expect(await actuateHostSessionRouteDelete({ ...ROUTE_PARAMS, routeId: KNOWN_ROUTE_ID }, env())).toEqual({
+      ok: true,
+      op: "host-session-route-delete",
+      pattern: PATTERN,
+      script: GATE_SCRIPT,
+      status: "deleted",
+    });
+    expect(calls.filter(isRouteRead)).toHaveLength(2);
+    expect(calls.filter(isRouteList)).toHaveLength(0);
+  });
+
+  it("a stale routeId (404, hub#268) falls back to the list, so a replacement route is still found and nothing is falsely absent", async () => {
+    const { calls } = fakeCloudflare({ routes: [{ id: "route-replacement", pattern: PATTERN, script: GATE_SCRIPT }] });
+    expect(await actuateHostSessionRouteUpsert({ ...ROUTE_PARAMS, routeId: STALE_ROUTE_ID }, env())).toMatchObject({
+      ok: true,
+      routeId: "route-replacement",
+      status: "unchanged",
+    });
+    expect(await actuateHostSessionRouteDelete({ ...ROUTE_PARAMS, routeId: STALE_ROUTE_ID }, env())).toMatchObject({ ok: true, status: "deleted" });
+    expect(calls.filter(isRouteList)).toHaveLength(2);
+    expect(await actuateHostSessionRouteUpsert({ ...ROUTE_PARAMS, routeId: STALE_ROUTE_ID }, env())).toMatchObject({ ok: true, status: "created" });
+  });
+
+  it("a routeId of ANOTHER host's route is refused (hub#268), and a foreign script behind a valid id is never touched", async () => {
+    vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    const otherHostRoute = { id: KNOWN_ROUTE_ID, pattern: `pma-shop.${ZONE}/*`, script: GATE_SCRIPT };
+    const first = fakeCloudflare({ routes: [otherHostRoute] });
+    expect(await actuateHostSessionRouteUpsert({ ...ROUTE_PARAMS, routeId: KNOWN_ROUTE_ID }, env())).toMatchObject({ ok: false });
+    expect(await actuateHostSessionRouteDelete({ ...ROUTE_PARAMS, routeId: KNOWN_ROUTE_ID }, env())).toMatchObject({ ok: false });
+    expect(first.calls.filter((call) => call.method !== "GET")).toHaveLength(0);
+    expect(first.routes).toHaveLength(1);
+
+    const foreignRoute = { id: KNOWN_ROUTE_ID, pattern: PATTERN, script: "someone-elses-worker" };
+    const second = fakeCloudflare({ routes: [foreignRoute] });
+    expect(await actuateHostSessionRouteUpsert({ ...ROUTE_PARAMS, routeId: KNOWN_ROUTE_ID }, env())).toMatchObject({ ok: false, foreign: true });
+    expect(await actuateHostSessionRouteDelete({ ...ROUTE_PARAMS, routeId: KNOWN_ROUTE_ID }, env())).toMatchObject({ ok: false, foreign: true });
+    expect(second.calls.filter((call) => call.method !== "GET")).toHaveLength(0);
+    expect(second.routes[0]?.script).toBe("someone-elses-worker");
   });
 
   it("a route of another cell's gate is foreign too: the script is derived from this job's cellId", async () => {

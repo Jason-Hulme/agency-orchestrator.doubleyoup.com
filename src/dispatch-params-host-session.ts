@@ -83,6 +83,8 @@ export const HOST_SESSION_SPEC_LABEL_RE = /^[a-z0-9_-]{1,63}$/;
 /** The two env names of pma's second server entry, the staging DB (hub#223 D3). */
 export const HOST_SESSION_PMA_STAGING_ENV_NAMES = ["DY_STAGING_WPCONFIG_REAL", "DY_STAGING_DB_NAME"] as const;
 export const HOST_SESSION_SECRET_RE = /^[0-9a-f]{64}$/;
+/** A Cloudflare Workers route id (hub#268): 32 lowercase hex characters. */
+export const HOST_SESSION_ROUTE_ID_RE = /^[0-9a-f]{32}$/;
 export const HOST_SESSION_KEY_VERSION_MAX = 9999;
 
 export interface HostSessionNfsVolume {
@@ -128,6 +130,13 @@ export interface HostSessionRouteParams {
   cellId: string;
   zone: string;
   host: string;
+  /**
+   * OPTIONAL (hub#268): the route id an earlier host-session-route-upsert returned. With it, the Worker reads that
+   * ONE route by id instead of listing every route of the zone. A hint, never an authority: the Worker refuses a
+   * route whose pattern is not `<host>/*`, never touches one on another script, and lists the zone when the id is
+   * stale (404).
+   */
+  routeId?: string;
 }
 export type HostSessionRouteUpsertParams = HostSessionRouteParams;
 export type HostSessionRouteDeleteParams = HostSessionRouteParams;
@@ -556,11 +565,11 @@ export function validateHostSessionGateDeployParams(raw: unknown): HostSessionPa
 }
 
 function validateHostSessionRouteParams(raw: unknown): HostSessionParamsVerdict<HostSessionRouteParams> {
-  const keys = checkSessionKeys(raw, ["cellId", "zone", "host"], []);
+  const keys = checkSessionKeys(raw, ["cellId", "zone", "host"], ["routeId"]);
   if (!keys.ok) {
     return keys;
   }
-  const { cellId, zone, host } = keys.object;
+  const { cellId, zone, host, routeId } = keys.object;
   if (typeof cellId !== "string" || !HOST_SESSION_CELL_ID_RE.test(cellId)) {
     return { ok: false, reason: "cellId must match ^[a-z0-9]{16,40}$" };
   }
@@ -580,7 +589,13 @@ function validateHostSessionRouteParams(raw: unknown): HostSessionParamsVerdict<
   if (session === null || session.prefix === "pwt") {
     return { ok: false, reason: hostRule };
   }
-  return { ok: true, params: { cellId, zone, host } };
+  if (routeId === undefined) {
+    return { ok: true, params: { cellId, zone, host } };
+  }
+  if (typeof routeId !== "string" || !HOST_SESSION_ROUTE_ID_RE.test(routeId)) {
+    return { ok: false, reason: "routeId must be a Workers route id (32 lowercase hex characters)" };
+  }
+  return { ok: true, params: { cellId, zone, host, routeId } };
 }
 
 export function validateHostSessionRouteUpsertParams(raw: unknown): HostSessionParamsVerdict<HostSessionRouteUpsertParams> {
