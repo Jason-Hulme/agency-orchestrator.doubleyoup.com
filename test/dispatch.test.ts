@@ -624,7 +624,7 @@ const CLOUD_RUN_PROBE_REF_PARAMS = { project: "dy-agency-proof", region: "austra
 // including, the next section rule after it). What must not drift is the ACCEPTED PARAMS SHAPES:
 // test/twin-parity.test.ts runs both blocks over the same inputs and asserts the same verdicts.
 const TWIN_BLOCK_START_MARKER = "// ── planning/49: the agency-side ephemeral-compute ops";
-const TWIN_BLOCK_SHA256 = "04e3c8a76840cf954ecbcb89abffee257ddac213ebd8bcb138766321981c2ff2";
+const TWIN_BLOCK_SHA256 = "b54dee21686cdc113a21ccb82c8b024ca4cae3d79a6ddf887b209c3756d39f88";
 
 function planning49Job(op: DispatchJob["op"], params: unknown, nonce: string): DispatchJob {
   return sampleJob({ op, params: JSON.stringify(params), nonce });
@@ -11550,7 +11550,8 @@ describe("POST /actuate route", () => {
     expect(created.template.scaling).toEqual({ minInstanceCount: 0, maxInstanceCount: 1 });
     expect(created.template.vpcAccess).toEqual({
       networkInterfaces: [{ network: "dy-cell-australia-southeast1", subnetwork: "dy-cell-australia-southeast1-run" }],
-      egress: "PRIVATE_RANGES_ONLY",
+      // hub#1290: all traffic goes through the cell VPC, so public traffic leaves from the cell NAT.
+      egress: "ALL_TRAFFIC",
     });
     // NO IAM is written anywhere.
     expect(run.some((call) => call.url.includes(":setIamPolicy"))).toBe(false);
@@ -11572,7 +11573,13 @@ describe("POST /actuate route", () => {
     expect(run.map((call) => call.method)).toEqual(["GET", "GET", "PATCH", "POST", "GET"]);
     expect(run[1].url).toBe(`${CLOUD_RUN_SERVICES_URL}/dy-run-probe:getIamPolicy`);
     expect(run[2].url).toBe(`${CLOUD_RUN_SERVICES_URL}/dy-run-probe`);
-    expect((run[2].body as Record<string, unknown>).labels).toEqual(MANAGED_LABELS);
+    const patched = run[2].body as Record<string, unknown> & { template: Record<string, unknown> };
+    expect(patched.labels).toEqual(MANAGED_LABELS);
+    // hub#1290: an existing service built with PRIVATE_RANGES_ONLY converges to ALL_TRAFFIC on its PATCH.
+    expect(patched.template.vpcAccess).toEqual({
+      networkInterfaces: [{ network: "dy-cell-australia-southeast1", subnetwork: "dy-cell-australia-southeast1-run" }],
+      egress: "ALL_TRAFFIC",
+    });
   });
 
   it("cloudrun-service-upsert REFUSES to take over: no label, still reconciling, or a public binding — and never PATCHes (review M1, L5)", async () => {
@@ -11646,9 +11653,10 @@ describe("POST /actuate route", () => {
       ready: true,
       managedByPlatform: true,
       reconciling: false,
-      // The fixture carries no egress interface, no image and no dy-spec label.
+      // The fixture carries no egress interface, no egress setting, no image and no dy-spec label.
       network: null,
       subnet: null,
+      egress: null,
       image: null,
       specLabel: null,
       // The fixture has no latestReadyRevision, so no revision is read.
@@ -11670,6 +11678,7 @@ describe("POST /actuate route", () => {
       reconciling: false,
       network: null,
       subnet: null,
+      egress: null,
       image: null,
       specLabel: null,
       revision: null,
@@ -11695,10 +11704,38 @@ describe("POST /actuate route", () => {
       found: true,
       network: "dy-vpc",
       subnet: "dy-subnet-run-syd-s007",
+      egress: null,
       image,
       specLabel: "v1-3f9a",
     });
   });
+
+  it.each([
+    ["ALL_TRAFFIC", "a1b2a1b2a1b2a1b2a1b2a1b2a1b2a10d"],
+    ["PRIVATE_RANGES_ONLY", "a1b2a1b2a1b2a1b2a1b2a1b2a1b2a10e"],
+  ])(
+    "cloudrun-service-get (hub#1290): reports the Direct VPC egress setting %s as the service carries it",
+    async (egressSetting, nonce) => {
+      vi.setSystemTime(new Date(FREEZE_MS));
+      const service = settledService("term-docs-892769", {
+        template: {
+          vpcAccess: {
+            networkInterfaces: [{ network: "dy-vpc", subnetwork: "dy-subnet-run-syd-s007" }],
+            egress: egressSetting,
+          },
+        },
+      });
+      mockGcpApiQueue([{ body: service }]);
+      const sessionRef = { project: "dy-agency-proof", region: "australia-southeast1", serviceName: "term-docs-892769" };
+      expect(await actuate(planning49Job("cloudrun-service-get", sessionRef, nonce))).toMatchObject({
+        ok: true,
+        found: true,
+        network: "dy-vpc",
+        subnet: "dy-subnet-run-syd-s007",
+        egress: egressSetting,
+      });
+    },
+  );
 
   it("cloudrun-service-delete: deletes a LABELLED service and waits; refuses an unlabelled one; a missing one is already-absent", async () => {
     vi.setSystemTime(new Date(FREEZE_MS));

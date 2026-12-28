@@ -862,6 +862,9 @@ export type CloudRunServiceUpsertResult =
 // stale one without a second read: `network` and `subnet` (the SHORT names of its Direct VPC egress
 // interface), `image` (its first container's image) and `specLabel` (its `dy-spec` label). Each is
 // null when the service is absent or does not carry it.
+// hub#1290: `egress` is the service's Direct VPC egress setting (template.vpcAccess.egress, for example
+// ALL_TRAFFIC or PRIVATE_RANGES_ONLY), so the orchestrator can redeploy a service built before the
+// egress changed even though its dy-spec label is current. Null when absent or not carried.
 export type CloudRunServiceGetResult =
   | {
       ok: true;
@@ -875,6 +878,7 @@ export type CloudRunServiceGetResult =
       reconciling: boolean;
       network: string | null;
       subnet: string | null;
+      egress: string | null;
       image: string | null;
       specLabel: string | null;
       // app#236 Zero Wire: the service's latest READY revision (short name) and the image digest Cloud Run
@@ -9992,6 +9996,16 @@ const CLOUD_RUN_CONTAINER_PORT = 8080;
 const CLOUD_RUN_REQUEST_TIMEOUT = "3600s";
 /** Scale to zero when idle — the whole point of an EPHEMERAL tier. */
 const CLOUD_RUN_MIN_INSTANCES = 0;
+/**
+ * hub#1290: the Direct VPC egress of every session service this Worker builds (staging, terminal, dev
+ * slots, phpMyAdmin and the probe). ALL traffic goes into the cell VPC, so public traffic leaves through
+ * the cell's Cloud NAT. A site in Worker mode calls this Worker's /media/* route with its live media
+ * credential (the staging and terminal config is a copy of live), and under IP_LOCK_MODE=enforce that
+ * route accepts only the cell and platform lists. The cell NAT addresses are already on the cell list;
+ * Cloud Run's shared Google egress addresses are not and must never be. The cell NAT covers every
+ * subnet of the cell network, and the session subnet must be on the cell network.
+ */
+const CLOUD_RUN_SESSION_VPC_EGRESS = "ALL_TRAFFIC";
 /** How long ONE operations wait call blocks, and how many are made before the op gives up. */
 const CLOUD_RUN_OPERATION_WAIT_TIMEOUT = "60s";
 const CLOUD_RUN_OPERATION_WAIT_ATTEMPTS = 3;
@@ -10120,7 +10134,7 @@ interface CloudRunService {
    */
   template?: {
     containers?: Array<{ image?: string; env?: Array<{ name?: string; value?: string }> }>;
-    vpcAccess?: { networkInterfaces?: Array<{ network?: string; subnetwork?: string }> };
+    vpcAccess?: { networkInterfaces?: Array<{ network?: string; subnetwork?: string }>; egress?: string };
   };
   error?: { code?: number; message?: string };
   code?: number;
@@ -10380,10 +10394,11 @@ export function buildCloudRunServiceBody(params: CloudRunServiceUpsertParams): R
     executionEnvironment: "EXECUTION_ENVIRONMENT_GEN2",
     scaling: { minInstanceCount: CLOUD_RUN_MIN_INSTANCES, maxInstanceCount: params.maxInstances },
     // Direct VPC egress onto the cell's OWN VPC: an interface on the cell network and the Run subnet,
-    // with only private ranges going through it.
+    // with ALL traffic going through it, so public traffic leaves through the cell NAT (hub#1290, see
+    // CLOUD_RUN_SESSION_VPC_EGRESS).
     vpcAccess: {
       networkInterfaces: [{ network: params.network, subnetwork: params.subnet }],
-      egress: "PRIVATE_RANGES_ONLY",
+      egress: CLOUD_RUN_SESSION_VPC_EGRESS,
     },
     containers: [container],
   };
@@ -10649,6 +10664,7 @@ export async function readCloudRunService(params: CloudRunServiceGetParams, env:
       reconciling: false,
       network: null,
       subnet: null,
+      egress: null,
       image: null,
       specLabel: null,
       revision: null,
@@ -10665,7 +10681,7 @@ export async function readCloudRunService(params: CloudRunServiceGetParams, env:
   if (typeof service.uri === "string" && service.uri.length > 0) {
     uri = service.uri;
   }
-  const egress = cloudRunEgressNames(service);
+  const egressInterface = cloudRunEgressNames(service);
   const revision = cloudRunShortName(service.latestReadyRevision);
   let imageDigest: string | null = null;
   if (revision !== null) {
@@ -10681,8 +10697,9 @@ export async function readCloudRunService(params: CloudRunServiceGetParams, env:
     ready,
     managedByPlatform: isManagedByPlatform(service),
     reconciling: service.reconciling === true,
-    network: egress.network,
-    subnet: egress.subnet,
+    network: egressInterface.network,
+    subnet: egressInterface.subnet,
+    egress: nonEmptyStringOrNull(service.template?.vpcAccess?.egress),
     image: cloudRunServiceImage(service),
     specLabel: nonEmptyStringOrNull(service.labels?.[CLOUD_RUN_SPEC_LABEL_KEY]),
     revision,
@@ -10865,7 +10882,10 @@ export function buildCloudRunPwtServiceBody(params: CloudRunPwtUpsertParams): Re
     executionEnvironment: "EXECUTION_ENVIRONMENT_GEN2",
     scaling: { minInstanceCount: CLOUDRUN_PWT_MAX_INSTANCES, maxInstanceCount: CLOUDRUN_PWT_MAX_INSTANCES },
     // Direct VPC egress onto the site's own Run subnet, only private ranges through it (the NFS server).
-    // Public traffic to BASE_URL leaves through Cloud Run's own internet egress.
+    // Public traffic to BASE_URL leaves through Cloud Run's own internet egress. This stays
+    // PRIVATE_RANGES_ONLY on purpose, unlike the session body (hub#1290): a pwt service carries no
+    // Worker credential, so it never needs the cell list, and its test traffic must reach the site
+    // like a visitor's. Through the cell NAT it would get the WAF exemption of the cell addresses.
     vpcAccess: {
       networkInterfaces: [{ network: params.network, subnetwork: params.subnet }],
       egress: "PRIVATE_RANGES_ONLY",
