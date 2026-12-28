@@ -5991,10 +5991,10 @@ export function validateGcpProjectQuotaGetParams(raw: unknown): ParamsVerdict<Gc
 // WHAT IS A PARAM AND WHAT IS NOT, because the split is the security boundary:
 //   PARAMS  project / region / serviceName / image / runServiceAccount / network / subnet / cpu /
 //           memory / maxInstances / env / secretEnv / nfsVolumes / probe / specLabel.
-//   FIXED by the actuator: ingress (INGRESS_TRAFFIC_ALL), VPC egress (PRIVATE_RANGES_ONLY), gen2,
-//           the container port (8080), the request timeout (3600s), minInstances (0), the
-//           `managed-by` label, invoker IAM ON, and (for a probe) the command and its program. The
-//           `dy-spec` label carries `specLabel` and nothing else.
+//   FIXED by the actuator: ingress (INGRESS_TRAFFIC_ALL), VPC egress (ALL_TRAFFIC, through the
+//           cell's Cloud NAT: hub#1290), gen2, the container port (8080), the request timeout
+//           (3600s), minInstances (0), the `managed-by` label, invoker IAM ON, and (for a probe) the
+//           command and its program. The `dy-spec` label carries `specLabel` and nothing else.
 //
 // THERE IS NO `allUsers` PATH AND NO `allowUnauthenticated` PARAM. Not defaulted to false: ABSENT.
 // planning/49 §1: an agency project in a Workspace organisation with the default
