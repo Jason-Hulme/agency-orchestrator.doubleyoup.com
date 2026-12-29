@@ -48,6 +48,8 @@ export const DISPATCH_OPS = [
   "cf-graphql-read",
   "cache-purge",
   "cache-rule-upsert",
+  // agency-orchestrator#261 (doubleyoup#1277) — Smart Tiered Cache of one agency zone, on or off. The job carries a zone and "true"/"false".
+  "tiered-cache-set",
   // hub#747 — the three tracking-parameter Transform Rules of an agency zone (edge-cache-rule.ts).
   "tracking-param-rule-upsert",
   "waf-rule-upsert",

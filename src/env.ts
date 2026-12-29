@@ -136,6 +136,8 @@ export interface Env {
   // Cloudflare API token for the agency's OWN zones — Zone:DNS:Edit + Zone:Read +
   // Zone:Cache Purge + Zone → Cache Rules: Edit + "Zone WAF Write" (Zone → WAF → Edit in the
   // token editor) on the zone(s) the platform may manage.
+  // OPTIONAL: Zone → Zone Settings → Edit, needed only by `tiered-cache-set` (src/actuate-tiered-cache.ts, Smart Tiered
+  // Cache on/off). Without it that op answers `token-scope-missing`; /validate shows it as an advisory line.
   // Used by the Direction-B actuators (src/actuate.ts): `dns-record-upsert` (create/update
   // DNS records), `cache-purge` (purge a zone's cache), `cache-rule-upsert` (the "edge page
   // cache" Cache Rules), `waf-rule-upsert` (the edge-defense WAF baseline + the opt-in Cloudflare
