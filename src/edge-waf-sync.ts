@@ -455,6 +455,26 @@ export function classifyWafRuleDescription(description: string | undefined): Waf
 }
 
 /**
+ * The start of every rule description the platform writes in the custom and rate-limit phases.
+ * Used ONLY to report (doubleyoup#916), never to claim a rule: ownership stays the exact match above.
+ */
+export const PLATFORM_RULE_DESCRIPTION_PREFIX = "doubleyoup-";
+
+/**
+ * True when a rule's description looks like the platform's. The caller applies it only to rules this
+ * release does NOT own, to find a rule that a renamed or retired release left behind, an orphan, or a
+ * rule that a newer release wrote. Such a rule is reported so the app or an operator can decide, and
+ * is never deleted: a fork on an older release would otherwise delete the rules of a newer one, and an
+ * agency may name its own rule this way.
+ */
+export function looksLikePlatformRuleDescription(description: string | undefined): boolean {
+  if (description === undefined) {
+    return false;
+  }
+  return description.startsWith(PLATFORM_RULE_DESCRIPTION_PREFIX);
+}
+
+/**
  * The xmlrpc expression: the path itself. A cell's nginx runs PHP only for a path that ENDS in `.php`
  * (`location ~ \.php$`), so `/xmlrpc.php/anything` never reaches xmlrpc.php and needs no clause.
  * Blocking it breaks Jetpack and the WordPress mobile apps (spec decision D1).
