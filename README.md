@@ -53,6 +53,7 @@ Worker never persists them anywhere else and we never hold them. See
 | `CELL_AGENT_URL` / `CELL_AGENT_TOKEN` | secrets | your **web-node** cell-agent base URL and bearer token. The `wp-cli`, `db-export` and `db-import` ops post to its `/exec` endpoint. The pair serves one cell only. `provision-ssh-keys` does not use it: see [SSH keys](#ssh-keys-provision-ssh-keys) |
 | `SOFTWARE_INVENTORY_CREDENTIALS` | secret (optional) | app#236: the bearers of the read-only `software-inventory-get` op, one JSON value: `{ "agents": { "<agent host>": "<bearer>" }, "relayTargets": { "<relay agent host>": { "<private IPv4>": "<target bearer>" } } }`. Each cell's web agent has its own entry, and a private node (the data node) has its own bearer under its own cell's relay only. A host or target with no entry is refused before any request; the op never uses `CELL_AGENT_URL` / `CELL_AGENT_TOKEN`. See [Software inventory](#software-inventory-software-inventory-get) |
 | `CELL_FILE_AGENT_URL` / `CELL_FILE_AGENT_TOKEN` | secrets (optional) | a fallback file-node agent for `r2-site-key-install`. A current job names its own agent, and the job's pair wins, so most agencies do not set them. Set both or neither |
+| `CELL_GATEWAY_AGENT_URL` / `CELL_GATEWAY_AGENT_TOKEN` | secrets (optional) | a fallback gateway cell-agent for `agent-cli-event-key-install` and `agent-cli-remove`. A current job names its own gateway (`gatewayAgentUrl` + `gatewayAgentToken`), and the job's pair wins, so the secrets are not read for it. After a gateway replacement these secrets can still name the old node. Set both or neither |
 | `R2_EXPECTED_ACCOUNT_ID` | var (optional) | the Cloudflare account id that `R2_PROVISION_API_TOKEN` must belong to. When set, the `r2-media-*` and `r2-site-key-*` ops refuse any other account, and the media store ops (`media-*`, `/media/*`) use it as the account without a `GET /accounts` call and verify the token under it |
 | `MEDIA_SITE_SECRET` | secret | hub#222: at least 32 characters (for example `openssl rand -hex 32`). The root of every site's media credential for `POST /media/*`, see [Media soft delete](#media-soft-delete). Changing it invalidates every site's credential until `media-site-credential-install` runs again |
 
@@ -1147,6 +1148,15 @@ nothing; the agency's role must already hold them.
 
 Cost: no new per-site resource. A grow adds disk spend that the agency pays in
 its own project.
+
+## Agent CLI ops (`agent-cli-event-key-install`, `agent-cli-remove`)
+
+Both ops act on the gateway cell-agent that runs the agent-cli watcher.
+
+| Op | Params | What it does |
+| --- | --- | --- |
+| `agent-cli-event-key-install` | `{cellId, gatewayAgentUrl?, gatewayAgentToken?}` | planning/64 §6.2. Derives the per-cell event key from this Worker's `DY_CLIENT_SECRET` and posts it, with this Worker's event URL, to the gateway cell-agent. The job may carry the gateway pair (`gatewayAgentUrl` exactly `https://<lowercase DNS host>`, no IP literal; `gatewayAgentToken` 64 lowercase hex): both or neither, and the job's pair wins. Without a pair the Worker uses the `CELL_GATEWAY_AGENT_URL` / `CELL_GATEWAY_AGENT_TOKEN` secrets. With neither it answers `ok:false` and sends nothing. No answer repeats the key or a token |
+| `agent-cli-remove` | `{slug, sessionId, gatewayAgentUrl?, gatewayAgentToken?}` | planning/64 §9. Asks the gateway cell-agent to delete one delivered agent-cli session dir (`removed:false` = already gone). The gateway is chosen as for `agent-cli-event-key-install`: the job's pair, else the `CELL_GATEWAY_AGENT_*` secrets |
 
 ## Gateway address move (hub#1253)
 
