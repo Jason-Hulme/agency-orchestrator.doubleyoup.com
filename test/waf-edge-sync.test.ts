@@ -86,6 +86,7 @@ import {
   EDGE_CHALLENGE_LIST_NAME,
   EDGE_CHALLENGE_LIST_RULE_DESCRIPTION,
   buildEdgeListRule,
+  EDGE_LIST_KINDS,
   edgeListDescription,
   EDGE_ASN_CHALLENGE_RULE_DESCRIPTION,
   buildEdgeAsnChallengeRule,
@@ -1967,6 +1968,7 @@ describe("waf-edge-sync: actuation", () => {
       managedRuleset: "not-requested",
       botGuard: true,
       ownInfraSkipRule: "unset",
+      ownSourcesExempt: 0,
       rateLimit: { ok: true, created: [], patched: [], deleted: [], omittedClauses: [] },
       wpAdminIpList: { name: "doubleyoup_wpadmin_allow_ips", state: "missing" },
       zoneId: FAKE_ZONE_ID,
@@ -6695,6 +6697,260 @@ describe("waf-edge-sync: the agent lock (doubleyoup#926)", () => {
     if (!result.ok) {
       expect(result.detail).toMatch(/Cloudflare edge lock refused the call/);
       expect(result.detail).not.toMatch(/bearer auth failed/);
+    }
+  });
+});
+
+describe("waf-edge-sync: baseline.ownSources (doubleyoup#909)", () => {
+  const OWN_SOURCES = ["192.0.2.10", "198.51.100.0/24", "2001:db8::/32"];
+  const OWN_EXEMPTION = " and not ip.src in {192.0.2.10 198.51.100.0/24 2001:db8::/32}";
+  const CELL_EGRESS = " and not ip.src in $doubleyoup_cell_egress";
+  const AGENCY_LIST = " and not (ip.src in $doubleyoup_wpadmin_allow_ips)";
+  const blockEntry = [{ key: "ban1", hosts: ["a.example.com"], ips: ["192.0.2.7"], uas: [] }];
+  const challengeEntry = [{ key: "chal1", hosts: ["a.example.com"], ips: ["203.0.113.9"], uas: [] }];
+
+  function baselineWith(ownSources: unknown): Record<string, unknown> {
+    return { ...(rawParams().baseline as object), ownSources };
+  }
+
+  function ruleOf(fake: FakeCloudflare, description: string): FakeRule | undefined {
+    return (fake.customRules ?? []).find((rule) => rule.description === description);
+  }
+
+  /** A job with every rule kind of the segment and the chunks, with or without the own sources. */
+  function fullJob(ownSources: string[] | undefined, extra: Record<string, unknown> = {}): WafEdgeSyncParams {
+    const overrides: Record<string, unknown> = {
+      block: blockEntry,
+      challenge: challengeEntry,
+      lists: { block: ["192.0.2.1"], challenge: ["2001:db8::1"] },
+      asnChallenge: [64496, 64511],
+      cellEgressList: true,
+      ...extra,
+    };
+    if (ownSources !== undefined) {
+      overrides.baseline = baselineWith(ownSources);
+    }
+    return validParams(overrides);
+  }
+
+  it("params: accepts a valid list and keeps it; absent leaves the params as before", () => {
+    const accepted = validateWafEdgeSyncParams(rawParams({ baseline: baselineWith([...OWN_SOURCES]) }));
+    if (!accepted.ok) throw new Error(accepted.reason);
+    expect(accepted.params.baseline.ownSources).toEqual(OWN_SOURCES);
+    const fifty = Array.from({ length: 50 }, (_, index) => `198.51.100.${100 + index}`);
+    expect(validateWafEdgeSyncParams(rawParams({ baseline: baselineWith(fifty) })).ok).toBe(true);
+    const absent = validateWafEdgeSyncParams(rawParams());
+    if (!absent.ok) throw new Error(absent.reason);
+    expect("ownSources" in absent.params.baseline).toBe(false);
+  });
+
+  it("params: refuses an empty array, 51 entries, unsorted, a duplicate, a non-canonical value and a /7", () => {
+    const fiftyOne = Array.from({ length: 51 }, (_, index) => `198.51.100.${100 + index}`);
+    const cases: Array<{ ownSources: unknown; reason: RegExp }> = [
+      { ownSources: [], reason: /ownSources, when present, must be an array of 1-50/ },
+      { ownSources: fiftyOne, reason: /ownSources, when present, must be an array of 1-50/ },
+      { ownSources: "192.0.2.10", reason: /ownSources, when present/ },
+      { ownSources: ["198.51.100.0/24", "192.0.2.10"], reason: /strictly ascending/ },
+      { ownSources: ["192.0.2.10", "192.0.2.10"], reason: /strictly ascending/ },
+      { ownSources: ["192.0.2.010"], reason: /ownSources\[0\]: .*not a canonical IPv4/ },
+      { ownSources: ["2001:DB8::1"], reason: /ownSources\[0\]: .*not a canonical IPv6/ },
+      { ownSources: ["192.0.2.10/32"], reason: /ownSources\[0\]/ },
+      { ownSources: ["198.51.100.1/24"], reason: /host bits/ },
+      { ownSources: ["192.0.0.0/7"], reason: /ownSources\[0\]: .*\/8 to \/31/ },
+    ];
+    for (const testCase of cases) {
+      const verdict = validateWafEdgeSyncParams(rawParams({ baseline: baselineWith(testCase.ownSources) }));
+      expect(verdict.ok, JSON.stringify(testCase.ownSources)).toBe(false);
+      if (!verdict.ok) expect(verdict.reason).toMatch(testCase.reason);
+    }
+  });
+
+  it("GET /health advertises ownSources in baselineKeys", async () => {
+    const response = await worker.fetch(new Request("https://orchestrator.example.com/health"), envWithToken());
+    const body = (await response.json()) as { baselineKeys: string[] };
+    expect(body.baselineKeys).toContain("ownSources");
+  });
+
+  it("golden text: each list rule and the ASN rule with all three exemptions, in the fixed order", () => {
+    expect(buildEdgeListRule("block", true, true, OWN_SOURCES).expression).toBe(
+      `(ip.src in $doubleyoup_ban_block) and not cf.client.bot${AGENCY_LIST}${CELL_EGRESS}${OWN_EXEMPTION}`,
+    );
+    expect(buildEdgeListRule("challenge", true, true, OWN_SOURCES).expression).toBe(
+      `(ip.src in $doubleyoup_ban_challenge) and not cf.client.bot${AGENCY_LIST}${CELL_EGRESS}${OWN_EXEMPTION}`,
+    );
+    expect(buildEdgeAsnChallengeRule([64496, 64511], true, true, OWN_SOURCES).expression).toBe(
+      `(ip.src.asnum in {64496 64511}) and not cf.client.bot${AGENCY_LIST}${CELL_EGRESS}${OWN_EXEMPTION}`,
+    );
+    // The set is rendered sorted, so the text depends only on the set.
+    expect(buildEdgeListRule("block", false, false, [...OWN_SOURCES].reverse()).expression).toBe(
+      `(ip.src in $doubleyoup_ban_block) and not cf.client.bot${OWN_EXEMPTION}`,
+    );
+  });
+
+  it("neither input builds today's text, and a job without the key or cellEgressList syncs today's rules", async () => {
+    expect(buildEdgeListRule("block").expression).toBe("(ip.src in $doubleyoup_ban_block) and not cf.client.bot");
+    expect(buildEdgeListRule("challenge", false, false, []).expression).toBe("(ip.src in $doubleyoup_ban_challenge) and not cf.client.bot");
+    expect(buildEdgeAsnChallengeRule([64496], false, false, []).expression).toBe("(ip.src.asnum in {64496}) and not cf.client.bot");
+
+    const fake = new FakeCloudflare(baselineRulesInOrder()).install();
+    const job = validParams({ lists: { block: ["192.0.2.1"], challenge: [] }, asnChallenge: [64496] });
+    const result = await actuateWafEdgeSync(job, envWithToken());
+    expect(result).toMatchObject({ ok: true, ownSourcesExempt: 0 });
+    expect(ruleOf(fake, EDGE_BLOCK_LIST_RULE_DESCRIPTION)?.expression).toBe("(ip.src in $doubleyoup_ban_block) and not cf.client.bot");
+    expect(ruleOf(fake, EDGE_ASN_CHALLENGE_RULE_DESCRIPTION)?.expression).toBe("(ip.src.asnum in {64496}) and not cf.client.bot");
+  });
+
+  it("chunk rules are byte-identical with and without ownSources; the segment rules gain the exemptions", async () => {
+    const without = new FakeCloudflare(baselineRulesInOrder()).install();
+    const resultWithout = await actuateWafEdgeSync(fullJob(undefined), envWithToken());
+    if (!resultWithout.ok) throw new Error(resultWithout.detail);
+    vi.restoreAllMocks();
+    const withSources = new FakeCloudflare(baselineRulesInOrder()).install();
+    const resultWith = await actuateWafEdgeSync(fullJob([...OWN_SOURCES]), envWithToken());
+    if (!resultWith.ok) throw new Error(resultWith.detail);
+    expect(resultWith).toMatchObject({ ownSourcesExempt: 3, ownInfraSkipRule: "unset" });
+    expect(withSources.customDescriptions()).toEqual(without.customDescriptions());
+
+    for (const description of without.customDescriptions()) {
+      const before = ruleOf(without, description)?.expression ?? "";
+      const after = ruleOf(withSources, description)?.expression ?? "";
+      const inSegment =
+        description === EDGE_BLOCK_LIST_RULE_DESCRIPTION ||
+        description === EDGE_CHALLENGE_LIST_RULE_DESCRIPTION ||
+        description === EDGE_ASN_CHALLENGE_RULE_DESCRIPTION;
+      if (inSegment) {
+        expect(before.endsWith(CELL_EGRESS), description).toBe(true);
+        expect(after, description).toBe(`${before}${OWN_EXEMPTION}`);
+        continue;
+      }
+      expect(after, description).toBe(before);
+    }
+    expect(ruleOf(withSources, "doubleyoup-edge-block:1")?.expression).not.toContain("192.0.2.10");
+    expect(ruleOf(withSources, "doubleyoup-edge-challenge:1")?.expression).not.toContain("192.0.2.10");
+  });
+
+  it("the agent lock is byte-identical with and without ownSources", async () => {
+    const lockExcluded = ["cell-x-file.example.com", "cell-x.example.com", "host.example.com"];
+    const lockAgents = ["cell-x-file.example.com", "cell-x.example.com"];
+    const lockJob = (ownSources: string[] | undefined): WafEdgeSyncParams => {
+      const baseline: Record<string, unknown> = {
+        ...(rawParams().baseline as object),
+        excludedHosts: lockExcluded,
+        agentHosts: lockAgents,
+        agentLockHosts: lockAgents,
+      };
+      if (ownSources !== undefined) baseline.ownSources = ownSources;
+      return validParams({ baseline, platformCheckIps: ["1.1.1.1", "8.8.8.8"], lists: { block: ["192.0.2.1"], challenge: [] } });
+    };
+    const origin = { workerOrigin: "https://agencydoubleyoup.agency-sub.workers.dev" };
+    const without = new FakeCloudflare(agencyRulesOnly()).install();
+    const first = await actuateWafEdgeSync(lockJob(undefined), envWithToken(), undefined, origin);
+    if (!first.ok) throw new Error(first.detail);
+    vi.restoreAllMocks();
+    const withSources = new FakeCloudflare(agencyRulesOnly()).install();
+    const second = await actuateWafEdgeSync(lockJob([...OWN_SOURCES]), envWithToken(), undefined, origin);
+    if (!second.ok) throw new Error(second.detail);
+    const lockWithout = ruleOf(without, WAF_AGENT_LOCK_DESCRIPTION);
+    expect(lockWithout).toBeDefined();
+    expect(JSON.stringify(ruleOf(withSources, WAF_AGENT_LOCK_DESCRIPTION))).toBe(JSON.stringify(lockWithout));
+  });
+
+  it("a second sync writes nothing; one changed own source is one PATCH of each segment rule and no chunk write", async () => {
+    const fake = new FakeCloudflare(baselineRulesInOrder()).install();
+    const first = await actuateWafEdgeSync(fullJob([...OWN_SOURCES]), envWithToken());
+    if (!first.ok) throw new Error(first.detail);
+    fake.writes = [];
+    fake.listWrites = [];
+    const again = await actuateWafEdgeSync(fullJob([...OWN_SOURCES]), envWithToken());
+    expect(again).toMatchObject({ ok: true, created: [], patched: [], deleted: [] });
+    expect(fake.writes).toEqual([]);
+    expect(fake.listWrites).toEqual([]);
+
+    const changedSources = ["192.0.2.11", "198.51.100.0/24", "2001:db8::/32"];
+    const changed = await actuateWafEdgeSync(fullJob(changedSources), envWithToken());
+    expect(changed).toMatchObject({ ok: true, created: [], deleted: [], ownSourcesExempt: 3 });
+    expect(writeLog(fake).sort()).toEqual(
+      [
+        `PATCH ${EDGE_ASN_CHALLENGE_RULE_DESCRIPTION}`,
+        `PATCH ${EDGE_BLOCK_LIST_RULE_DESCRIPTION}`,
+        `PATCH ${EDGE_CHALLENGE_LIST_RULE_DESCRIPTION}`,
+      ].sort(),
+    );
+    expect(ruleOf(fake, EDGE_BLOCK_LIST_RULE_DESCRIPTION)?.expression).toBe(
+      buildEdgeListRule("block", false, true, changedSources).expression,
+    );
+  });
+
+  it("an existing list rule the job does not name is rebuilt with the exemptions too", async () => {
+    const fake = new FakeCloudflare(baselineRulesInOrder()).install();
+    const withLists = validParams({ lists: { block: ["192.0.2.1"], challenge: [] }, cellEgressList: true });
+    const first = await actuateWafEdgeSync(withLists, envWithToken());
+    if (!first.ok) throw new Error(first.detail);
+    fake.writes = [];
+    const withoutLists = validParams({ baseline: baselineWith([...OWN_SOURCES]), cellEgressList: true });
+    const result = await actuateWafEdgeSync(withoutLists, envWithToken());
+    expect(result).toMatchObject({ ok: true, created: [], deleted: [] });
+    expect(writeLog(fake)).toEqual([`PATCH ${EDGE_BLOCK_LIST_RULE_DESCRIPTION}`, `PATCH ${EDGE_CHALLENGE_LIST_RULE_DESCRIPTION}`]);
+    expect(ruleOf(fake, EDGE_BLOCK_LIST_RULE_DESCRIPTION)?.expression).toBe(
+      `(ip.src in $doubleyoup_ban_block) and not cf.client.bot${CELL_EGRESS}${OWN_EXEMPTION}`,
+    );
+  });
+
+  it("the D10 skip-rule anchor and its report do not change", async () => {
+    const skipRule: FakeRule = {
+      id: "own-infra-skip",
+      description: "agency own infra",
+      expression: "ip.src in {192.0.2.200}",
+      action: "skip",
+      enabled: true,
+      action_parameters: { ruleset: "current" },
+    };
+    const fake = new FakeCloudflare([skipRule, ...baselineRulesInOrder()]).install();
+    const result = await actuateWafEdgeSync(fullJob([...OWN_SOURCES], { ownInfraSkipRuleId: skipRule.id }), envWithToken());
+    expect(result).toMatchObject({ ok: true, ownInfraSkipRule: "found", ownSourcesExempt: 3 });
+    expect(fake.customDescriptions().slice(0, 4)).toEqual([
+      "agency own infra",
+      EDGE_BLOCK_LIST_RULE_DESCRIPTION,
+      EDGE_CHALLENGE_LIST_RULE_DESCRIPTION,
+      EDGE_ASN_CHALLENGE_RULE_DESCRIPTION,
+    ]);
+    expect(fake.writes.some((write) => write.description === "agency own infra")).toBe(false);
+  });
+
+  it("worst case stays under the expression limit: 50 full-length IPv6 networks, 100 ten-digit ASNs, both list exemptions", () => {
+    const widest = Array.from(
+      { length: 50 },
+      (_, index) => `2001:db8:ffff:ffff:ffff:ffff:ffff:${(0xff00 + index * 2).toString(16)}/127`,
+    ).sort();
+    for (const source of widest) {
+      expect(canonicalEdgeIpReason(source), source).toBeNull();
+    }
+    expect(validateWafEdgeSyncParams(rawParams({ baseline: baselineWith(widest) })).ok).toBe(true);
+    const asns = Array.from({ length: 100 }, (_, index) => 4294967195 + index);
+    expect(validateWafEdgeSyncParams(rawParams({ asnChallenge: asns })).ok).toBe(true);
+    const asnRule = buildEdgeAsnChallengeRule(asns, true, true, widest).expression;
+    expect(asnRule).toContain(AGENCY_LIST);
+    expect(asnRule).toContain(CELL_EGRESS);
+    expect(asnRule.length).toBeLessThan(WAF_EXPRESSION_MAX_LENGTH);
+    for (const kind of EDGE_LIST_KINDS) {
+      expect(buildEdgeListRule(kind, true, true, widest).expression.length).toBeLessThan(WAF_EXPRESSION_MAX_LENGTH);
+    }
+  });
+
+  it("never logs an own-source value", async () => {
+    const logged: string[] = [];
+    for (const method of ["log", "warn", "error", "info", "debug"] as const) {
+      vi.spyOn(console, method).mockImplementation((...args: unknown[]) => {
+        logged.push(args.map(String).join(" "));
+      });
+    }
+    new FakeCloudflare(baselineRulesInOrder()).install();
+    const result = await actuateWafEdgeSync(fullJob([...OWN_SOURCES]), envWithToken());
+    expect(result.ok).toBe(true);
+    for (const line of logged) {
+      for (const source of OWN_SOURCES) {
+        expect(line).not.toContain(source);
+      }
     }
   });
 });

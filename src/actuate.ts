@@ -3416,6 +3416,11 @@ interface WafEdgeSyncApplied {
   botGuard: true;
   /** D10: where the list rules went. `found` = directly after the agency's own-infra skip rule. */
   ownInfraSkipRule: OwnInfraSkipRuleState;
+  /**
+   * doubleyoup#909: how many own sources the list rules and the ASN rule exempt (0 when the job has no
+   * `baseline.ownSources`). Never the values.
+   */
+  ownSourcesExempt: number;
   /** agency-orchestrator#132: the app-owned IP lists. Present only when the job carried `lists`. */
   lists?: WafEdgeSyncListsReport;
   /**
@@ -3956,9 +3961,10 @@ function desiredAsnChallengeRule(
   existing: CloudflareRulesetRule | undefined,
   cellEgressList: boolean,
   ipListReferenced: boolean,
+  ownSources: readonly string[],
 ): WafRule | null {
   if (asns !== undefined && asns.length > 0) {
-    return buildEdgeAsnChallengeRule(asns, cellEgressList, ipListReferenced);
+    return buildEdgeAsnChallengeRule(asns, cellEgressList, ipListReferenced, ownSources);
   }
   if (asns !== undefined) {
     return null;
@@ -4461,12 +4467,15 @@ async function syncCustomRules(
   };
   // agency-orchestrator#132: the list rules. A list the job names gets its rule; an existing list rule
   // stays (a job without that list leaves the list and its rule alone). Block before challenge.
+  // doubleyoup#909: the list rules and the ASN rule spare the cell egress list and the job's own sources.
+  // A rule the job does not name is rebuilt with them too, so every rule of the segment has the same text.
+  const ownSources = params.baseline.ownSources ?? [];
   const listRules: WafRule[] = [];
   for (const kind of EDGE_LIST_KINDS) {
     const jobNamesList = params.lists?.[kind] !== undefined;
     const ruleExists = existingBaseline.has(edgeListRuleDescription(kind));
     if (jobNamesList || ruleExists) {
-      listRules.push(buildEdgeListRule(kind, ipListReferenced));
+      listRules.push(buildEdgeListRule(kind, ipListReferenced, cellEgressList, ownSources));
     }
   }
   // doubleyoup#903: the ASN challenge rule, placed with the list rules (after them). Its definition
@@ -4476,6 +4485,7 @@ async function syncCustomRules(
     existingBaseline.get(EDGE_ASN_CHALLENGE_RULE_DESCRIPTION),
     cellEgressList,
     ipListReferenced,
+    ownSources,
   );
   if (asnChallengeRule !== null) {
     listRules.push(asnChallengeRule);
@@ -5098,6 +5108,7 @@ async function syncCustomRules(
     managedRuleset,
     botGuard: true,
     ownInfraSkipRule: ownInfraSkipRule.state,
+    ownSourcesExempt: ownSources.length,
     ...(params.lists !== undefined ? { lists: listsReport } : {}),
     wpAdminIpList: wpAdminIpList.report,
   };
