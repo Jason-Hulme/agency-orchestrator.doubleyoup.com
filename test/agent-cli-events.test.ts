@@ -541,7 +541,7 @@ describe("agent-cli op validators (twins of the app reasons)", () => {
     expect(validateAgentCliRemoveParams([])).toEqual({ ok: false, reason: "params must be a JSON object" });
     expect(validateAgentCliRemoveParams({ slug: "acme", sessionId: "sess0000000000000001", path: "/" })).toEqual({
       ok: false,
-      reason: "agent-cli-remove accepts only slug and sessionId",
+      reason: "agent-cli-remove accepts only slug, sessionId, gatewayAgentUrl and gatewayAgentToken",
     });
     expect(validateAgentCliRemoveParams({ slug: "a".repeat(28), sessionId: "sess0000000000000001" })).toEqual({
       ok: false,
@@ -553,12 +553,12 @@ describe("agent-cli op validators (twins of the app reasons)", () => {
     });
   });
 
-  it("agent-cli-event-key-install accepts only cellId", () => {
+  it("agent-cli-event-key-install accepts only cellId, gatewayAgentUrl and gatewayAgentToken", () => {
     expect(validateAgentCliEventKeyInstallParams({ cellId: CELL_A })).toEqual({ ok: true, params: { cellId: CELL_A } });
     expect(validateAgentCliEventKeyInstallParams(null)).toEqual({ ok: false, reason: "params must be a JSON object" });
     expect(validateAgentCliEventKeyInstallParams({ cellId: CELL_A, eventKey: "x" })).toEqual({
       ok: false,
-      reason: "agent-cli-event-key-install accepts only cellId",
+      reason: "agent-cli-event-key-install accepts only cellId, gatewayAgentUrl and gatewayAgentToken",
     });
     expect(validateAgentCliEventKeyInstallParams({ cellId: "CELL-A" })).toEqual({
       ok: false,
@@ -571,7 +571,7 @@ describe("agent-cli op validators (twins of the app reasons)", () => {
     const response = await actuate("agent-cli-event-key-install", { cellId: CELL_A, gatewayUrl: "https://evil.example" }, opEnv());
 
     expect(response.status).toBe(400);
-    expect(await response.json()).toMatchObject({ reason: "agent-cli-event-key-install accepts only cellId" });
+    expect(await response.json()).toMatchObject({ reason: "agent-cli-event-key-install accepts only cellId, gatewayAgentUrl and gatewayAgentToken" });
     expect(captured).toHaveLength(0);
   });
 });

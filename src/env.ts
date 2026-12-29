@@ -204,9 +204,12 @@ export interface Env {
   // agency-orchestrator#129 (planning/64 §6.2, §9): the agency's GATEWAY cell-agent, which runs the agent-cli
   // watcher. agent-cli-event-key-install posts the per-cell event key to `${CELL_GATEWAY_AGENT_URL}/agent-cli-event-key-install`
   // and agent-cli-remove posts to `/agent-cli-remove`, with `Authorization: Bearer ${CELL_GATEWAY_AGENT_TOKEN}`.
-  // The app's signed jobs of these two ops name no gateway, so this pair is the only target; there is NO fallback to
-  // CELL_AGENT_URL (the web node runs no watcher). Unset => both ops answer ok:false and send nothing. Use both or
-  // neither, set only as Worker secrets. Same v1 single-cell limit as CELL_AGENT_URL above.
+  // OPTIONAL fallback: a signed job of these two ops may carry its own gateway pair (gatewayAgentUrl +
+  // gatewayAgentToken, doubleyoup#1285), and then the job's pair wins and these secrets are not read. They are used
+  // only for a job without the pair (a platform older than those params). After a gateway replacement they can name
+  // the old node. There is NO fallback to CELL_AGENT_URL (the web node runs no watcher). No pair and these unset =>
+  // both ops answer ok:false and send nothing. Use both or neither, set only as Worker secrets. Same v1
+  // single-cell limit as CELL_AGENT_URL above.
   CELL_GATEWAY_AGENT_URL?: string;
   CELL_GATEWAY_AGENT_TOKEN?: string;
   // app#236 Zero Wire: the credentials of `software-inventory-get` (src/actuate-software-inventory.ts), for

@@ -10,16 +10,18 @@
 // with the old key are refused with the log line "event key mismatch" (agent-cli-events.ts), and app re-queues
 // this op for the agency's own cells (planning/64 §6.2 "Credential rotation"); its next run installs the new key.
 //
-// WHICH GATEWAY. The app twin params carry no gateway pair (unlike provision-ssh-keys, agency-orchestrator#22), so
-// both ops use the agency's CELL_GATEWAY_AGENT_URL + CELL_GATEWAY_AGENT_TOKEN. There is NO fallback to
-// CELL_AGENT_URL: that is the web node, which runs no watcher. Unset => ok:false, nothing is sent.
+// WHICH GATEWAY. A job may carry the gateway pair (gatewayAgentUrl + gatewayAgentToken, as provision-ssh-keys does,
+// agency-orchestrator#22): the pair wins and the secrets are not read. Without a pair the ops use the agency's
+// CELL_GATEWAY_AGENT_URL + CELL_GATEWAY_AGENT_TOKEN. After a gateway replacement those secrets can still name the
+// old node, so a current platform sends the pair. There is NO fallback to CELL_AGENT_URL: that is the web node,
+// which runs no watcher. No pair and no secrets => ok:false, nothing is sent.
 //
 // Each actuator runs only after index.ts::handleActuate verified the signature, spent the nonce and validated the
 // params. Each returns ok:false + detail for a failure and never throws. No detail repeats a token or the key.
 
 import type { Env } from "./env.js";
 import type { ActuateContext } from "./ops.js";
-import type { AgentCliEventKeyInstallParams, AgentCliRemoveParams } from "./dispatch-params-agent-cli.js";
+import type { AgentCliEventKeyInstallParams, AgentCliGatewayPair, AgentCliRemoveParams } from "./dispatch-params-agent-cli.js";
 import { AGENT_CLI_ROUTE_PREFIX, deriveAgentCliEventKey } from "./agent-cli-events.js";
 import { agentEdgeLockRefusalDetail, readBodyCapped } from "./actuate.js";
 import { isUsableClientSecret } from "./session-gate/caller-key.js";
@@ -29,7 +31,25 @@ import { errorMessage, stripTrailingSlash } from "./util.js";
 const GATEWAY_RESPONSE_MAX_BYTES = 64 * 1024;
 const GATEWAY_ERROR_DETAIL_MAX_CHARS = 300;
 const GATEWAY_NOT_CONFIGURED =
-  "CELL_GATEWAY_AGENT_URL and CELL_GATEWAY_AGENT_TOKEN are not both set, so the cell's gateway cell-agent is unknown; nothing was sent. Set both as Worker secrets.";
+  "the job names no gateway cell-agent, and CELL_GATEWAY_AGENT_URL and CELL_GATEWAY_AGENT_TOKEN are not both set, so the cell's gateway cell-agent is unknown; nothing was sent. Set both as Worker secrets.";
+
+type GatewayTarget = { url: string; token: string };
+
+/**
+ * The job's gateway pair when it has one (the validator guarantees both or neither); otherwise the Worker secrets.
+ * The secrets are read only when the job has no pair.
+ */
+function resolveGatewayTarget(params: AgentCliGatewayPair, env: Env): GatewayTarget | null {
+  if (params.gatewayAgentUrl !== undefined && params.gatewayAgentToken !== undefined) {
+    return { url: params.gatewayAgentUrl, token: params.gatewayAgentToken };
+  }
+  const secretUrl = env.CELL_GATEWAY_AGENT_URL;
+  const secretToken = env.CELL_GATEWAY_AGENT_TOKEN;
+  if (!secretUrl || !secretToken) {
+    return null;
+  }
+  return { url: secretUrl, token: secretToken };
+}
 
 export type AgentCliEventKeyInstallResult =
   | { ok: true; op: "agent-cli-event-key-install"; cellId: string }
@@ -86,7 +106,7 @@ async function callGatewayAgent(gatewayUrl: string, gatewayToken: string, endpoi
   }
   if (response.status === 401 || response.status === 403) {
     await response.body?.cancel().catch(() => {});
-    return { ok: false, detail: "the gateway cell-agent rejected CELL_GATEWAY_AGENT_TOKEN (bearer auth failed)." };
+    return { ok: false, detail: "the gateway cell-agent rejected the gateway bearer token (bearer auth failed)." };
   }
 
   const read = await readBodyCapped(response, GATEWAY_RESPONSE_MAX_BYTES);
@@ -131,9 +151,8 @@ export async function actuateAgentCliEventKeyInstall(
   if (!isUsableClientSecret(clientSecret)) {
     return { ok: false, op, cellId, detail: "DY_CLIENT_SECRET is not set or too short to derive an event key; nothing was sent." };
   }
-  const gatewayUrl = env.CELL_GATEWAY_AGENT_URL;
-  const gatewayToken = env.CELL_GATEWAY_AGENT_TOKEN;
-  if (!gatewayUrl || !gatewayToken) {
+  const gatewayTarget = resolveGatewayTarget(params, env);
+  if (gatewayTarget === null) {
     return { ok: false, op, cellId, detail: GATEWAY_NOT_CONFIGURED };
   }
 
@@ -149,7 +168,7 @@ export async function actuateAgentCliEventKeyInstall(
     eventUrl: stripTrailingSlash(context.workerOrigin) + AGENT_CLI_ROUTE_PREFIX,
   };
 
-  const outcome = await callGatewayAgent(gatewayUrl, gatewayToken, "/agent-cli-event-key-install", requestBody);
+  const outcome = await callGatewayAgent(gatewayTarget.url, gatewayTarget.token, "/agent-cli-event-key-install", requestBody);
   if (!outcome.ok) {
     return { ok: false, op, cellId, detail: outcome.detail };
   }
@@ -165,13 +184,12 @@ export async function actuateAgentCliRemove(params: AgentCliRemoveParams, env: E
   const { slug, sessionId } = params;
   const op = "agent-cli-remove";
 
-  const gatewayUrl = env.CELL_GATEWAY_AGENT_URL;
-  const gatewayToken = env.CELL_GATEWAY_AGENT_TOKEN;
-  if (!gatewayUrl || !gatewayToken) {
+  const gatewayTarget = resolveGatewayTarget(params, env);
+  if (gatewayTarget === null) {
     return { ok: false, op, slug, sessionId, detail: GATEWAY_NOT_CONFIGURED };
   }
 
-  const outcome = await callGatewayAgent(gatewayUrl, gatewayToken, "/agent-cli-remove", { slug, sessionId });
+  const outcome = await callGatewayAgent(gatewayTarget.url, gatewayTarget.token, "/agent-cli-remove", { slug, sessionId });
   if (!outcome.ok) {
     return { ok: false, op, slug, sessionId, detail: outcome.detail };
   }
