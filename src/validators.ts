@@ -10,6 +10,7 @@
 
 import type { Env } from "./env.js";
 import { probeAnalyticsScope, type AnalyticsScopeReport } from "./actuate-zone-cache-stats.js";
+import { probeTieredCacheScope, type TieredCacheScopeReport } from "./actuate-tiered-cache.js";
 import { signS3Request } from "./sigv4.js";
 import { errorMessage, extractXmlTag, isWorkerScriptName, stripTrailingSlash } from "./util.js";
 import { probeCustomHostnameScope, type CustomHostnameScopeReport } from "./actuate-custom-hostname.js";
@@ -61,6 +62,11 @@ export interface ValidationResult {
   brandedMedia?: BrandedMediaScopeReport;
   /** cfDns only: Analytics Read is advisory and never changes `ok` or blocks onboarding. */
   analytics?: AnalyticsScopeReport;
+  /**
+   * cfDns only (agency-orchestrator#261): the Smart Tiered Cache setting of the first zone, read once. ADVISORY —
+   * it never changes `ok`, and a token without Zone Settings keeps working for every other op.
+   */
+  tieredCache?: TieredCacheScopeReport;
 }
 
 /**
@@ -982,13 +988,16 @@ export async function validateCfDns(env: Env): Promise<ValidationResult> {
         // hub#133 branded media: the SSL, Workers Routes and Workers KV scopes, one row. Same non-fatal pattern.
         const brandedMedia = await probeBrandedMediaScope(env.CF_DNS_API_TOKEN, customHostnames, workers.report.routes, env);
         const analytics = await probeAnalyticsScope(env);
+        // agency-orchestrator#261: the tiered-cache-set op's setting, one read-only GET. Advisory and non-fatal.
+        const tieredCache = await probeTieredCacheScope(env.CF_DNS_API_TOKEN, body.result[0]?.id);
         return {
           ok: true,
-          detail: `Cloudflare DNS token valid${zoneName ? ` — can read zone ${zoneName}` : ""}. DNS edit permission is exercised on the first DNS dispatch. ${tunnelStatus} ${cacheRulesStatus} ${wafRulesStatus} ${accountListsStatus} ${transformRulesStatus} ${customHostnames.detail} ${workers.detail} ${brandedMedia.detail} ${analytics.detail}`,
+          detail: `Cloudflare DNS token valid${zoneName ? ` — can read zone ${zoneName}` : ""}. DNS edit permission is exercised on the first DNS dispatch. ${tunnelStatus} ${cacheRulesStatus} ${wafRulesStatus} ${accountListsStatus} ${transformRulesStatus} ${customHostnames.detail} ${workers.detail} ${brandedMedia.detail} ${analytics.detail} ${tieredCache.detail}`,
           customHostnames,
           workersScope: workers.report,
           brandedMedia: brandedMedia.report,
           analytics,
+          tieredCache,
         };
       }
       return {

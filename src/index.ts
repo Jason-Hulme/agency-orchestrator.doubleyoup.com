@@ -18,6 +18,7 @@
 //                     dns-record-upsert (upsert a record in an agency zone),
 //                     cache-purge (purge an agency zone's cache), cache-rule-upsert
 //                     (the one "edge page cache" Cache Rule in an agency zone),
+//                     tiered-cache-set (Smart Tiered Cache on or off for an agency zone),
 //                     waf-rule-upsert (the edge-defense baseline in an agency zone: five
 //                     WAF custom rules — country block, WP admin/login geo-lockdown, login
 //                     managed-challenge, front-end geo challenge, the cell-agent host skip —

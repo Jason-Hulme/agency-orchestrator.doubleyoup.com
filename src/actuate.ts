@@ -1235,7 +1235,8 @@ export async function resolveZoneId(
   zoneName: string,
   signal?: AbortSignal,
 ): Promise<
-  { id: string; planLegacyId: string | null; accountId: string | null } | { error: string; zoneNotVisible?: true }
+  | { id: string; planLegacyId: string | null; accountId: string | null }
+  | { error: string; zoneNotVisible?: true; tokenDenied?: true }
 > {
   const query = new URLSearchParams({ name: zoneName, per_page: "2" });
   // A read: retried on a network error, 5xx and 429 (hub#686). Every session-open op resolves its zone here.
@@ -1250,9 +1251,11 @@ export async function resolveZoneId(
 
   if (response.status === 401 || response.status === 403) {
     await response.text().catch(() => "");
+    // `tokenDenied` lets tiered-cache-set report token-scope-missing, not zone-unavailable. Other callers ignore it.
     return {
       error:
         "Cloudflare rejected CF_DNS_API_TOKEN — it needs Zone:Read + Zone:DNS:Edit on the target zone(s).",
+      tokenDenied: true,
     };
   }
 

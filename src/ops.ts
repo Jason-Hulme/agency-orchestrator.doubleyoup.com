@@ -22,6 +22,8 @@
 // idempotent — each treats Google's 409 alreadyExists as success so a half-built cell resumes on
 // re-run (planning/34). `cache-rule-upsert` is idempotent too: it finds the one "edge page cache"
 // rule by its stable description and PATCHes it only on drift, so a re-run converges.
+// `tiered-cache-set` (actuate-tiered-cache.ts) reads the two Cloudflare tiered-cache settings and PATCHes only a
+// setting that differs, so a re-run writes nothing.
 // `waf-rule-upsert` is idempotent for the same reason, over FIVE rules: each edge-defense rule is
 // found by its exact description and PATCHed only on drift, and (when the job includes it) only the
 // Managed Ruleset execute rule this op owns is created or switched on/off — so a re-run converges,
@@ -132,6 +134,8 @@
 // node's inventory report, directly or through its cell's relay.
 
 import type { Env } from "./env.js";
+import { actuateTieredCacheSet, type TieredCacheSetResult } from "./actuate-tiered-cache.js";
+import { validateTieredCacheSetParams, type TieredCacheSetParams } from "./dispatch-params-tiered-cache.js";
 import { actuateZoneCacheStats, type ZoneCacheStatsResult } from "./actuate-zone-cache-stats.js";
 import { validateZoneCacheStatsParams, type ZoneCacheStatsParams } from "./dispatch-params-zone-cache-stats.js";
 import { actuateCfGraphqlRead, type CfGraphqlReadResult } from "./actuate-cf-graphql-read.js";
@@ -485,7 +489,7 @@ export interface ActuateContext {
 /** A fully-typed op definition: validate/actuate agree on the params type P. */
 interface OpDefinition<P> {
   validateParams(raw: unknown): ParamsVerdict<P>;
-  actuate(params: P, env: Env, context?: ActuateContext): Promise<ActuateResult | HostOpResult | HostSessionOpResult | ZoneCacheStatsResult | CfGraphqlReadResult | IpLockOpResult | AgentCliOpResult | SoftwareInventoryGetResult>;
+  actuate(params: P, env: Env, context?: ActuateContext): Promise<ActuateResult | HostOpResult | HostSessionOpResult | ZoneCacheStatsResult | TieredCacheSetResult | CfGraphqlReadResult | IpLockOpResult | AgentCliOpResult | SoftwareInventoryGetResult>;
 }
 
 /**
@@ -495,7 +499,7 @@ interface OpDefinition<P> {
  */
 export interface RegisteredOp {
   validateParams(raw: unknown): ParamsVerdict<unknown>;
-  actuate(params: unknown, env: Env, context?: ActuateContext): Promise<ActuateResult | HostOpResult | HostSessionOpResult | ZoneCacheStatsResult | CfGraphqlReadResult | IpLockOpResult | AgentCliOpResult | SoftwareInventoryGetResult>;
+  actuate(params: unknown, env: Env, context?: ActuateContext): Promise<ActuateResult | HostOpResult | HostSessionOpResult | ZoneCacheStatsResult | TieredCacheSetResult | CfGraphqlReadResult | IpLockOpResult | AgentCliOpResult | SoftwareInventoryGetResult>;
 }
 
 function defineOp<P>(definition: OpDefinition<P>): RegisteredOp {
@@ -535,6 +539,10 @@ export const DISPATCH_OP_REGISTRY: Record<DispatchOp, RegisteredOp> = {
   "cache-rule-upsert": defineOp<CacheRuleUpsertParams>({
     validateParams: validateCacheRuleUpsertParams,
     actuate: (params, env) => actuateCacheRuleUpsert(params, env),
+  }),
+  "tiered-cache-set": defineOp<TieredCacheSetParams>({
+    validateParams: validateTieredCacheSetParams,
+    actuate: (params, env) => actuateTieredCacheSet(params, env),
   }),
   "tracking-param-rule-upsert": defineOp<TrackingParamRuleUpsertParams>({
     validateParams: validateTrackingParamRuleUpsertParams,

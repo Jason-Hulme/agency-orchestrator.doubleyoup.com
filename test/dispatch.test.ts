@@ -1371,6 +1371,7 @@ describe("per-op params validation (Worker side — twin of the app's rules)", (
       "r2-site-key-install",
       "r2-site-key-revoke",
       "software-inventory-get",
+      "tiered-cache-set",
       "tracking-param-rule-upsert",
       "waf-cell-ip-audit",
       "waf-edge-sync",

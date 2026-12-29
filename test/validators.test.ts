@@ -512,12 +512,18 @@ describe("validateCfDns", () => {
         match: (u) => u === "https://api.cloudflare.com/client/v4/graphql",
         respond: () => jsonResponse({ data: { viewer: { zones: [{ all: [], cached: [], origin: [] }] } } }),
       },
+      // agency-orchestrator#261: the advisory Smart Tiered Cache probe, one read-only GET of the first zone.
+      {
+        match: (u) => u === "https://api.cloudflare.com/client/v4/zones/z1/cache/tiered_cache_smart_topology_enable",
+        respond: () => jsonResponse({ success: true, result: { id: "tiered_cache_smart_topology_enable", value: "on" } }),
+      },
     ]);
     vi.stubGlobal("fetch", fetchMock);
     const result = await validateCfDns({ ...baseEnv, CF_DNS_API_TOKEN: "cf-dns-token", DY_WORKER_NAME: "example-agency" });
     expect(result.ok).toBe(true);
     expect(result.detail).toContain("jasonhulme.com");
     expect(result.analytics).toMatchObject({ canReadAnalytics: true });
+    expect(result.tieredCache).toMatchObject({ state: "on" });
     expect(result.detail).toMatch(/edit permission is exercised on the first DNS dispatch/i);
     // The tunnel-scope probe folded its OK status into the detail.
     expect(result.detail).toMatch(/Tunnel management: OK/i);
@@ -549,8 +555,8 @@ describe("validateCfDns", () => {
     // probe, the two Transform Rules probes, the Workers probes (the account read again, scripts,
     // routes) and the branded-media probes (the account read again, KV namespaces), all GETs with the
     // bearer, plus the Analytics probe (zone discovery GET, one GraphQL query POST, which reads and
-    // never writes).
-    expect(fetchMock.mock.calls.length).toBe(14);
+    // never writes), and the Smart Tiered Cache probe (one GET).
+    expect(fetchMock.mock.calls.length).toBe(15);
     for (const call of fetchMock.mock.calls) {
       const [url, init] = call as unknown as [string, RequestInit | undefined];
       let expectedMethod = "GET";
