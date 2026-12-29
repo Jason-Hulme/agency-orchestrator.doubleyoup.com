@@ -143,6 +143,7 @@ import {
   WAF_AGENT_LOCK_DESCRIPTION,
   workerZoneFromOrigin,
   classifyWafRuleDescription,
+  looksLikePlatformRuleDescription,
   edgeChunkClauseBudget,
   edgeChunkDescription,
   planStickyChunks,
@@ -3335,7 +3336,9 @@ export async function actuateWafRuleUpsert(params: WafRuleUpsertParams, env: Env
 // did, so a refusal there never leaves rate limiting on when the job switched it off (A10).
 //
 // FOREIGN rules are never written, moved or deleted. Inserting and moving ours shifts their indexes,
-// but never their order relative to each other. No baseline rule is ever deleted (Amendment A2),
+// but never their order relative to each other. A foreign rule whose description starts with
+// `doubleyoup-` (renamed, retired, orphaned, or from a newer release) is also reported in
+// `unknownPlatformRules` and logged, so an operator can delete a leftover by hand (doubleyoup#916). No baseline rule is ever deleted (Amendment A2),
 // except a later copy of one (A10).
 //
 // IDEMPOTENT: rules are found by exact description, written only on drift, and a re-run after a
@@ -3390,6 +3393,11 @@ export interface WafEdgeSyncRateLimitReport {
   patched: string[];
   deleted: string[];
   omittedClauses: string[];
+  /**
+   * doubleyoup#916: the descriptions of the rate-limit rules that start with `doubleyoup-` but are not
+   * one of our two. Never written or deleted. Present only when there is at least one.
+   */
+  unknownPlatformRules?: string[];
 }
 
 /** The custom-phase part of a run that applied every custom rule. */
@@ -3405,6 +3413,12 @@ interface WafEdgeSyncApplied {
   foreign: WafEdgeSyncRuleReport[];
   /** Enabled `skip` rules (foreign, or legacy `doubleyoup-geo:*`) above at least one of ours. */
   preempting: WafEdgeSyncRuleReport[];
+  /**
+   * doubleyoup#916: the foreign rules whose description starts with `doubleyoup-` (a renamed or retired
+   * rule, an orphan, or a rule of a newer release). Also in `foreign`, and never written or deleted:
+   * reported so the app or an operator can decide. Present only when there is at least one.
+   */
+  unknownPlatformRules?: WafEdgeSyncRuleReport[];
   created: string[];
   patched: string[];
   deleted: string[];
@@ -5086,7 +5100,7 @@ async function syncCustomRules(
     plan,
     cap,
     reservedSlots: params.reservedSlots,
-    ...describeRulesAfterSync(ruleset),
+    ...describeRulesAfterSync(ruleset, zoneName),
     created,
     patched,
     deleted,
@@ -5164,16 +5178,25 @@ async function reconcileEdgeRateLimit(input: EdgeRateLimitInput): Promise<WafEdg
   const patched: string[] = [];
   const deleted: string[] = [];
   let omittedClauses: string[] = [];
-  const report = (): WafEdgeSyncRateLimitReport => ({ ok: true, created, patched, deleted, omittedClauses });
-  const failure = (code: WafEdgeSyncRateLimitCode, detail: string): WafEdgeSyncRateLimitReport => ({
-    ok: false,
-    code,
-    detail,
-    created: [...created],
-    patched: [...patched],
-    deleted: [...deleted],
-    omittedClauses: [...omittedClauses],
-  });
+  const unknownPlatformRules: string[] = [];
+  // Adds the unknown `doubleyoup-*` rules only when there are some, so a usual report keeps its shape.
+  const withUnknownPlatformRules = (rateLimitReport: WafEdgeSyncRateLimitReport): WafEdgeSyncRateLimitReport => {
+    if (unknownPlatformRules.length === 0) {
+      return rateLimitReport;
+    }
+    return { ...rateLimitReport, unknownPlatformRules: [...unknownPlatformRules] };
+  };
+  const report = (): WafEdgeSyncRateLimitReport => withUnknownPlatformRules({ ok: true, created, patched, deleted, omittedClauses });
+  const failure = (code: WafEdgeSyncRateLimitCode, detail: string): WafEdgeSyncRateLimitReport =>
+    withUnknownPlatformRules({
+      ok: false,
+      code,
+      detail,
+      created: [...created],
+      patched: [...patched],
+      deleted: [...deleted],
+      omittedClauses: [...omittedClauses],
+    });
 
   // 1. Build our two rules (pure) when the job carries thresholds; a threshold the plan does not
   //    allow is refused here, before any rate-limit write.
@@ -5250,6 +5273,9 @@ async function reconcileEdgeRateLimit(input: EdgeRateLimitInput): Promise<WafEdg
     const description = rule.description ?? "";
     if (!RATE_LIMIT_DESCRIPTIONS.includes(description)) {
       foreignCount += 1;
+      if (looksLikePlatformRuleDescription(description)) {
+        unknownPlatformRules.push(description);
+      }
       continue;
     }
     if (typeof rule.id !== "string" || rule.id.length === 0) {
@@ -5260,6 +5286,9 @@ async function reconcileEdgeRateLimit(input: EdgeRateLimitInput): Promise<WafEdg
       continue;
     }
     ours.set(description, rule);
+  }
+  if (unknownPlatformRules.length > 0) {
+    logUnknownPlatformRules(input.zoneName, "rate-limit", unknownPlatformRules);
   }
 
   // Deletes every later copy of one of our rules. Called after the kept rules carry their definition.
@@ -5485,11 +5514,18 @@ function predecessorIdFor(desiredRules: readonly DesiredSyncRule[], index: numbe
   return (desiredRules[index - 1] as DesiredSyncRule).ruleId;
 }
 
-/** The result's view of the phase after the run: the rule count, the foreign rules and the pre-empting skips. */
-function describeRulesAfterSync(ruleset: CloudflareRuleset): {
+/**
+ * The result's view of the phase after the run: the rule count, the foreign rules, the pre-empting skips
+ * and, when there are any, the foreign rules whose description looks like the platform's (doubleyoup#916).
+ */
+function describeRulesAfterSync(
+  ruleset: CloudflareRuleset,
+  zoneName: string,
+): {
   rulesUsed: number;
   foreign: WafEdgeSyncRuleReport[];
   preempting: WafEdgeSyncRuleReport[];
+  unknownPlatformRules?: WafEdgeSyncRuleReport[];
 } {
   const rules = ruleset.rules ?? [];
   let lastOurIndex = -1;
@@ -5501,6 +5537,7 @@ function describeRulesAfterSync(ruleset: CloudflareRuleset): {
   }
   const foreign: WafEdgeSyncRuleReport[] = [];
   const preempting: WafEdgeSyncRuleReport[] = [];
+  const unknownPlatformRules: WafEdgeSyncRuleReport[] = [];
   for (let index = 0; index < rules.length; index += 1) {
     const rule = rules[index] as CloudflareRulesetRule;
     const owner = classifyWafRuleDescription(rule.description).owner;
@@ -5512,6 +5549,9 @@ function describeRulesAfterSync(ruleset: CloudflareRuleset): {
     if (owner === "foreign") {
       foreign.push(report);
     }
+    if (owner === "foreign" && looksLikePlatformRuleDescription(rule.description)) {
+      unknownPlatformRules.push(report);
+    }
     // An enabled skip above one of ours can stop our rule from running for the traffic it matches.
     // Reported only: a foreign rule is never moved, and a legacy one goes only with retireLegacy.
     const canPreempt = owner === "foreign" || owner === "legacy";
@@ -5519,7 +5559,23 @@ function describeRulesAfterSync(ruleset: CloudflareRuleset): {
       preempting.push(report);
     }
   }
-  return { rulesUsed: rules.length, foreign, preempting };
+  if (unknownPlatformRules.length === 0) {
+    return { rulesUsed: rules.length, foreign, preempting };
+  }
+  logUnknownPlatformRules(zoneName, "custom", unknownPlatformRules.map((report) => report.description));
+  return { rulesUsed: rules.length, foreign, preempting, unknownPlatformRules };
+}
+
+/**
+ * doubleyoup#916: one log line for the `doubleyoup-*` rules of a phase that this release does not own.
+ * They stay in the zone (they count as foreign and are never written), so the line is the operator's
+ * cue to delete a leftover by hand, or to update a fork that is behind the release that wrote them.
+ */
+function logUnknownPlatformRules(zoneName: string, phase: "custom" | "rate-limit", descriptions: readonly string[]): void {
+  console.warn(
+    `waf-edge-sync ${zoneName}: ${descriptions.length} ${phase} rule(s) look like the platform's but are not known to ` +
+      `this release, so they were left in place: ${descriptions.join(", ")}`,
+  );
 }
 
 // ── wp-cli ─────────────────────────────────────────────────────────────────────────────

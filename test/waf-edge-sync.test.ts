@@ -2056,6 +2056,44 @@ describe("waf-edge-sync: actuation", () => {
     expect(fake.writes).toEqual([]);
   });
 
+  it("reports and logs unknown doubleyoup-* rules, and never writes, moves or deletes them (doubleyoup#916)", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const initial: FakeRule[] = [
+      { id: "u-old-list", description: "doubleyoup-edge-list-old", expression: "ip.src in $doubleyoup_old", action: "block", enabled: true },
+      { id: "u-near-chunk", description: "doubleyoup-edge-block:01", expression: "ip.src in {192.0.2.9}", action: "block", enabled: true },
+      { id: "f-agency", description: "agency-allow-office", expression: "ip.src in {203.0.113.0/24}", action: "skip", action_parameters: { ruleset: "current" }, enabled: true },
+      ...baselineRulesInOrder(),
+    ];
+    const fake = new FakeCloudflare(initial).install();
+    const result = await actuateWafEdgeSync(validParams({}), envWithToken());
+    if (!result.ok) throw new Error(result.detail);
+
+    const unknownIds = ["u-old-list", "u-near-chunk"];
+    const after = fake.customRules ?? [];
+    for (const id of unknownIds) {
+      expect(after.find((rule) => rule.id === id)).toEqual(initial.find((rule) => rule.id === id));
+    }
+    for (const write of fake.writes) {
+      expect(unknownIds).not.toContain(write.ruleId);
+    }
+    const positionOf = (id: string) => after.findIndex((rule) => rule.id === id) + 1;
+    expect(result.unknownPlatformRules).toEqual([
+      { description: "doubleyoup-edge-list-old", action: "block", position: positionOf("u-old-list") },
+      { description: "doubleyoup-edge-block:01", action: "block", position: positionOf("u-near-chunk") },
+    ]);
+    // Still foreign: they count against the rule cap like any other rule we do not own.
+    expect(result.foreign.map((report) => report.description)).toEqual(["doubleyoup-edge-list-old", "doubleyoup-edge-block:01", "agency-allow-office"]);
+    expect(warn.mock.calls.flat().join("\n")).toMatch(/2 custom rule\(s\) .*doubleyoup-edge-list-old, doubleyoup-edge-block:01/);
+    warn.mockRestore();
+
+    // A zone with no such rule keeps the result's usual shape.
+    new FakeCloudflare(baselineRulesInOrder()).install();
+    const cleanResult = await actuateWafEdgeSync(validParams({}), envWithToken());
+    if (!cleanResult.ok) throw new Error(cleanResult.detail);
+    expect(cleanResult).not.toHaveProperty("unknownPlatformRules");
+    expect(cleanResult.rateLimit).not.toHaveProperty("unknownPlatformRules");
+  });
+
   it("never writes, moves or deletes a FOREIGN rule; reports each one and the skips that can pre-empt ours", async () => {
     const bodies = baselineBodies();
     const initial: FakeRule[] = [
@@ -2785,6 +2823,22 @@ describe("waf-edge-sync: rate limiting (Amendment A7)", () => {
     const again = await actuateWafEdgeSync(params, envWithToken());
     expect(again.ok).toBe(true);
     expect(fake.writes).toEqual([]);
+  });
+
+  it("reports unknown doubleyoup-* rate-limit rules and never writes them (doubleyoup#916)", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const fake = new FakeCloudflare(baselineRulesInOrder());
+    fake.plan = "business";
+    const leftover = { ...foreignRateLimitRule("u1"), description: "doubleyoup-ratelimit-old" };
+    fake.rateLimitRules = cloneRules([leftover, foreignRateLimitRule("f1")]);
+    fake.install();
+    const result = await actuateWafEdgeSync(validParams({ rateLimit: RATE_LIMIT_ON }), envWithToken());
+    if (!result.ok) throw new Error(result.detail);
+    expect(result.rateLimit).toMatchObject({ ok: true, unknownPlatformRules: ["doubleyoup-ratelimit-old"] });
+    expect((fake.rateLimitRules ?? [])[0]).toEqual(leftover);
+    for (const write of fake.writes) expect(write.ruleId).not.toBe("u1");
+    expect(warn.mock.calls.flat().join("\n")).toMatch(/1 rate-limit rule\(s\) .*doubleyoup-ratelimit-old/);
+    warn.mockRestore();
   });
 
   it("appends to a phase that holds foreign rules and never writes one of them (Business: 5 slots)", async () => {
