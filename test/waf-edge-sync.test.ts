@@ -6331,6 +6331,7 @@ describe("waf-edge-sync: the agency IP list exempts every rule (agency-orchestra
     const result = await actuateWafEdgeSync(validParams({ baseline: MANAGED_ON }), envWithToken());
     if (!result.ok) throw new Error(result.detail);
     expect(result.managedRuleset).toBe("already-deployed");
+    expect(result.managedRulesetIpListGap).toBeUndefined();
     expect(fake.writes.filter((write) => write.phase === "managed").map((write) => `${write.method} ${write.description}`)).toEqual([
       `PATCH ${MANAGED_RULESET_RULE_DESCRIPTION}`,
     ]);
@@ -6374,9 +6375,99 @@ describe("waf-edge-sync: the agency IP list exempts every rule (agency-orchestra
     theirs.lists = [agencyIpList()];
     theirs.managedRules = [{ ...foreign }];
     theirs.install();
-    await actuateWafEdgeSync(validParams({ baseline: MANAGED_ON }), envWithToken());
+    const theirsResult = await actuateWafEdgeSync(validParams({ baseline: MANAGED_ON }), envWithToken());
     expect(theirs.writes.filter((write) => write.phase === "managed")).toEqual([]);
     expect(theirs.managedRules).toEqual([foreign]);
+    // The listed IPs still meet the Managed Ruleset through it: the result says so.
+    expect(theirsResult).toMatchObject({ ok: true, managedRuleset: "already-deployed", managedRulesetIpListGap: true });
+    vi.restoreAllMocks();
+
+    // Without the agency IP list there is nothing to exempt, so no gap is reported.
+    const noList = new FakeCloudflare(baselineRulesInOrder());
+    noList.plan = "business";
+    noList.lists = [];
+    noList.managedRules = [{ ...foreign }];
+    noList.install();
+    const noListResult = await actuateWafEdgeSync(validParams({ baseline: MANAGED_ON }), envWithToken());
+    if (!noListResult.ok) throw new Error(noListResult.detail);
+    expect(noListResult.managedRulesetIpListGap).toBeUndefined();
+    vi.restoreAllMocks();
+
+    // Our rule with a hand-set expression is kept as it is, and the gap is reported.
+    const handSet = new FakeCloudflare(baselineRulesInOrder());
+    handSet.plan = "business";
+    handSet.lists = [agencyIpList()];
+    handSet.managedRules = [
+      { id: "m2", description: MANAGED_RULESET_RULE_DESCRIPTION, expression: "http.host eq \"a.example\"", action: "execute", action_parameters: { id: CLOUDFLARE_MANAGED_RULESET_ID }, enabled: true },
+    ];
+    handSet.install();
+    const handSetResult = await actuateWafEdgeSync(validParams({ baseline: MANAGED_ON }), envWithToken());
+    expect(handSetResult).toMatchObject({ ok: true, managedRuleset: "already-deployed", managedRulesetIpListGap: true });
+  });
+
+  it("reports the Managed Ruleset IP-list gap across every active execute rule, and clears it after the documented repair (doubleyoup#1119)", async () => {
+    const exemption = " and not (ip.src in $doubleyoup_wpadmin_allow_ips)";
+    const managedOff = { ...(rawParams().baseline as object), includeManagedRuleset: true, enabled: false };
+    const foreignRule = (expression: string, enabled: boolean): FakeRule => ({
+      id: "m9",
+      description: "hand managed",
+      expression,
+      action: "execute",
+      action_parameters: { id: CLOUDFLARE_MANAGED_RULESET_ID },
+      enabled,
+    });
+    const ourRule = (expression: string, enabled: boolean): FakeRule => ({
+      id: "m1",
+      description: MANAGED_RULESET_RULE_DESCRIPTION,
+      expression,
+      action: "execute",
+      action_parameters: { id: CLOUDFLARE_MANAGED_RULESET_ID },
+      enabled,
+    });
+    const runWith = async (managedRules: FakeRule[], baseline: object) => {
+      const fake = new FakeCloudflare(baselineRulesInOrder());
+      fake.plan = "business";
+      fake.lists = [agencyIpList()];
+      fake.managedRules = managedRules;
+      fake.install();
+      const result = await actuateWafEdgeSync(validParams({ baseline }), envWithToken());
+      if (!result.ok) throw new Error(result.detail);
+      vi.restoreAllMocks();
+      return { result, fake };
+    };
+
+    // The foreign rule after the README repair: no gap, no write to it.
+    const repaired = foreignRule(`true${exemption}`, true);
+    const repairedRun = await runWith([{ ...repaired }], MANAGED_ON);
+    expect(repairedRun.result.managedRulesetIpListGap).toBeUndefined();
+    expect(repairedRun.fake.managedRules).toEqual([repaired]);
+
+    // The same repair with a host expression in front of the clause.
+    const repairedWithHost = foreignRule(`http.host eq "a.example"${exemption}`, true);
+    const repairedHostRun = await runWith([{ ...repairedWithHost }], MANAGED_ON);
+    expect(repairedHostRun.result.managedRulesetIpListGap).toBeUndefined();
+
+    // Our hand-set expression after the same repair: no gap either.
+    const ourRepaired = await runWith([ourRule(`http.host eq "a.example"${exemption}`, true)], MANAGED_ON);
+    expect(ourRepaired.result.managedRulesetIpListGap).toBeUndefined();
+
+    // Our canonical rule next to an active foreign rule without the exemption: the gap shows.
+    const coexist = await runWith([ourRule(`true${exemption}`, true), foreignRule("true", true)], MANAGED_ON);
+    expect(coexist.result).toMatchObject({ managedRuleset: "already-deployed", managedRulesetIpListGap: true });
+    expect(coexist.fake.managedRules?.[1]).toEqual(foreignRule("true", true));
+
+    // Rollback of ours while the foreign rule stays on: the gap still shows, the foreign rule is untouched.
+    const rollback = await runWith([ourRule(`true${exemption}`, true), foreignRule("true", true)], managedOff);
+    expect(rollback.result).toMatchObject({ managedRuleset: "disabled", managedRulesetIpListGap: true });
+    expect(rollback.fake.managedRules?.[1]).toEqual(foreignRule("true", true));
+
+    // Rollback with only a foreign rule that is on: not-ours, and the gap shows.
+    const foreignOnly = await runWith([foreignRule("true", true)], managedOff);
+    expect(foreignOnly.result).toMatchObject({ managedRuleset: "not-ours", managedRulesetIpListGap: true });
+
+    // A disabled foreign rule is no gap.
+    const foreignOff = await runWith([ourRule(`true${exemption}`, true), foreignRule("true", false)], MANAGED_ON);
+    expect(foreignOff.result.managedRulesetIpListGap).toBeUndefined();
   });
 
   it("rate limiting: Business and up exclude the list as the last clause; Free and Pro omit it and name it agencyIpList", async () => {
