@@ -194,19 +194,40 @@ export const EDGE_ASN_CHALLENGE_RULE_DESCRIPTION = "doubleyoup-edge-asn-challeng
  * (agency-orchestrator#220) spares the cell egress list: a challenged ASN can be the cloud network the
  * agency's cell egresses from. `ipListReferenced` (agency-orchestrator#206) spares the agency's own IP
  * list. Both exemptions go after the bot guard, which is a chain of `and` terms; the agency list comes
- * first, the same order as in the wp-admin geo rule.
+ * first, the same order as in the wp-admin geo rule. `ownSources` (doubleyoup#909) adds the inline
+ * own-sources exemption last.
  */
-export function buildEdgeAsnChallengeRule(asns: readonly number[], cellEgressList = false, ipListReferenced = false): WafRule {
-  let expression = withIpListExemption(withBotGuard(`ip.src.asnum in {${asns.join(" ")}}`), ipListReferenced);
-  if (cellEgressList) {
-    expression += CELL_EGRESS_EXEMPTION;
-  }
+export function buildEdgeAsnChallengeRule(
+  asns: readonly number[],
+  cellEgressList = false,
+  ipListReferenced = false,
+  ownSources: readonly string[] = [],
+): WafRule {
+  const guarded = withBotGuard(`ip.src.asnum in {${asns.join(" ")}}`);
   return {
     description: EDGE_ASN_CHALLENGE_RULE_DESCRIPTION,
-    expression,
+    expression: withEdgeSegmentExemptions(guarded, ipListReferenced, cellEgressList, ownSources),
     action: "managed_challenge",
     enabled: true,
   };
+}
+
+/**
+ * The exemptions of the list and ASN segment, always in this order after the bot guard: the agency IP
+ * list, the cell egress list, the own sources (doubleyoup#909). With none of them the text is unchanged.
+ */
+function withEdgeSegmentExemptions(
+  guardedExpression: string,
+  ipListReferenced: boolean,
+  cellEgressList: boolean,
+  ownSources: readonly string[],
+): string {
+  let expression = withIpListExemption(guardedExpression, ipListReferenced);
+  if (cellEgressList) {
+    expression += CELL_EGRESS_EXEMPTION;
+  }
+  expression += ownSourcesExemption(ownSources);
+  return expression;
 }
 
 // ── app-owned IP lists (agency-orchestrator#132) ──────────────────────────────────────
@@ -262,11 +283,20 @@ export function edgeListBoundZone(description: string | undefined): string | nul
   return zoneTag;
 }
 
-/** The rule of one app list: always enabled, like the chunk rules, and bot-guarded like every ban. */
-export function buildEdgeListRule(kind: EdgeListKind, ipListReferenced = false): WafRule {
+/**
+ * The rule of one app list: always enabled, like the chunk rules, and bot-guarded like every ban.
+ * `cellEgressList` and `ownSources` (doubleyoup#909) spare the platform's own sources, as on the ASN rule.
+ */
+export function buildEdgeListRule(
+  kind: EdgeListKind,
+  ipListReferenced = false,
+  cellEgressList = false,
+  ownSources: readonly string[] = [],
+): WafRule {
+  const guarded = withBotGuard(`ip.src in $${edgeListName(kind)}`);
   return {
     description: edgeListRuleDescription(kind),
-    expression: withIpListExemption(withBotGuard(`ip.src in $${edgeListName(kind)}`), ipListReferenced),
+    expression: withEdgeSegmentExemptions(guarded, ipListReferenced, cellEgressList, ownSources),
     action: edgeChunkAction(kind),
     enabled: true,
   };
@@ -704,11 +734,25 @@ function globalHostTest(excludedHosts: readonly string[]): string {
  * The IPs are sorted, so the text depends only on the set.
  */
 function platformCheckExemption(platformCheckIps: readonly string[]): string {
-  const sortedIps = sortedUnique(platformCheckIps);
-  if (sortedIps.length === 0) {
+  return inlineIpSetExemption(platformCheckIps);
+}
+
+/**
+ * ` and not ip.src in {<sources>}` — the own-sources exemption (doubleyoup#909) of the two list rules and
+ * the ASN challenge rule, or "" when the job names no own source (so the rule text is the same as
+ * before the key). The sources are sorted, so the text depends only on the set.
+ */
+export function ownSourcesExemption(ownSources: readonly string[]): string {
+  return inlineIpSetExemption(ownSources);
+}
+
+/** The shared body of the two inline IP-set exemptions: sorted, deduplicated, "" for an empty set. */
+function inlineIpSetExemption(values: readonly string[]): string {
+  const sortedValues = sortedUnique(values);
+  if (sortedValues.length === 0) {
     return "";
   }
-  return ` and not ip.src in {${sortedIps.join(" ")}}`;
+  return ` and not ip.src in {${sortedValues.join(" ")}}`;
 }
 
 /**

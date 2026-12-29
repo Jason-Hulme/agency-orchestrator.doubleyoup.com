@@ -398,6 +398,9 @@ agency-orchestrator#132. A `waf-edge-sync` job may carry `lists: { block?, chall
 (IP or CIDR values, at most 10,000 items across both lists) of the two IP lists the app owns. The Worker
 brings the lists `doubleyoup_ban_block` and `doubleyoup_ban_challenge` to exactly those contents (add what is
 missing, remove what is extra) and adds one rule per list, `ip.src in $<list>`, after the own-infra skip rule.
+Each list rule, like the ASN challenge rule, then appends its exemptions in this fixed order: the bot guard, the
+agency IP list (when it exists), ` and not ip.src in $doubleyoup_cell_egress` (when the job carries
+`cellEgressList`), and ` and not ip.src in {<baseline.ownSources>}` (when the job carries the key).
 A list key left out, or the whole `lists` field left out (an older job), leaves that list alone. An empty array
 empties it. The platform never sends a list name; the names are constants in the Worker.
 
@@ -413,6 +416,11 @@ empties it. The platform never sends a list name; the names are constants in the
   ruleset. When it names one, the list rules go directly after it. The Worker finds the rule by id only, never by
   name, and never moves, edits or creates it. The sync result reports `ownInfraSkipRule`: `found` (placed after the
   rule), `unset` (no id sent), `not-found` or `not-skip` (the default position is used).
+  The platform's own replacement for this hand step is `baseline.ownSources` (doubleyoup#909): 1-50 canonical IPs
+  or CIDRs, strictly ascending, that the two list rules and the ASN challenge rule exempt as an inline clause, not
+  as a skip rule. The block and challenge chunks, the baseline rules and the agent lock do not get it. `/health`
+  lists `ownSources` in `baselineKeys`, and the sync result reports `ownSourcesExempt` (the entry count, 0 when
+  absent), never the values. The skip-rule anchor above still works unchanged while older jobs send the id.
 - **Bot guard.** Every ban rule (the list rules and the block and challenge chunks) carries `and not cf.client.bot`.
   The first sync after this change rewrites each zone's ban rules once; later syncs write nothing. The result
   carries `botGuard: true`.

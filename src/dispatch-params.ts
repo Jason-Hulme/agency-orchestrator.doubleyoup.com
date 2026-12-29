@@ -941,6 +941,13 @@ export interface WafEdgeSyncBaseline {
    * existing copy is disabled in place, and none is created.
    */
   agentLockHosts?: string[];
+  /**
+   * doubleyoup#909: 1..50 of the platform's own sources (canonical ban IP values: IPs or CIDRs, strictly
+   * ascending in code-unit order). The two list rules and the ASN challenge rule append
+   * ` and not ip.src in {...}` for them, so a long-lived ban can never meet a cell, a monitor or an
+   * office. Absent = no such exemption; the rules are the same as before the key.
+   */
+  ownSources?: string[];
 }
 
 /** One ban-like entry of the `block` list. `hosts: []` = the whole zone except excludedHosts. */
@@ -1106,6 +1113,7 @@ export const WAF_EDGE_SYNC_BASELINE_KEYS: readonly string[] = [
   "xmlrpcAllowHosts",
   "siteCountryExceptions",
   "agentLockHosts",
+  "ownSources",
 ];
 /**
  * Every block-list entry key (hub planning/57 §11.2: `countries`). `GET /health` advertises it as
@@ -1500,6 +1508,44 @@ function cleanPlatformCheckIps(value: unknown): { ok: true; ips: string[] | unde
     ips.push(ip);
   }
   return { ok: true, ips };
+}
+
+export const WAF_EDGE_SYNC_OWN_SOURCES_MAX = 50;
+
+/**
+ * The optional `baseline.ownSources` key (doubleyoup#909). Absent => undefined. Present => 1..50
+ * canonical ban IP values (IPs or CIDRs, canonicalEdgeIpReason), strictly ascending in code-unit order,
+ * which also refuses a duplicate (the order the app sorts in). Returns a FRESH array.
+ */
+function cleanOwnSources(value: unknown): { ok: true; sources: string[] | undefined } | { ok: false; reason: string } {
+  if (value === undefined) {
+    return { ok: true, sources: undefined };
+  }
+  // An empty list is refused, not read as "none": the app leaves the key out when it has no own source.
+  if (!Array.isArray(value) || value.length === 0 || value.length > WAF_EDGE_SYNC_OWN_SOURCES_MAX) {
+    return {
+      ok: false,
+      reason: `baseline.ownSources, when present, must be an array of 1-${WAF_EDGE_SYNC_OWN_SOURCES_MAX} IPs or CIDRs (leave the key out for none)`,
+    };
+  }
+  const sources: string[] = [];
+  for (let index = 0; index < value.length; index += 1) {
+    const entry: unknown = value[index];
+    const reason = canonicalEdgeIpReason(entry);
+    if (reason !== null) {
+      return { ok: false, reason: `baseline.ownSources[${index}]: ${reason}` };
+    }
+    const source = entry as string;
+    const previous = sources[sources.length - 1];
+    if (previous !== undefined && previous >= source) {
+      return {
+        ok: false,
+        reason: `baseline.ownSources must be strictly ascending in code-unit order, with no duplicate (at baseline.ownSources[${index}])`,
+      };
+    }
+    sources.push(source);
+  }
+  return { ok: true, sources };
 }
 
 /**
@@ -2392,6 +2438,10 @@ export function validateWafEdgeSyncParams(raw: unknown): ParamsVerdict<WafEdgeSy
   if (!agentLock.ok) {
     return agentLock;
   }
+  const ownSources = cleanOwnSources(baseline.ownSources);
+  if (!ownSources.ok) {
+    return ownSources;
+  }
 
   const blockList = validateWafEdgeSyncList(block, "block", excluded.hosts);
   if (!blockList.ok) {
@@ -2506,6 +2556,10 @@ export function validateWafEdgeSyncParams(raw: unknown): ParamsVerdict<WafEdgeSy
   // Only a present list rides along, so a job without the key validates as before (doubleyoup#926).
   if (agentLock.hosts !== undefined) {
     cleanBaseline.agentLockHosts = agentLock.hosts;
+  }
+  // Only a present list rides along, so a job without the key validates as before (doubleyoup#909).
+  if (ownSources.sources !== undefined) {
+    cleanBaseline.ownSources = ownSources.sources;
   }
   const cleanParams: WafEdgeSyncParams = {
     zone,
