@@ -6,7 +6,8 @@
 # that any caller could reach with no proof and no rate limit, each one spending the agency's own
 # Cloudflare and Google credentials on an outbound call (agency-orchestrator#79). Nothing in the review
 # path made a new route stand out. This rule does: a route that is not on the list fails the gate until
-# a reviewer has read it and recorded why it is safe in a `nosemgrep` reason.
+# a reviewer has read it and recorded why it is safe in a `nosemgrep` reason and a line in
+# .policy-as-code/semgrep-exceptions.txt.
 #
 # THE LIST. `/` (the setup page), `/health`, `/actuate` (a signed dispatch, verified before anything
 # runs) and `/enroll-host` (ENROLL_HOST_PATH; a one-time enrolment token). /validate, /whoami and
@@ -24,8 +25,11 @@ rules:
       anyone on the internet, and any outbound call it makes spends the agency's own Cloudflare and Google
       credentials. Before it ships, the route needs a proof (a signature, a token or the onboarding gate)
       and a rate limit if it calls out (agency-orchestrator#79). Then add it to the list in
-      .policy-as-code/.semgrep/dy-public-route-allowlist.yaml, or put a `nosemgrep:
-      dy-public-route-allowlist -- <why it is safe>` comment on the line.
+      .policy-as-code/.semgrep/dy-public-route-allowlist.yaml. If that is not possible, stop with a decision
+      point and give the exception line that the policy gate printed. An exception needs both a `nosemgrep:
+      dy-public-route-allowlist -- <why it is safe>` comment on the line and that line in
+      .policy-as-code/semgrep-exceptions.txt, and the exceptions line must be on the base branch first: the
+      gate ignores inline nosemgrep comments.
     severity: ERROR
     languages: [typescript]
     paths:

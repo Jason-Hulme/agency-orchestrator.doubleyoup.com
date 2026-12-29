@@ -69,13 +69,18 @@ rules:
   # pull_request_target and workflow_run run the BASE branch's workflow with the base repository's token
   # and secrets. Checking out the PR's (or the triggering run's) code there is safe only when nothing from
   # that code runs. The rule cannot see that, so every such checkout is a finding; a reviewed data-only
-  # checkout carries `# nosemgrep: dy-gha-target-code-checkout` with the reason.
+  # checkout carries `# nosemgrep: dy-gha-target-code-checkout` with the reason and a line in
+  # .policy-as-code/semgrep-exceptions.txt.
   - id: dy-gha-target-code-checkout
     message: >-
       A pull_request_target or workflow_run workflow checks out the pull request's code. That workflow runs
       with the base repository's token and secrets, so any build script, npm script or shell script in the
-      checked-out code runs with them. Do not check it out; if the files are only read as data, say so in a
-      `# nosemgrep: dy-gha-target-code-checkout` comment with the reason (hub#495 rule B8).
+      checked-out code runs with them (hub#495 rule B8). First change the workflow so it does not check the
+      code out. If that is not possible (the files are only read as data and the checkout must stay), stop
+      with a decision point and give the exception line that the policy gate printed. An exception needs both
+      a `nosemgrep: dy-gha-target-code-checkout -- <reason>` comment on the line and that line in
+      .policy-as-code/semgrep-exceptions.txt, and the exceptions line must be on the base branch first: the
+      gate ignores inline nosemgrep comments.
     severity: ERROR
     languages: [yaml]
     paths:

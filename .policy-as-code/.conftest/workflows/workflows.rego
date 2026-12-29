@@ -125,7 +125,8 @@ script_reads_unsafe_github_context(script) if {
 # only when that token can do nothing a reader could not: every `permissions:` value in the file is read
 # or none (with workflow-level permissions declared, so no job falls back to the repository default), and
 # the file names no secret. Checking out the PR's code under it is caught by semgrep rule
-# dy-gha-target-code-checkout, which needs a reviewed `nosemgrep` with the reason for a data-only checkout.
+# dy-gha-target-code-checkout, which needs a reviewed `nosemgrep` with the reason for a data-only checkout,
+# and a line in .policy-as-code/semgrep-exceptions.txt for the base-branch gate.
 read_only_permission_values := {"read", "none"}
 
 permissions_are_read_only(permissions) if {

@@ -18,9 +18,12 @@ rules:
     message: >-
       This repo sets no wrangler bundle or module-resolution option (alias, tsconfig, build, rules,
       base_dir, find_additional_modules, no_bundle). Each one can pull a file from .policy-as-code/, which
-      the policy scan skips, into the Worker bundle. Remove it, or add a nosemgrep comment with a reason.
-      The name is refused anywhere in a wrangler file, also in a comment; reword the comment or add a
-      nosemgrep comment with a reason.
+      the policy scan skips, into the Worker bundle. The name is refused anywhere in a wrangler file, also in
+      a comment. First change the file so the rule passes: remove the option, or reword the comment. If that
+      is not possible, stop with a decision point and give the exception line that the policy gate printed.
+      An exception needs both a `nosemgrep: dy-no-wrangler-bundle-config -- <reason>` comment on the line and
+      that line in .policy-as-code/semgrep-exceptions.txt, and the exceptions line must be on the base branch
+      first: the gate ignores inline nosemgrep comments.
     severity: ERROR
     languages: [generic]
     paths:

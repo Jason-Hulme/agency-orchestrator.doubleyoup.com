@@ -63,8 +63,12 @@ rules:
     message: >-
       This repo maps no module names. A tsconfig or package.json key that maps or resolves modules (paths,
       baseUrl, extends, imports, exports, browser, workspaces) can build a path into .policy-as-code/ from
-      pieces, for example with a "*" wildcard, so the policy scan cannot check where it points. Import by a
-      plain relative path instead, or add a nosemgrep comment with a reason.
+      pieces, for example with a "*" wildcard, so the policy scan cannot check where it points. First change
+      the code so the rule passes: import by a plain relative path instead. If that is not possible, stop
+      with a decision point and give the exception line that the policy gate printed. An exception needs both
+      a `nosemgrep: dy-no-module-mapping-config -- <reason>` comment on the line and that line in
+      .policy-as-code/semgrep-exceptions.txt, and the exceptions line must be on the base branch first: the
+      gate ignores inline nosemgrep comments.
     severity: ERROR
     languages: [generic]
     paths:

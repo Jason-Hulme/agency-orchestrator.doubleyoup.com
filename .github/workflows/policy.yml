@@ -6,8 +6,9 @@
 #   * semgrep scan with the repo's own rules (.policy-as-code/.semgrep), `--error`
 #   * conftest Rego unit tests         — the config policies likewise
 #   * conftest policies vs real files  — 0 denials (a `warn` is advisory)
-# Do not add `continue-on-error`: a rule that cannot fail a PR is only a suggestion. A real
-# exception takes a `nosemgrep: <rule id>` comment with the reason on the matched line.
+# Do not add `continue-on-error`: a rule that cannot fail a PR is only a suggestion. First change the
+# code so the rule passes. A real exception takes a `nosemgrep: <rule id>` comment with the reason on
+# the matched line AND a line in .policy-as-code/semgrep-exceptions.txt, merged to the base branch first.
 #
 # The job id is `policy` and it has no `name:` override on purpose. The harness waits for the
 # check run named `policy` before the security review and the merge.
@@ -35,8 +36,14 @@
 #     before the merge, and it is the run that a PR which first adds this design gets. It cannot hide a
 #     failure: the harness needs every `policy` run on the head to pass, so the pull_request_target run
 #     decides.
+#   * The gate scan ignores inline nosemgrep comments in target/ (--disable-nosem): a reviewed exception
+#     is a line in the GATE's .policy-as-code/semgrep-exceptions.txt (rule id, path, sha256 of the matched
+#     text), so a PR cannot hide its own finding with a comment (Jason-Hulme/doubleyoup#1301).
+#   * The one PR that reads target/'s exceptions file is a same-repo `dev` into `main` release PR
+#     (POLICY_EXCEPTIONS_FROM_TARGET=1 on the gate step). Each line on dev already passed a policy review
+#     there, and the gate prints the lines that main lacks under "exceptions new in this release".
 # `scripts/policy-gate-selftest.sh` shows that a target that edits the rules, the scripts, the ignore
-# lists or this workflow still fails on a violation.
+# lists, the exceptions file or this workflow still fails on a violation.
 #
 # The same checks run locally: `npm run semgrep:test`, `npm run semgrep:policy`, `npm run conftest:test`,
 # `npm run conftest`, and `npm run policy:gate-selftest` for the base-branch property.
@@ -86,6 +93,7 @@ jobs:
       - name: Check out the code under test (data only)
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          # The gate scan ignores this comment; .policy-as-code/semgrep-exceptions.txt holds the line for it.
           # nosemgrep: dy-gha-target-code-checkout -- data only: semgrep and conftest read these files; no npm script, shell script or Rego from the PR runs, and the token is read-only.
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           path: target
@@ -114,5 +122,9 @@ jobs:
           rm -f conftest conftest.tar.gz
           conftest --version
 
+      # Set in env:, not in run:, so no event value is pasted into the shell text. It is 1 only for a dev
+      # into main PR from this repository; every other run reads the gate's exceptions file.
       - name: Policy gate (the gate's rules against the code under test)
+        env:
+          POLICY_EXCEPTIONS_FROM_TARGET: ${{ github.event_name == 'pull_request_target' && github.event.pull_request.base.ref == 'main' && github.event.pull_request.head.ref == 'dev' && github.event.pull_request.head.repo.full_name == github.repository && '1' || '0' }}
         run: sh gate/scripts/policy-gate.sh gate target

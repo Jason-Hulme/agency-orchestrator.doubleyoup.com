@@ -1,0 +1,31 @@
+# Reviewed exceptions to the policy gate's semgrep run (Jason-Hulme/doubleyoup#1301, docker#20).
+#
+# The gate (scripts/policy-gate.sh) scans the code under test with --disable-nosem, so an inline
+# `nosemgrep` comment there skips nothing: a PR could otherwise hide its own finding with one. The gate
+# reads THIS file from the base branch, so a new exception takes effect only after it is merged, and a
+# change here goes through the policy review (policy-change -> Jason). The one exception is a same-repo
+# dev into main release PR: there the gate reads the PR's own copy and prints the lines new in the release.
+#
+# One line per finding: <rule id> <repo-relative path> <sha256 of the matched text>
+# The line covers one finding of that rule in that file with exactly that matched text. An edit of the
+# matched text, a copy of it, or a move to another file needs a new line. Two findings with the same
+# matched text in one file need two lines. The gate prints the line for each finding that no exception
+# covers. Keep the inline nosemgrep comment next to the code too: it holds the reason, and the local
+# `npm run semgrep:policy` honours it.
+
+# The gate workflow checks out the PR head as data only (see the nosemgrep reason in policy.yml).
+dy-gha-target-code-checkout .github/workflows/policy.yml df4b75bd6d7e4e1554f8191556d704a6021f3587a47942f697edbeeb0a875016
+
+# Cache exclusions and verified-bot rewrites, not bans (see each nosemgrep reason in edge-cache-rule.ts).
+dy-waf-raw-query-or-cookie-exemption src/edge-cache-rule.ts 18a750d3898c50513c0bdb2b1474942986bf627a1db89a6850a942d4d38360f2
+dy-waf-raw-query-or-cookie-exemption src/edge-cache-rule.ts 3a28a18a4eaeef6041a65ff3037c95550e44961d362849e3254c5f0f163a128c
+dy-waf-raw-query-or-cookie-exemption src/edge-cache-rule.ts 18a750d3898c50513c0bdb2b1474942986bf627a1db89a6850a942d4d38360f2
+dy-waf-raw-query-or-cookie-exemption src/edge-cache-rule.ts 18a750d3898c50513c0bdb2b1474942986bf627a1db89a6850a942d4d38360f2
+
+# Public routes behind the onboarding gate or the session relay's own checks (see the nosemgrep reasons in src/index.ts).
+dy-public-route-allowlist src/index.ts 5a5061d313efec1c9bbbde726f28212c43794203a396691675a8a3b9538d4ec6
+dy-public-route-allowlist src/index.ts 492973456ebef0168caf2c91dbcf296b5957b7e2b5e28bd8fef3b60fe841299e
+dy-public-route-allowlist src/index.ts e27d0b24081071ae6b1e63cbd487c64721ccbbf3f2a17206f948667cdf74b7d8
+dy-public-route-allowlist src/index.ts 5a5061d313efec1c9bbbde726f28212c43794203a396691675a8a3b9538d4ec6
+dy-public-route-allowlist src/index.ts 492973456ebef0168caf2c91dbcf296b5957b7e2b5e28bd8fef3b60fe841299e
+dy-public-route-allowlist src/index.ts 6f9fcd47104b6c7e2933772c439e737857405757f0d6ab1fa9918d7118a1bb3e
