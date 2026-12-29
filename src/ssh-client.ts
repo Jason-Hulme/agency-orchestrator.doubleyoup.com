@@ -97,12 +97,14 @@ export type SshFailureCode =
   | "protocol"
   | "exec-refused";
 
+// No constructor parameter properties in this file: Node's strip-only TypeScript mode (the proof:media* scripts)
+// cannot run them.
 export class SshError extends Error {
-  constructor(
-    readonly code: SshFailureCode,
-    message: string,
-  ) {
+  readonly code: SshFailureCode;
+
+  constructor(code: SshFailureCode, message: string) {
     super(message);
+    this.code = code;
   }
 }
 
@@ -257,11 +259,13 @@ class Deadline {
 class ByteStream {
   private buffered: Uint8Array = new Uint8Array(0);
   private ended = false;
+  private readonly reader: ReadableStreamDefaultReader<Uint8Array>;
+  private readonly deadline: Deadline;
 
-  constructor(
-    private readonly reader: ReadableStreamDefaultReader<Uint8Array>,
-    private readonly deadline: Deadline,
-  ) {}
+  constructor(reader: ReadableStreamDefaultReader<Uint8Array>, deadline: Deadline) {
+    this.reader = reader;
+    this.deadline = deadline;
+  }
 
   private async fill(): Promise<void> {
     if (this.ended) {
@@ -324,12 +328,19 @@ function incrementInvocationCounter(nonce: Uint8Array): void {
 class SshTransport {
   private outbound: GcmDirection | null = null;
   private inbound: GcmDirection | null = null;
+  private readonly stream: ByteStream;
+  private readonly writer: WritableStreamDefaultWriter<Uint8Array>;
+  private readonly deadline: Deadline;
 
   constructor(
-    private readonly stream: ByteStream,
-    private readonly writer: WritableStreamDefaultWriter<Uint8Array>,
-    private readonly deadline: Deadline,
-  ) {}
+    stream: ByteStream,
+    writer: WritableStreamDefaultWriter<Uint8Array>,
+    deadline: Deadline,
+  ) {
+    this.stream = stream;
+    this.writer = writer;
+    this.deadline = deadline;
+  }
 
   enableOutboundEncryption(direction: GcmDirection): void {
     this.outbound = direction;

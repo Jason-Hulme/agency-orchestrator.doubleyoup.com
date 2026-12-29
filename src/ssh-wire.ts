@@ -121,8 +121,12 @@ export function encodeMpint(unsignedBigEndian: Uint8Array): Uint8Array {
 /** Reads one SSH message payload. Every read is bounds-checked and throws SshWireError past the end. */
 export class SshReader {
   private offset = 0;
+  private readonly bytes: Uint8Array;
 
-  constructor(private readonly bytes: Uint8Array) {}
+  // No parameter property: Node's strip-only TypeScript mode (the proof:media* scripts) cannot run it.
+  constructor(bytes: Uint8Array) {
+    this.bytes = bytes;
+  }
 
   private need(count: number): void {
     if (this.offset + count > this.bytes.length) {

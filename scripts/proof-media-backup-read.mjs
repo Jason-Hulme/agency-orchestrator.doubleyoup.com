@@ -19,24 +19,8 @@
 
 import { register } from "node:module";
 
-// The Worker source imports "./x.js" for its "./x.ts" files (bundler resolution). Map that for Node, which then
-// strips the types itself (Node 22.18 or newer).
-register(
-  "data:text/javascript," +
-    encodeURIComponent(`
-import { existsSync } from "node:fs";
-import { fileURLToPath } from "node:url";
-export async function resolve(specifier, context, next) {
-  const fromTs = context.parentURL !== undefined && context.parentURL.endsWith(".ts");
-  if (fromTs && specifier.startsWith(".") && specifier.endsWith(".js")) {
-    const tsUrl = new URL(specifier.slice(0, -3) + ".ts", context.parentURL);
-    if (existsSync(fileURLToPath(tsUrl))) {
-      return next(tsUrl.href, context);
-    }
-  }
-  return next(specifier, context);
-}`),
-);
+// The Worker source needs a loader in Node: "./x.js" -> "./x.ts" and stubs for "cloudflare:*" (proof-loader.mjs).
+register("./proof-loader.mjs", import.meta.url);
 
 const { mediaStoreIdentity, mediaObjectUrl } = await import("../src/media-store.ts");
 const { actuateMediaBackupReadCredential } = await import("../src/actuate-media.ts");
