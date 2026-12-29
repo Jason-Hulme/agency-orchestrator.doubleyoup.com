@@ -34,6 +34,8 @@ interface ApiState {
   readStatus?: { tiered?: number; smart?: number };
   writeStatus?: { tiered?: number; smart?: number };
   zoneVisible?: boolean;
+  /** A status for the zone lookup itself (a revoked token, or a token with no zone-list access). */
+  zoneListStatus?: number;
 }
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -56,6 +58,9 @@ function mockApi(state: ApiState): Call[] {
     expect(new Headers(init?.headers).get("authorization")).toBe(`Bearer ${TOKEN}`);
 
     if (url.pathname === "/client/v4/zones" && method === "GET") {
+      if (state.zoneListStatus !== undefined) {
+        return jsonResponse(DENIED_BODY, state.zoneListStatus);
+      }
       if (state.zoneVisible === false) {
         return jsonResponse({ success: true, result: [] });
       }
@@ -228,6 +233,27 @@ describe("tiered-cache-set actuator", () => {
     expect(writesOf(calls)).toHaveLength(0);
   });
 
+  it("a 403 or 401 on the zone lookup is token-scope-missing with no write", async () => {
+    for (const zoneListStatus of [401, 403]) {
+      const calls = mockApi({ tieredCaching: "off", smartTopology: "off", zoneListStatus });
+      const result = await actuateTieredCacheSet({ zone: "example.com", enabled: "true" }, envWith());
+      expect(result).toMatchObject({ ok: false, code: "token-scope-missing", written: [] });
+      expect(calls.every((call) => call.path === "/client/v4/zones")).toBe(true);
+      vi.restoreAllMocks();
+    }
+  });
+
+  it("logs a failure of the op without the token", async () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    mockApi({ tieredCaching: "off", smartTopology: "off", readStatus: { tiered: 403 } });
+    await actuateTieredCacheSet({ zone: "example.com", enabled: "true" }, envWith());
+    expect(warnSpy).toHaveBeenCalledTimes(1);
+    const line = String(warnSpy.mock.calls[0][0]);
+    expect(line).toContain("tiered-cache-set");
+    expect(line).toContain("token-scope-missing");
+    expect(line).not.toContain(TOKEN);
+  });
+
   it("a missing token touches no API", async () => {
     const fetchSpy = vi.spyOn(globalThis, "fetch");
     const result = await actuateTieredCacheSet({ zone: "example.com", enabled: "true" }, envWith({ CF_DNS_API_TOKEN: undefined }));
@@ -250,6 +276,14 @@ describe("tiered-cache /validate probe", () => {
     expect(report.state).toBe("denied");
     expect(report.detail).toContain("Zone Settings");
     expect(report.detail).toContain("advisory");
+  });
+
+  it("logs a denied probe", async () => {
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+    mockApi({ tieredCaching: "on", smartTopology: "on", readStatus: { smart: 403 } });
+    await probeTieredCacheScope(TOKEN, ZONE_ID);
+    expect(warnSpy).toHaveBeenCalledTimes(1);
+    expect(String(warnSpy.mock.calls[0][0])).not.toContain(TOKEN);
   });
 
   it("reads inconclusive when the zone list gave no id, with no call", async () => {

@@ -78,6 +78,8 @@ function failure(
   detail: string,
   written: TieredCacheSettingName[] = [],
 ): TieredCacheSetResult {
+  // The detail never holds the token: it comes from this file's own texts and Cloudflare's error messages.
+  console.warn(`${OP}: failed with code ${code} for zone ${zone}: ${detail}`);
   return { ok: false, op: OP, zone, code, detail, written };
 }
 
@@ -149,6 +151,10 @@ export async function actuateTieredCacheSet(params: TieredCacheSetParams, env: E
   // Fail closed unless the agency's own token can see EXACTLY this zone.
   const zone = await resolveZoneId(token, zoneName);
   if ("error" in zone) {
+    // A 401/403 on the zone lookup is a token problem, not a missing zone.
+    if (zone.tokenDenied) {
+      return failure(zoneName, "token-scope-missing", `${zone.error} ${TIERED_CACHE_TOKEN_HINT} Nothing was written.`);
+    }
     return failure(zoneName, "zone-unavailable", zone.error);
   }
 
@@ -225,17 +231,20 @@ export interface TieredCacheScopeReport {
 /** READ-ONLY probe: one GET of the Smart Tiered Cache setting of the zone the zone list returned. Never throws, never writes. */
 export async function probeTieredCacheScope(token: string, zoneId: string | undefined): Promise<TieredCacheScopeReport> {
   if (!zoneId) {
+    console.warn("tiered-cache probe: the zone list returned no zone id; Smart Tiered Cache was not probed");
     return { state: "unknown", detail: "Smart Tiered Cache (advisory): could not probe (the zone list returned no zone id)." };
   }
   // One attempt: /validate is advisory and must stay quick, so a transient fault reads as "unknown".
   const reply = await readSetting(token, zoneId, "smart_topology", 1);
   if ("denied" in reply) {
+    console.warn("tiered-cache probe: Cloudflare denied reading Smart Tiered Cache (token lacks the permission)");
     return {
       state: "denied",
       detail: `Smart Tiered Cache (advisory, does not affect this check): NOT available — ${TIERED_CACHE_TOKEN_HINT}`,
     };
   }
   if ("error" in reply) {
+    console.warn(`tiered-cache probe: inconclusive: ${reply.error}`);
     return { state: "unknown", detail: `Smart Tiered Cache (advisory, does not affect this check): check inconclusive (${reply.error})` };
   }
   return {
