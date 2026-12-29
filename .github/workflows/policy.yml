@@ -50,12 +50,14 @@
 # private git dependency this job has no reason to fetch.
 name: Policy as code
 
+# There is no `workflow_dispatch` trigger on purpose. With `pull_request_target` and a PR-head checkout,
+# CodeQL (actions/cache-poisoning/poisonable-step) flags `workflow_dispatch` as a way to reach the
+# poisonable steps. To retry a run, use "Re-run jobs", which keeps the run's original event.
 on:
   pull_request_target:
   pull_request:
   push:
     branches: [main]
-  workflow_dispatch:
 
 permissions:
   contents: read
