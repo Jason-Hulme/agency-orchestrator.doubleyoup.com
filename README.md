@@ -378,7 +378,10 @@ Before each WAF write, the Worker reads the metadata of the account's lists (`GE
 another owner made by hand (such as syd's), or a hand-set expression on our rule, is kept as it is, so the
 listed IPs still meet the Managed Ruleset on that zone. The `waf-rule-upsert` and `waf-edge-sync` results
 then carry `"managedRulesetIpListGap": true` (the field is absent when there is no gap), and the Worker
-logs a warning. To close the gap, add ` and not (ip.src in $doubleyoup_wpadmin_allow_ips)` to that rule.
+logs a warning. To close the gap, add ` and not (ip.src in $doubleyoup_wpadmin_allow_ips)` to the end of that
+rule's expression; a rule that ends with exactly that text no longer counts as a gap. The check looks at every
+enabled execute rule of the Managed Ruleset, so a foreign rule is reported also next to our own rule, and also
+when a rollback switches ours off.
 
 Without additions and without the list, the wp-admin expression is byte-identical to the expression before
 this change. The list is not a platform ban list: ban-list sync never binds, reconciles or deletes it.
