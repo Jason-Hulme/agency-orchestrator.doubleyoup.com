@@ -332,6 +332,13 @@ export type WafRuleUpsertResult =
       otherWafRules: string[];
       managedRuleset: ManagedRulesetStatus;
       /**
+       * doubleyoup#1119: true when the agency IP list exists and the Managed Ruleset is on, but it runs
+       * through an execute rule this op never writes (another owner's, such as syd's hand-made one, or
+       * a hand-set expression on ours), so the listed IPs still meet the Managed Ruleset on that zone.
+       * Absent when there is no gap.
+       */
+      managedRulesetIpListGap?: true;
+      /**
        * agency-orchestrator#176: whether the wp-admin rule now exempts the agency's IP list. `missing`
        * means no IP exception is in force. Never the items or their count.
        */
@@ -3015,6 +3022,11 @@ function ourManagedRuleBody(existing: CloudflareRulesetRule, enabled: boolean, i
  * listed IPs. An enabled rule of ours whose expression is for the other list state is patched to the
  * right one even when its on/off state already matches; the status then stays `already-deployed`
  * (the rule was already on). An execute rule of another owner is never written.
+ *
+ * `ipListGap` (doubleyoup#1119): true when the list exists, the Managed Ruleset ends up on, and a rule
+ * this op does not rewrite (another owner's execute rule, or a hand-set expression on ours) runs it
+ * without the list exemption, so the listed IPs still meet the Managed Ruleset on that zone. It is a
+ * report only; the rule is not changed.
  */
 async function reconcileManagedRuleset(
   token: string,
@@ -3023,7 +3035,7 @@ async function reconcileManagedRuleset(
   enabled: boolean,
   ipListReferenced: boolean,
   budget?: EdgeSyncRunBudget,
-): Promise<{ status: ManagedRulesetStatus } | { error: string }> {
+): Promise<{ status: ManagedRulesetStatus; ipListGap: boolean } | { error: string }> {
   const readSignal = nextCallSignal(budget);
   if (typeof readSignal === "string") {
     return { error: readSignal };
@@ -3049,15 +3061,21 @@ async function reconcileManagedRuleset(
   const ourRule = ours[0];
   if (ourRule !== undefined) {
     const ourRuleIsOn = ourRule.enabled !== false;
+    // Our rule keeps a hand-set expression (ourManagedRuleExpression) even after this run's write, so
+    // the listed IPs can still meet the Managed Ruleset through it. Only a rule that ends up on counts.
+    const ourRuleKeepsListedIps =
+      ipListReferenced &&
+      enabled &&
+      ourManagedRuleExpression(ourRule, ipListReferenced) !== managedRulesetExecuteExpression(true);
     // A rule that stays on needs a write when its expression is for the other IP-list state. A rule
     // that stays off is left alone: a rollback writes nothing more, and a later enable sets both.
     const expressionDrifted = ourRule.expression !== ourManagedRuleExpression(ourRule, ipListReferenced);
     const onlyExpressionChanges = ourRuleIsOn === enabled && enabled && expressionDrifted;
     if (ourRuleIsOn === enabled && !onlyExpressionChanges) {
       if (enabled) {
-        return { status: "already-deployed" };
+        return { status: "already-deployed", ipListGap: ourRuleKeepsListedIps };
       }
-      return { status: "already-disabled" };
+      return { status: "already-disabled", ipListGap: false };
     }
     if (!ourRule.id || "missing" in entrypoint) {
       return { error: "Cloudflare returned our Managed Ruleset execute rule without an id — cannot switch it." };
@@ -3078,26 +3096,28 @@ async function reconcileManagedRuleset(
       return settleBudgetedWrite(budget, patched, patchSignal);
     }
     if (onlyExpressionChanges) {
-      return { status: "already-deployed" };
+      return { status: "already-deployed", ipListGap: ourRuleKeepsListedIps };
     }
     if (enabled) {
-      return { status: "re-enabled" };
+      return { status: "re-enabled", ipListGap: ourRuleKeepsListedIps };
     }
-    return { status: "disabled" };
+    return { status: "disabled", ipListGap: false };
   }
 
   // None of ours from here on.
   if (!enabled) {
     if (othersOwners.length > 0) {
-      return { status: "not-ours" };
+      return { status: "not-ours", ipListGap: false };
     }
-    return { status: "absent" };
+    return { status: "absent", ipListGap: false };
   }
   if (othersOwners.some((rule) => rule.enabled !== false)) {
-    return { status: "already-deployed" };
+    // Another owner's execute rule is on and is never written, so with the agency IP list the listed
+    // IPs still meet the Managed Ruleset through it. Reported, not migrated (doubleyoup#1119).
+    return { status: "already-deployed", ipListGap: ipListReferenced };
   }
   if (othersOwners.length > 0) {
-    return { status: "present-disabled" };
+    return { status: "present-disabled", ipListGap: false };
   }
 
   const executeRule = buildManagedRulesetExecuteRule(ipListReferenced);
@@ -3127,7 +3147,7 @@ async function reconcileManagedRuleset(
   if ("error" in written) {
     return settleBudgetedWrite(budget, written, createSignal);
   }
-  return { status: "deployed" };
+  return { status: "deployed", ipListGap: false };
 }
 
 /**
@@ -3255,6 +3275,7 @@ export async function actuateWafRuleUpsert(params: WafRuleUpsertParams, env: Env
   // The Managed Ruleset — only when the job includes it, and strictly AFTER the five custom rules
   // (the agent skip is now in force). An enable needs Pro or above; a rollback runs on any plan.
   let managedRuleset: ManagedRulesetStatus = "not-requested";
+  let managedRulesetIpListGap = false;
   if (params.includeManagedRuleset) {
     const enableBlockedByPlan = params.enabled && !planSupportsManagedRuleset(zone.planLegacyId);
     if (enableBlockedByPlan) {
@@ -3275,6 +3296,10 @@ export async function actuateWafRuleUpsert(params: WafRuleUpsertParams, env: Env
         );
       }
       managedRuleset = managed.status;
+      managedRulesetIpListGap = managed.ipListGap;
+      if (managed.ipListGap) {
+        console.warn(`waf-rule-upsert ${zoneName}: the Managed Ruleset runs through a rule this op does not write, so IPs in the agency IP list still meet it`);
+      }
     }
   }
 
@@ -3288,6 +3313,7 @@ export async function actuateWafRuleUpsert(params: WafRuleUpsertParams, env: Env
     rules: applied,
     otherWafRules,
     managedRuleset,
+    ...(managedRulesetIpListGap ? { managedRulesetIpListGap: true as const } : {}),
     wpAdminIpList: wpAdminIpList.report,
   };
 }
@@ -3412,6 +3438,13 @@ interface WafEdgeSyncApplied {
   chunks: { block: number; challenge: number };
   /** The Cloudflare Managed Ruleset, with waf-rule-upsert's values ("not-requested" when not in the job). */
   managedRuleset: ManagedRulesetStatus;
+  /**
+   * doubleyoup#1119: true when the agency IP list exists and the Managed Ruleset is on, but it runs
+   * through an execute rule this op never writes (another owner's, such as syd's hand-made one, or
+   * a hand-set expression on ours), so the listed IPs still meet the Managed Ruleset on that zone.
+   * Absent when there is no gap.
+   */
+  managedRulesetIpListGap?: true;
   /** D4: every ban rule (list rules and chunks) carries `and not cf.client.bot`. D3 reads it. */
   botGuard: true;
   /** D10: where the list rules went. `found` = directly after the agency's own-infra skip rule. */
@@ -4982,6 +5015,7 @@ async function syncCustomRules(
   // `unavailable-on-plan` and writes nothing, as in waf-rule-upsert: a rule of ours already deployed
   // there is left as it is. A rollback runs on any plan.
   let managedRuleset: ManagedRulesetStatus = "not-requested";
+  let managedRulesetIpListGap = false;
   const managedEnableBlockedByPlan = params.baseline.enabled && !planSupportsManagedRuleset(planLegacyId);
   if (params.baseline.includeManagedRuleset && managedEnableBlockedByPlan) {
     managedRuleset = "unavailable-on-plan";
@@ -4994,6 +5028,10 @@ async function syncCustomRules(
       return writeFailure(`the custom rules were applied, but the Cloudflare Managed Ruleset step failed: ${managed.error}`);
     }
     managedRuleset = managed.status;
+    managedRulesetIpListGap = managed.ipListGap;
+    if (managed.ipListGap) {
+      console.warn(`waf-edge-sync ${zoneName}: the Managed Ruleset runs through a rule this op does not write, so IPs in the agency IP list still meet it`);
+    }
     if (managed.status === "deployed") {
       created.push(MANAGED_RULESET_RULE_DESCRIPTION);
     }
@@ -5096,6 +5134,7 @@ async function syncCustomRules(
       challenge: countLiveChunks(chunkPlans.challenge),
     },
     managedRuleset,
+    ...(managedRulesetIpListGap ? { managedRulesetIpListGap: true as const } : {}),
     botGuard: true,
     ownInfraSkipRule: ownInfraSkipRule.state,
     ...(params.lists !== undefined ? { lists: listsReport } : {}),

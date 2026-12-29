@@ -6331,6 +6331,7 @@ describe("waf-edge-sync: the agency IP list exempts every rule (agency-orchestra
     const result = await actuateWafEdgeSync(validParams({ baseline: MANAGED_ON }), envWithToken());
     if (!result.ok) throw new Error(result.detail);
     expect(result.managedRuleset).toBe("already-deployed");
+    expect(result.managedRulesetIpListGap).toBeUndefined();
     expect(fake.writes.filter((write) => write.phase === "managed").map((write) => `${write.method} ${write.description}`)).toEqual([
       `PATCH ${MANAGED_RULESET_RULE_DESCRIPTION}`,
     ]);
@@ -6374,9 +6375,34 @@ describe("waf-edge-sync: the agency IP list exempts every rule (agency-orchestra
     theirs.lists = [agencyIpList()];
     theirs.managedRules = [{ ...foreign }];
     theirs.install();
-    await actuateWafEdgeSync(validParams({ baseline: MANAGED_ON }), envWithToken());
+    const theirsResult = await actuateWafEdgeSync(validParams({ baseline: MANAGED_ON }), envWithToken());
     expect(theirs.writes.filter((write) => write.phase === "managed")).toEqual([]);
     expect(theirs.managedRules).toEqual([foreign]);
+    // The listed IPs still meet the Managed Ruleset through it: the result says so.
+    expect(theirsResult).toMatchObject({ ok: true, managedRuleset: "already-deployed", managedRulesetIpListGap: true });
+    vi.restoreAllMocks();
+
+    // Without the agency IP list there is nothing to exempt, so no gap is reported.
+    const noList = new FakeCloudflare(baselineRulesInOrder());
+    noList.plan = "business";
+    noList.lists = [];
+    noList.managedRules = [{ ...foreign }];
+    noList.install();
+    const noListResult = await actuateWafEdgeSync(validParams({ baseline: MANAGED_ON }), envWithToken());
+    if (!noListResult.ok) throw new Error(noListResult.detail);
+    expect(noListResult.managedRulesetIpListGap).toBeUndefined();
+    vi.restoreAllMocks();
+
+    // Our rule with a hand-set expression is kept as it is, and the gap is reported.
+    const handSet = new FakeCloudflare(baselineRulesInOrder());
+    handSet.plan = "business";
+    handSet.lists = [agencyIpList()];
+    handSet.managedRules = [
+      { id: "m2", description: MANAGED_RULESET_RULE_DESCRIPTION, expression: "http.host eq \"a.example\"", action: "execute", action_parameters: { id: CLOUDFLARE_MANAGED_RULESET_ID }, enabled: true },
+    ];
+    handSet.install();
+    const handSetResult = await actuateWafEdgeSync(validParams({ baseline: MANAGED_ON }), envWithToken());
+    expect(handSetResult).toMatchObject({ ok: true, managedRuleset: "already-deployed", managedRulesetIpListGap: true });
   });
 
   it("rate limiting: Business and up exclude the list as the last clause; Free and Pro omit it and name it agencyIpList", async () => {
