@@ -16,8 +16,14 @@
 # folder, so a local run never edits your working tree. Use a scratch copy:
 #   git worktree add /tmp/policy-target HEAD && sh scripts/policy-gate.sh . /tmp/policy-target
 #
+# The target scan ignores inline nosemgrep comments (--disable-nosem): a reviewed exception is a line in the
+# GATE's .policy-as-code/semgrep-exceptions.txt (Jason-Hulme/doubleyoup#1301). Only when the environment
+# variable POLICY_EXCEPTIONS_FROM_TARGET is exactly 1 does the gate read the TARGET's exceptions file
+# instead; policy.yml sets it for a same-repo dev into main release PR only, and the gate then prints each
+# line that the target has and the gate lacks.
+#
 # scripts/policy-gate-selftest.sh shows the property: a target that edits the rules, the ignore list, the
-# scripts or the workflow still fails on a violation.
+# scripts, the exceptions file or the workflow still fails on a violation.
 set -eu
 
 if [ "$#" -ne 2 ]; then
@@ -33,7 +39,7 @@ if [ "$GATE_ROOT" = "$TARGET_ROOT" ]; then
   exit 2
 fi
 
-for tool in semgrep conftest; do
+for tool in semgrep conftest python3; do
   if ! command -v "$tool" > /dev/null 2>&1; then
     echo "$tool is not on PATH." >&2
     exit 127
@@ -41,6 +47,8 @@ for tool in semgrep conftest; do
 done
 
 GATE_SEMGREP_RULES="$GATE_ROOT/.policy-as-code/.semgrep"
+GATE_EXCEPTIONS_FILE="$GATE_ROOT/.policy-as-code/semgrep-exceptions.txt"
+TARGET_EXCEPTIONS_FILE="$TARGET_ROOT/.policy-as-code/semgrep-exceptions.txt"
 
 # Track the worst exit code instead of stopping at the first failure, so one failing step does not
 # hide the state of the others.
@@ -95,7 +103,53 @@ cp -- "$GATE_ROOT/.semgrepignore" "$TARGET_ROOT/.semgrepignore"
 # --no-git-ignore: in a git folder, semgrep also skips the untracked files that the target's own
 # .gitignore names, and a PR can edit that file. The gate's .semgrepignore is the only ignore list
 # (agency-orchestrator#80).
-(cd "$TARGET_ROOT" && semgrep scan --config "$GATE_SEMGREP_RULES" --error --metrics=off --timeout 0 --max-target-bytes 0 --no-git-ignore) || WORST_STATUS=1
+# --disable-nosem: an inline nosemgrep comment is text in the code under test, so a PR could hide its own
+# finding with one (Jason-Hulme/doubleyoup#1301). Every finding is reported, and
+# semgrep-findings-check.py passes only those that the exceptions file names.
+# No --strict: the scan of this repo's own code reports a parse error today (a partial parse of a test
+# file), so the findings check prints each semgrep error as a warning instead of failing on it.
+SEMGREP_REPORT=$(mktemp)
+trap 'rm -f -- "$SEMGREP_REPORT"' EXIT
+semgrep_status=0
+(cd "$TARGET_ROOT" && semgrep scan --config "$GATE_SEMGREP_RULES" --error --disable-nosem --metrics=off --timeout 0 --max-target-bytes 0 --no-git-ignore --json-output="$SEMGREP_REPORT") || semgrep_status=$?
+# With --error, exit 1 means "findings": the excepted ones are always there, so the findings check below
+# decides. Any other non-zero exit is a semgrep failure (a bad rule, a crash).
+if [ "$semgrep_status" -ne 0 ] && [ "$semgrep_status" -ne 1 ]; then
+  echo "The semgrep run of the target exited $semgrep_status: it could not check every file (see the errors above)." >&2
+  WORST_STATUS=1
+fi
+
+# The exception lines of a file: comments, blank lines and extra spaces removed.
+exception_lines() {
+  if [ ! -f "$1" ]; then
+    return 0
+  fi
+  sed -e 's/#.*//' -e 's/[[:space:]][[:space:]]*/ /g' -e 's/^ //' -e 's/ $//' -- "$1" | grep -v '^$' || true
+}
+
+# The default source is the gate's file. Only the exact value 1 reads the target's file: policy.yml sets it
+# for a same-repo dev into main PR, whose exception lines each passed a policy review on dev already.
+EXCEPTIONS_FILE="$GATE_EXCEPTIONS_FILE"
+if [ "${POLICY_EXCEPTIONS_FROM_TARGET:-0}" = "1" ]; then
+  EXCEPTIONS_FILE="$TARGET_EXCEPTIONS_FILE"
+  echo "--- exceptions new in this release (in the target's exceptions file, not in the gate's)"
+  if [ -f "$TARGET_EXCEPTIONS_FILE" ]; then
+    GATE_EXCEPTION_LINES=$(mktemp)
+    trap 'rm -f -- "$SEMGREP_REPORT" "$GATE_EXCEPTION_LINES"' EXIT
+    exception_lines "$GATE_EXCEPTIONS_FILE" > "$GATE_EXCEPTION_LINES"
+    # Counted, not a set: one line covers one finding, so a second copy of a gate line is new too.
+    exception_lines "$TARGET_EXCEPTIONS_FILE" | awk '
+      FILENAME == ARGV[1] { gate_count[$0]++; next }
+      { if (gate_count[$0] > 0) { gate_count[$0]-- } else { print } }
+    ' "$GATE_EXCEPTION_LINES" -
+  fi
+fi
+if [ -f "$EXCEPTIONS_FILE" ]; then
+  python3 "$GATE_ROOT/.policy-as-code/semgrep-findings-check.py" "$EXCEPTIONS_FILE" "$TARGET_ROOT" "$SEMGREP_REPORT" || WORST_STATUS=1
+else
+  echo "The exceptions file $EXCEPTIONS_FILE is missing, so the semgrep result is unknown." >&2
+  WORST_STATUS=1
+fi
 
 # conftest reads a conftest.toml from its working directory, so it runs from the gate root.
 echo "--- conftest policy unit tests (gate policies)"

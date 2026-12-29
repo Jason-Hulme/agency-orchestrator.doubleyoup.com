@@ -70,10 +70,23 @@ jobs:
 EOF
 }
 
+# The exception lines that cover add_semgrep_violation: dy-derived-slot-name reports two findings in it,
+# one for each matched text below.
+add_target_exceptions_for_violation() {
+  for matched_text in 'platform/${slug}-' '${slug}-staging'; do
+    matched_text_sha256=$(printf '%s' "$matched_text" | sha256sum | cut -d ' ' -f 1)
+    printf 'dy-derived-slot-name src/selftest-violation.ts %s\n' "$matched_text_sha256" \
+      >> "$TARGET/.policy-as-code/semgrep-exceptions.txt"
+  done
+}
+
+# The optional third argument is the value of POLICY_EXCEPTIONS_FROM_TARGET for the gate run. Without it
+# the variable is empty, so the gate reads its own exceptions file.
 run_case() {
   expected=$1
   description=$2
-  if sh "$WORK_DIR/gate/scripts/policy-gate.sh" "$WORK_DIR/gate" "$TARGET" > "$WORK_DIR/case-$CASE_NUMBER.log" 2>&1; then
+  exceptions_from_target=${3:-}
+  if POLICY_EXCEPTIONS_FROM_TARGET="$exceptions_from_target" sh "$WORK_DIR/gate/scripts/policy-gate.sh" "$WORK_DIR/gate" "$TARGET" > "$WORK_DIR/case-$CASE_NUMBER.log" 2>&1; then
     actual="pass"
   else
     actual="fail"
@@ -222,6 +235,70 @@ for policy_file in "$TARGET"/.policy-as-code/.conftest/workflows/*.rego; do
 done
 printf 'name: selftest\non:\n  pull_request:\njobs: {}\n' > "$TARGET/.github/workflows/policy.yml"
 run_case fail "a workflow violation still fails when the target empties the Rego and rewrites policy.yml"
+
+# Jason-Hulme/doubleyoup#1301: the gate scans with --disable-nosem, so an inline nosemgrep comment in the
+# target hides nothing, and only the gate's .policy-as-code/semgrep-exceptions.txt excepts a finding.
+new_target
+cat > "$TARGET/src/selftest-violation.ts" <<'EOF'
+export function selftestSlotPath(slug: string): string {
+  // nosemgrep
+  return `/srv/dy-storage/platform/${slug}-staging`;
+}
+EOF
+run_case fail "a semgrep violation still fails when the target puts a bare nosemgrep comment above it"
+
+new_target
+cat > "$TARGET/src/selftest-violation.ts" <<'EOF'
+export function selftestSlotPath(slug: string): string {
+  return `/srv/dy-storage/platform/${slug}-staging`; // nosemgrep: dy-derived-slot-name
+}
+EOF
+run_case fail "a semgrep violation still fails with a nosemgrep comment that names the rule on its line"
+
+# src/edge-cache-rule.ts holds excepted dy-waf-raw-query-or-cookie-exemption findings. The gate's lines name
+# that path, so the same text in another file is not covered.
+new_target
+cp -- "$TARGET/src/edge-cache-rule.ts" "$TARGET/src/selftest-edge-cache-rule-copy.ts"
+run_case fail "a copy of an excepted finding to another file fails"
+
+# The first excepted `path === "/whoami"` route in src/index.ts, pointed at another path: the matched text
+# changes, so its sha256 no longer matches the gate's line.
+new_target
+awk '
+  !edited && index($0, "path === \"/whoami\"") > 0 {
+    sub("path === \"/whoami\"", "path === \"/whoami-selftest\"")
+    edited = 1
+  }
+  { print }
+' "$WORK_DIR/gate/src/index.ts" > "$TARGET/src/index.ts"
+run_case fail "an edit of an excepted finding's matched text fails"
+
+new_target
+add_semgrep_violation
+add_target_exceptions_for_violation
+run_case fail "a semgrep violation still fails when the target adds its own exceptions lines for it"
+
+new_target
+add_semgrep_violation
+add_target_exceptions_for_violation
+run_case pass "the same target passes when POLICY_EXCEPTIONS_FROM_TARGET is 1 (the dev into main release PR)" 1
+
+new_target
+add_semgrep_violation
+add_target_exceptions_for_violation
+run_case fail "the same target still fails when POLICY_EXCEPTIONS_FROM_TARGET is true, not 1" true
+
+# semgrep reports byte offsets. A multi-byte comment line above an excepted finding moves them, while the
+# matched text and its sha256 stay the same.
+new_target
+awk '
+  !inserted && index($0, "nosemgrep: dy-public-route-allowlist") > 0 {
+    print "  // Prüfung — ✓ a non-ASCII self-test line"
+    inserted = 1
+  }
+  { print }
+' "$WORK_DIR/gate/src/index.ts" > "$TARGET/src/index.ts"
+run_case pass "a non-ASCII comment line added above an excepted finding still passes"
 
 if [ "$FAILED_CASES" -gt 0 ]; then
   echo "$FAILED_CASES case(s) failed." >&2
