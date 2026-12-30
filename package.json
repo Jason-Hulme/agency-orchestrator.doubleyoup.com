@@ -21,6 +21,7 @@
     "proof:media": "node scripts/proof-media.mjs",
     "proof:media-backup-read": "node scripts/proof-media-backup-read.mjs",
     "proof:media-backup-full-archive-read": "node scripts/proof-media-backup-full-archive-read.mjs",
+    "proof:media-backup-drive-capability": "node scripts/proof-media-backup-drive-capability.mjs",
     "proof:media-restore-write-credential": "node scripts/proof-media-restore-write-credential.mjs"
   },
   "devDependencies": {
