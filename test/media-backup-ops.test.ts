@@ -23,6 +23,7 @@ import {
   type MediaBackupUploadSessionParams,
 } from "../src/dispatch-params-media-backup.js";
 import { DISPATCH_OPS, canonicalizeDispatchJob } from "../src/dispatch-verify.js";
+import { dispatchNonceInstanceName } from "../src/nonce-store.js";
 import { DISPATCH_OP_REGISTRY } from "../src/ops.js";
 import worker from "../src/index.js";
 
@@ -115,6 +116,18 @@ class FakeDrive {
   deleteOverride = new Map<string, "404-file-stays" | "404-file-gone" | "500">();
   /** Per id: a GET by the deleter answers this status instead. */
   getOverride = new Map<string, number>();
+  /**
+   * When true, each folder create waits for a second one before either is answered: two overlapping sessions then
+   * both miss every folder and both create their own copy (the race the request pin handles).
+   */
+  pairFolderCreates = false;
+  private waitingCreate: (() => void) | null = null;
+  /** When set, a DELETE of the deleter waits for this promise first (an overlap between two calls). */
+  beforeDelete: ((id: string) => Promise<void>) | null = null;
+  /** When true, the token endpoint never answers until the request is aborted (a stalled Google). */
+  stallTokenEndpoint = false;
+  /** When it returns a body, a files.list with that query answers it instead (an odd page from Google). */
+  listOverride: (query: string) => Record<string, unknown> | null = () => null;
   /** The Location the next session start answers. */
   sessionLocation: (id: string) => string = (id) =>
     `https://www.googleapis.com/upload/drive/v3/files?uploadType=resumable&upload_id=${SESSION_SECRET_MARKER}-${id}`;
@@ -240,6 +253,11 @@ class FakeDrive {
     const body = typeof init?.body === "string" ? init.body : null;
 
     if (url === TOKEN_URI) {
+      if (this.stallTokenEndpoint) {
+        return await new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(new Error("aborted")));
+        });
+      }
       const form = new URLSearchParams(body ?? "");
       const claims = jwtClaims(form.get("assertion") ?? "");
       const identity = String(claims.iss);
@@ -285,6 +303,10 @@ class FakeDrive {
 
     if (parsed.pathname === "/drive/v3/files" && method === "GET") {
       const query = parsed.searchParams.get("q") ?? "";
+      const overridden = this.listOverride(query);
+      if (overridden !== null) {
+        return this.json(overridden);
+      }
       const pageSize = Number(parsed.searchParams.get("pageSize") ?? "100");
       const found = [...this.files.values()].filter((file) => file.driveId === parsed.searchParams.get("driveId") && this.matchesQuery(file, query));
       const page = found.slice(0, pageSize).map((file) => this.view(file));
@@ -298,6 +320,17 @@ class FakeDrive {
     if (parsed.pathname === "/drive/v3/files" && method === "POST") {
       if (readOnly) {
         return this.error(403, "insufficientPermissions");
+      }
+      if (this.pairFolderCreates) {
+        if (this.waitingCreate === null) {
+          await new Promise<void>((resolve) => {
+            this.waitingCreate = resolve;
+          });
+        } else {
+          const partner = this.waitingCreate;
+          this.waitingCreate = null;
+          partner();
+        }
       }
       const metadata = JSON.parse(body ?? "{}") as { name: string; mimeType: string; parents: string[]; appProperties: Record<string, string> };
       const created = this.add({
@@ -346,6 +379,9 @@ class FakeDrive {
         // A Contributor's permanent delete: Drive answered 404 notFound in the live proof (c1).
         return this.error(404, "notFound");
       }
+      if (this.beforeDelete !== null) {
+        await this.beforeDelete(id);
+      }
       const override = this.deleteOverride.get(id);
       if (override === "404-file-stays") {
         return this.error(404, "notFound");
@@ -377,14 +413,26 @@ class FakeDrive {
 // ── the fake per-site store (the same semantics as NonceStore's mediaBackup* methods) ──────────────────────────────
 
 class FakeSiteStore {
-  requests = new Map<string, { fencedAt: number | null; manifestSessionUntil: number | null; cleanupHoldUntil: number | null }>();
+  requests = new Map<
+    string,
+    {
+      fencedAt: number | null;
+      manifestSessionUntil: number | null;
+      cleanupHoldUntil: number | null;
+      cleanupHolder: string | null;
+      dayFolderId: string | null;
+      fileStem: string | null;
+    }
+  >();
   folders = new Map<string, { sessionUntil: number | null; deleteHoldUntil: number | null }>();
   calls = 0;
+  /** When set, every call waits for this promise first (a stalled Durable Object). */
+  stall: Promise<void> | null = null;
 
   private request(id: string) {
     let row = this.requests.get(id);
     if (row === undefined) {
-      row = { fencedAt: null, manifestSessionUntil: null, cleanupHoldUntil: null };
+      row = { fencedAt: null, manifestSessionUntil: null, cleanupHoldUntil: null, cleanupHolder: null, dayFolderId: null, fileStem: null };
       this.requests.set(id, row);
     }
     return row;
@@ -399,35 +447,50 @@ class FakeSiteStore {
     return row;
   }
 
-  async mediaBackupRecordSession(requestId: string, isManifest: boolean, folderIds: string[], sessionUntilMs: number) {
+  async mediaBackupRecordSession(requestId: string, isManifest: boolean, folderIds: string[], fileStem: string, sessionUntilMs: number) {
     this.calls += 1;
+    if (this.stall !== null) {
+      await this.stall;
+    }
     const now = Date.now();
     const existing = this.requests.get(requestId);
     if (existing !== undefined && existing.fencedAt !== null) {
-      return "request-fenced";
+      return { outcome: "request-fenced" };
     }
     if (isManifest && existing !== undefined && existing.cleanupHoldUntil !== null && existing.cleanupHoldUntil > now) {
-      return "request-cleanup-busy";
+      return { outcome: "request-cleanup-busy" };
+    }
+    const dayFolderId = folderIds[0] ?? null;
+    if (existing !== undefined && existing.dayFolderId !== null && existing.dayFolderId !== dayFolderId) {
+      return { outcome: "pinned-elsewhere", dayFolderId: existing.dayFolderId };
+    }
+    if (existing !== undefined && existing.fileStem !== null && existing.fileStem !== fileStem) {
+      return { outcome: "stem-mismatch" };
     }
     for (const folderId of folderIds) {
       const row = this.folders.get(folderId);
       if (row !== undefined && row.deleteHoldUntil !== null && row.deleteHoldUntil > now) {
-        return "folder-busy";
+        return { outcome: "folder-busy" };
       }
     }
+    const row = this.request(requestId);
     if (isManifest) {
-      const row = this.request(requestId);
       row.manifestSessionUntil = Math.max(row.manifestSessionUntil ?? 0, sessionUntilMs);
     }
+    row.dayFolderId = row.dayFolderId ?? dayFolderId;
+    row.fileStem = row.fileStem ?? fileStem;
     for (const folderId of folderIds) {
-      const row = this.folder(folderId);
-      row.sessionUntil = Math.max(row.sessionUntil ?? 0, sessionUntilMs);
+      const folderRow = this.folder(folderId);
+      folderRow.sessionUntil = Math.max(folderRow.sessionUntil ?? 0, sessionUntilMs);
     }
-    return "recorded";
+    return { outcome: "recorded" };
   }
 
-  async mediaBackupBeginRequestCleanup(requestId: string, reason: string, holdMs: number) {
+  async mediaBackupBeginRequestCleanup(requestId: string, reason: string, holder: string, holdMs: number) {
     this.calls += 1;
+    if (this.stall !== null) {
+      await this.stall;
+    }
     const now = Date.now();
     const row = this.request(requestId);
     if (reason === "failed-request" && row.fencedAt === null) {
@@ -436,14 +499,28 @@ class FakeSiteStore {
     if (row.manifestSessionUntil !== null && row.manifestSessionUntil > now) {
       return { outcome: "manifest-session-live", manifestSessionUntilMs: row.manifestSessionUntil };
     }
-    if (reason === "duplicate-copy") {
-      row.cleanupHoldUntil = now + holdMs;
+    if (row.cleanupHoldUntil !== null && row.cleanupHoldUntil > now && row.cleanupHolder !== holder) {
+      return { outcome: "cleanup-busy", cleanupHoldUntilMs: row.cleanupHoldUntil };
     }
-    return { outcome: "proceed" };
+    row.cleanupHoldUntil = now + holdMs;
+    row.cleanupHolder = holder;
+    return { outcome: "proceed", pinnedDayFolderId: row.dayFolderId, pinnedStem: row.fileStem };
+  }
+
+  async mediaBackupEndRequestCleanup(requestId: string, holder: string) {
+    this.calls += 1;
+    const row = this.requests.get(requestId);
+    if (row !== undefined && row.cleanupHolder === holder) {
+      row.cleanupHoldUntil = null;
+      row.cleanupHolder = null;
+    }
   }
 
   async mediaBackupHoldFolderDelete(folderId: string, holdMs: number) {
     this.calls += 1;
+    if (this.stall !== null) {
+      await this.stall;
+    }
     const now = Date.now();
     const row = this.folder(folderId);
     if (row.sessionUntil !== null && row.sessionUntil > now) {
@@ -635,13 +712,22 @@ describe("agency-orchestrator#274 registry, route and twin", () => {
     const signingKeys = (await crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"])) as CryptoKeyPair;
     const spki = new Uint8Array((await crypto.subtle.exportKey("spki", signingKeys.publicKey)) as ArrayBuffer);
     const publicKeyPem = `-----BEGIN PUBLIC KEY-----\n${bytesToBase64(spki)}\n-----END PUBLIC KEY-----\n`;
-    const spent = new Set<string>();
+    // One spent set per instance, as the real Durable Object has: a cross-route replay is caught only when both
+    // routes pick the same instance.
+    const spentByInstance = new Map<string, Set<string>>();
+    const nonceInstances: string[] = [];
     const nonceNamespace = {
       idFromName: (name: string) => name,
       get: (name: string) => {
-        if (name === "dirb-nonce") {
+        if (name.startsWith("dirb-nonce")) {
           return {
             consume: async (nonce: string) => {
+              nonceInstances.push(name);
+              let spent = spentByInstance.get(name);
+              if (spent === undefined) {
+                spent = new Set();
+                spentByInstance.set(name, spent);
+              }
               if (spent.has(nonce)) {
                 return "replay";
               }
@@ -657,14 +743,16 @@ describe("agency-orchestrator#274 registry, route and twin", () => {
     drive.install();
     const workerEnv = env({ DY_SIGNING_PUBLIC_KEY: publicKeyPem, NONCE_STORE: nonceNamespace as unknown as Env["NONCE_STORE"] });
     let nonceCounter = 0;
+    let lastEnvelope = "";
     const send = async (op: string, params: unknown) => {
       nonceCounter += 1;
       const job = { op, params: JSON.stringify(params), accountId: "acct-example", timestamp: new Date(NOW).toISOString(), nonce: String(nonceCounter).padStart(32, "0") };
       const signature = bytesToBase64(
         new Uint8Array(await crypto.subtle.sign({ name: "Ed25519" }, signingKeys.privateKey, new TextEncoder().encode(canonicalizeDispatchJob(job as never)))),
       );
+      lastEnvelope = JSON.stringify({ job, signature });
       return worker.fetch(
-        new Request("https://worker.example/media/backup-actuate", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ job, signature }) }),
+        new Request("https://worker.example/media/backup-actuate", { method: "POST", headers: { "content-type": "application/json" }, body: lastEnvelope }),
         workerEnv,
       );
     };
@@ -690,6 +778,32 @@ describe("agency-orchestrator#274 registry, route and twin", () => {
     const deleted = await send("media-backup-delete", { mode: "folder", sharedDriveId: SHARED_DRIVE, folderId: null, cellId: CELL_ID, siteId: SITE_ID, folderIds: ["missingFolder0001"] });
     expect(deleted.status).toBe(200);
     expect(await deleted.json()).toMatchObject({ ok: true, mode: "folder", results: [{ id: "missingFolder0001", outcome: "gone" }] });
+    // The same signed job on /actuate is a replay: both routes spend it in the same shard.
+    const replay = await worker.fetch(
+      new Request("https://worker.example/actuate", { method: "POST", headers: { "content-type": "application/json" }, body: lastEnvelope }),
+      workerEnv,
+    );
+    expect(replay.status).toBe(401);
+    expect(await replay.json()).toMatchObject({ reason: "replay" });
+    // No new media backup op spends its nonce in the agency-wide singleton.
+    expect(nonceInstances.length).toBe(4);
+    expect(nonceInstances.includes("dirb-nonce")).toBe(false);
+  });
+
+  it("shards the nonces of the per-file media backup ops; every other op keeps the singleton", () => {
+    const shards = new Set<string>();
+    for (let index = 0; index < 2000; index += 1) {
+      const nonce = `nonce-${index}-0123456789abcdef`;
+      const instance = dispatchNonceInstanceName("media-backup-upload-session", nonce);
+      expect(instance).toMatch(/^dirb-nonce:[0-9a-f]{2}$/);
+      // The same job always picks the same instance.
+      expect(dispatchNonceInstanceName("media-backup-upload-session", nonce)).toBe(instance);
+      shards.add(instance);
+    }
+    // 2000 nonces over 256 shards: every shard gets some, none is a hot spot of the whole agency.
+    expect(shards.size).toBeGreaterThan(200);
+    expect(dispatchNonceInstanceName("media-backup-drive-token", "nonce-1-0123456789abcdef")).toBe("dirb-nonce");
+    expect(dispatchNonceInstanceName("dns-record-upsert", "nonce-1-0123456789abcdef")).toBe("dirb-nonce");
   });
 });
 
@@ -837,10 +951,49 @@ describe("media-backup-upload-session", () => {
     expect(drive.calls.some((call) => call.url.includes("/upload/"))).toBe(false);
   });
 
+  it("overlapping first sessions that each create a day folder still put every file of the request in one folder", async () => {
+    const drive = new FakeDrive();
+    drive.install();
+    // Both sessions run at once: each lists the missing folders, then each creates its own copy.
+    drive.pairFolderCreates = true;
+    const [partOne, partTwo] = await Promise.all([
+      actuateMediaBackupUploadSession(uploadParams({ requestId: "reqrace", partIndex: 1 }), env()),
+      actuateMediaBackupUploadSession(uploadParams({ requestId: "reqrace", partIndex: 2 }), env()),
+    ]);
+    drive.pairFolderCreates = false;
+    if (!partOne.ok || !partTwo.ok) {
+      throw new Error("a session was refused");
+    }
+    const dayFolders = [...drive.files.values()].filter((file) => file.appProperties.dyFolderLevel === "day");
+    expect(dayFolders.length).toBe(2);
+    expect(partTwo.parentId).toBe(partOne.parentId);
+    // The manifest session resolves the layout again (it picks the lowest ids) and still joins the pinned folder.
+    const manifest = await actuateMediaBackupUploadSession(uploadParams({ requestId: "reqrace", kind: "manifest", partIndex: null, generationKind: "full" }), env());
+    if (!manifest.ok) {
+      throw new Error(manifest.detail);
+    }
+    expect(manifest.parentId).toBe(partOne.parentId);
+    // The three uploads complete. After the manifest session's record lapses, a cleanup of the parts keeps both.
+    const parts = [partOne, partTwo].map((part) => drive.add({ name: part.name, parents: [part.parentId], appProperties: part.appProperties }));
+    drive.add({ name: manifest.name, parents: [manifest.parentId], appProperties: manifest.appProperties });
+    vi.setSystemTime(NOW + 9 * DAY_MS);
+    const cleanup = await actuateMediaBackupDelete(requestParams(parts.map((part) => part.id), "failed-request", "reqrace"), env());
+    expect(cleanup).toMatchObject({ complete: false, results: [{ code: "manifest-exists" }, { code: "manifest-exists" }] });
+    expect(drive.deletes()).toEqual([]);
+  });
+
+  it("refuses a session whose name stem differs from the request's first session", async () => {
+    const drive = new FakeDrive();
+    drive.install();
+    expect(await actuateMediaBackupUploadSession(uploadParams({ requestId: "reqstem" }), env())).toMatchObject({ ok: true });
+    const other = await actuateMediaBackupUploadSession(uploadParams({ requestId: "reqstem", partIndex: 4, captureStartedAt: "2026-12-01T11:00:00.000Z" }), env());
+    expect(other).toMatchObject({ ok: false, code: "request-pinned" });
+  });
+
   it("refuses a session for a fenced request, before Google issues one", async () => {
     const drive = new FakeDrive();
     drive.install();
-    await storeFor(SITE_ID).mediaBackupBeginRequestCleanup("reqnew", "failed-request", 1000);
+    await storeFor(SITE_ID).mediaBackupBeginRequestCleanup("reqnew", "failed-request", "holder-test", 1000);
     const result = await actuateMediaBackupUploadSession(uploadParams(), env());
     expect(result).toMatchObject({ ok: false, code: "request-fenced" });
     expect(drive.calls.some((call) => call.url.includes("/upload/"))).toBe(false);
@@ -1154,6 +1307,39 @@ describe("media-backup-delete batches and budgets", () => {
     expect(result.subrequestsUsed).toBeLessThanOrEqual(45);
   });
 
+  it("a stalled token endpoint cannot hold an op past its wall time, counted from when the request arrived", async () => {
+    const fixture = generationFixture();
+    fixture.drive.stallTokenEndpoint = true;
+    fixture.drive.install();
+    const wallEnv = env({ MEDIA_BACKUP_MAX_WALL_SECONDS: "5" } as Partial<Env>);
+    // The request arrived 4.9 s ago (signature check and nonce consume), so 100 ms of the 5 s remain.
+    const context = { workerOrigin: "https://worker.example", receivedAtMs: NOW - 4_900 };
+    const startedAt = performance.now();
+    const deleted = await actuateMediaBackupDelete(generationParams(fixture), wallEnv, context);
+    const readToken = await actuateMediaBackupDriveReadToken({}, wallEnv, context);
+    const session = await actuateMediaBackupUploadSession(uploadParams(), wallEnv, context);
+    expect(performance.now() - startedAt).toBeLessThan(3_000);
+    expect(deleted).toMatchObject({ ok: false, code: "token" });
+    expect(readToken).toMatchObject({ ok: false });
+    expect(session).toMatchObject({ ok: false, code: "token" });
+    expect(fixture.drive.deletes()).toEqual([]);
+  });
+
+  it("a stalled Durable Object cannot hold a request cleanup past its wall time: every file is kept", async () => {
+    const drive = new FakeDrive();
+    const day = drive.layout(SHARED_DRIVE, CELL_ID, SITE_ID).day.id;
+    const part = drive.add({ name: `${STEM("reqfailed")}-part-00001.zip`, parents: [day], appProperties: partMarks("reqfailed", 1) });
+    drive.install();
+    storeFor(SITE_ID).stall = new Promise<void>(() => undefined);
+    const wallEnv = env({ MEDIA_BACKUP_MAX_WALL_SECONDS: "5" } as Partial<Env>);
+    const context = { workerOrigin: "https://worker.example", receivedAtMs: NOW - 4_800 };
+    const startedAt = performance.now();
+    const result = await actuateMediaBackupDelete(requestParams([part.id]), wallEnv, context);
+    expect(performance.now() - startedAt).toBeLessThan(3_000);
+    expect(result).toMatchObject({ ok: true, complete: false, results: [{ id: part.id, outcome: "kept", code: "budget" }] });
+    expect(drive.deletes()).toEqual([]);
+  });
+
   it("refuses more than 100 ids in the params", () => {
     const fixture = generationFixture();
     const ids: string[] = [];
@@ -1243,6 +1429,79 @@ describe("media-backup-delete request mode", () => {
     expect(await actuateMediaBackupUploadSession(uploadParams({ requestId: "reqdup" }), env())).toMatchObject({ ok: true });
   });
 
+  it("an empty manifest page with a next-page token is not absence: the part is kept and logged", async () => {
+    const drive = new FakeDrive();
+    const day = drive.layout(SHARED_DRIVE, CELL_ID, SITE_ID).day.id;
+    const part = drive.add({ name: `${STEM("reqfailed")}-part-00001.zip`, parents: [day], appProperties: partMarks("reqfailed", 1) });
+    drive.listOverride = (query) => {
+      if (query.includes("-manifest.jsonl")) {
+        return { files: [], nextPageToken: "later-page" };
+      }
+      return null;
+    };
+    drive.install();
+    const result = await actuateMediaBackupDelete(requestParams([part.id]), env());
+    expect(result).toMatchObject({ complete: false, results: [{ id: part.id, outcome: "kept", code: "incomplete-listing" }] });
+    expect(drive.deletes()).toEqual([]);
+    expect(vi.mocked(console.warn).mock.calls.some((call) => String(call[0]).includes("incomplete listing"))).toBe(true);
+  });
+
+  it("overlapping duplicate-copy cleanups of copies A and B never delete both: the second gets a busy refusal", async () => {
+    const drive = new FakeDrive();
+    const day = drive.layout(SHARED_DRIVE, CELL_ID, SITE_ID).day.id;
+    const name = `${STEM("reqdup")}-part-00002.zip`;
+    const copyA = drive.add({ name, parents: [day], appProperties: partMarks("reqdup", 2) });
+    const copyB = drive.add({ name, parents: [day], appProperties: partMarks("reqdup", 2) });
+    drive.install();
+    // The first call's DELETE waits until the second call has finished, so both calls overlap fully: without the
+    // exclusion, each would see the other's copy as the one that stays.
+    let secondDone: () => void = () => undefined;
+    const secondFinished = new Promise<void>((resolve) => {
+      secondDone = resolve;
+    });
+    drive.beforeDelete = async (id) => {
+      if (id === copyA.id) {
+        await secondFinished;
+      }
+    };
+    const firstCall = actuateMediaBackupDelete(requestParams([copyA.id], "duplicate-copy", "reqdup"), env());
+    // Let the first call take the hold and reach its DELETE.
+    await vi.waitFor(() => {
+      expect(drive.calls.some((call) => call.method === "DELETE")).toBe(true);
+    });
+    const second = await actuateMediaBackupDelete(requestParams([copyB.id], "duplicate-copy", "reqdup"), env());
+    secondDone();
+    const first = await firstCall;
+    drive.beforeDelete = null;
+    const outcomes = [first, second].map((result) => (result.ok ? result.results[0] : null));
+    expect(outcomes.filter((entry) => entry?.outcome === "deleted").length).toBe(1);
+    expect(outcomes.filter((entry) => entry?.code === "cleanup-busy").length).toBe(1);
+    expect(drive.files.has(copyA.id) || drive.files.has(copyB.id)).toBe(true);
+    // The hold was given back: a later call for the survivor runs, finds no other copy and keeps it.
+    const survivor = drive.files.has(copyA.id) ? copyA.id : copyB.id;
+    const later = await actuateMediaBackupDelete(requestParams([survivor], "duplicate-copy", "reqdup"), env());
+    expect(later).toMatchObject({ complete: false, results: [{ id: survivor, outcome: "kept", code: "no-kept-copy" }] });
+    expect(drive.files.has(survivor)).toBe(true);
+  });
+
+  it("a cleanup also checks the request's pinned folder: a part elsewhere stays while the manifest is published there", async () => {
+    const drive = new FakeDrive();
+    drive.install();
+    const session = await actuateMediaBackupUploadSession(uploadParams({ requestId: "reqpin", kind: "manifest", partIndex: null, generationKind: "full" }), env());
+    if (!session.ok) {
+      throw new Error(session.detail);
+    }
+    // The manifest completed in the pinned folder. A part of the request sits in another marked day folder of the site.
+    drive.add({ name: session.name, parents: [session.parentId], appProperties: session.appProperties });
+    const otherDay = drive.layout(SHARED_DRIVE, CELL_ID, SITE_ID, "02").day.id;
+    const strayPart = drive.add({ name: `${STEM("reqpin")}-part-00001.zip`, parents: [otherDay], appProperties: partMarks("reqpin", 1) });
+    // The manifest session's record has lapsed (a week later).
+    vi.setSystemTime(NOW + 9 * DAY_MS);
+    const result = await actuateMediaBackupDelete(requestParams([strayPart.id], "failed-request", "reqpin"), env());
+    expect(result).toMatchObject({ complete: false, results: [{ id: strayPart.id, outcome: "kept", code: "manifest-exists" }] });
+    expect(drive.deletes()).toEqual([]);
+  });
+
   it("keeps a file whose name does not match its part mark or request", async () => {
     const drive = new FakeDrive();
     const day = drive.layout(SHARED_DRIVE, CELL_ID, SITE_ID).day.id;
@@ -1299,6 +1558,21 @@ describe("media-backup-delete folder mode", () => {
         { outcome: "kept", code: "not-in-destination" },
       ],
     });
+    expect(drive.deletes()).toEqual([]);
+  });
+
+  it("an emptiness listing with an entry it cannot read keeps the folder", async () => {
+    const drive = new FakeDrive();
+    const layout = drive.layout(SHARED_DRIVE, CELL_ID, SITE_ID);
+    drive.listOverride = (query) => {
+      if (query === `'${layout.day.id}' in parents`) {
+        return { files: [{ name: "no-id-entry" }] };
+      }
+      return null;
+    };
+    drive.install();
+    const result = await actuateMediaBackupDelete(folderParams([layout.day.id]), env());
+    expect(result).toMatchObject({ complete: false, results: [{ id: layout.day.id, outcome: "kept", code: "unreadable" }] });
     expect(drive.deletes()).toEqual([]);
   });
 

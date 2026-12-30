@@ -81,7 +81,32 @@ export class RequestBudget {
     const remainingMs = this.deadlineMs - Date.now();
     return AbortSignal.timeout(Math.max(remainingMs, 1));
   }
+
+  /**
+   * Wait for `pending` at most until the op's deadline. A call that cannot take an abort signal (a Durable Object
+   * call) may still finish later: every caller treats DEADLINE_PASSED as "not known" and keeps its targets.
+   */
+  async untilDeadline<T>(pending: Promise<T>): Promise<T | typeof DEADLINE_PASSED> {
+    const remainingMs = this.deadlineMs - Date.now();
+    if (remainingMs <= 0) {
+      return DEADLINE_PASSED;
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const deadline = new Promise<typeof DEADLINE_PASSED>((resolve) => {
+      timer = setTimeout(() => resolve(DEADLINE_PASSED), remainingMs);
+    });
+    try {
+      return await Promise.race([pending, deadline]);
+    } finally {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+      }
+    }
+  }
 }
+
+/** The answer of RequestBudget.untilDeadline when the op's wall time ran out first. */
+export const DEADLINE_PASSED: unique symbol = Symbol("deadline-passed");
 
 // ── one Drive call ─────────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -356,9 +381,12 @@ export async function listDriveFiles(
   const files: DriveFileMeta[] = [];
   for (const raw of answer.body.files) {
     const file = parseDriveFile(raw);
-    if (file !== null) {
-      files.push(file);
+    // An entry without an id is an item this op cannot judge. Dropping it could make a folder look empty or a
+    // manifest look absent, so the whole listing counts as unknown.
+    if (file === null) {
+      return { kind: "unknown", detail: "the listing holds an entry without an id", outOfBudget: false };
     }
+    files.push(file);
   }
   return { kind: "listed", files, more: typeof answer.body.nextPageToken === "string" };
 }

@@ -891,7 +891,7 @@ refuses the op; no signed job can change them):
 | `MEDIA_BACKUP_RETENTION_FLOOR_DAYS` | `3` | The least days a generation stays after a newer full generation completed. A generation's own `dyRetentionDays` can only raise it |
 | `MEDIA_BACKUP_DELETE_MAX_TARGETS` | `10` | Files or folders per `media-backup-delete` call (at most 100) |
 | `MEDIA_BACKUP_MAX_SUBREQUESTS` | `45` | Outbound calls per op: the token mint, the Durable Object calls, every Drive read, listing, retry and delete, and the nonce consume of the dispatch. The default stays under the Workers Free plan's 50 |
-| `MEDIA_BACKUP_MAX_WALL_SECONDS` | `25` | Wall time per op |
+| `MEDIA_BACKUP_MAX_WALL_SECONDS` | `25` | Wall time per op, counted from when the Worker received the request (the signature check and the nonce consume count). The token request, every Drive call and every Durable Object wait stop at it; what is left is `kept` (`budget`) or a `token` refusal |
 
 **`media-backup-drive-read-token`.** Params `{}`. Success:
 `{ok: true, op, accessToken, tokenType: "Bearer", expiresAt, serviceAccount,
@@ -938,9 +938,15 @@ restores. Failure: `{ok: false, op, detail}` with a fixed text.
   one new file and cannot change it after completion (live proof u2-u7, o1).
   It lives about one week (`expiresAt`). The runner must not write it into a
   log, an error, telemetry or a durable record.
+- The first session of a request pins its day folder and its name stem (slug
+  and `captureStartedAt`). A later session of the request lands in the pinned
+  day folder after the writer checks it is still a marked day folder of the
+  site, cell and date, even when its own lookup found another copy of that
+  folder. A session with another stem is refused (`request-pinned`).
 - Refusal: `{ok: false, op, code, detail}` with `code` one of
   `not-configured`, `token`, `destination`, `layout`, `request-fenced`,
-  `request-cleanup-busy`, `folder-busy`, `session`, `budget`.
+  `request-cleanup-busy`, `request-pinned`, `folder-busy`, `session`,
+  `budget`.
 
 **`media-backup-delete`.** Every mode names the destination and owner:
 `sharedDriveId`, `folderId` (or `null`), `cellId`, `siteId`, and at most 100
@@ -981,8 +987,12 @@ age, a retention, a completion time or a request status from the job.
   files included) shows no other file of the generation.
 - **request**: only `part` and `full-archive` files of `requestId`, never a
   manifest, whose names are this request's names. A part is kept while a file
-  named `<stem>-manifest.jsonl` sits in its folder (by parent and exact name,
-  trashed included; not the appProperties index). `failed-request` first
+  named `<stem>-manifest.jsonl` sits in its folder or in the request's pinned
+  day folder (by parent and exact name, trashed included; not the
+  appProperties index). A listing with a next-page token or an entry without an
+  id proves nothing: the file is kept (`incomplete-listing` or `unreadable`).
+  Two request cleanups of one request never overlap: the second gets
+  `cleanup-busy` for every file and sends the call again later. `failed-request` first
   fences the request in the site's Durable Object: no new upload session is
   issued for it afterwards, and the call keeps everything while a manifest
   session of the request can still complete. `duplicate-copy` deletes a copy
@@ -1002,7 +1012,8 @@ age, a retention, a completion time or a request status from the job.
   `null`). `outcome` is `deleted`, `gone` or `kept`. A kept entry's `code` is
   one of `batch-limit`, `budget`, `unreadable`, `not-in-destination`, `marks`,
   `trashed`, `target-manifest`, `witness`, `retention`, `manifest-exists`,
-  `manifest-session-live`, `no-kept-copy`, `session-live`, `not-empty`,
+  `manifest-session-live`, `cleanup-busy`, `incomplete-listing`,
+  `no-kept-copy`, `session-live`, `not-empty`,
   `protected-folder`, `files-remain`, `delete-refused`, `still-visible`.
   `complete` is true only when every entry is `deleted` or `gone`. Send the
   kept ids again to retry; a retry never widens the targets.
@@ -1017,15 +1028,31 @@ request cleanup and the folder delete check the same record first. Whichever
 runs second sees the first: a cleanup waits out a live manifest session (and
 reports `manifest-session-live`), and a folder with a live session is kept
 (`session-live`). A fenced request gets no new session (`request-fenced`).
+The record also pins the request to one day folder and one name stem, so two
+overlapping first sessions that each created a copy of a missing day folder
+still put every file of the request (and its manifest) in one folder. A
+request cleanup holds the request until it ends, so two cleanups cannot each
+keep the copy the other deletes.
+
+**Replay protection.** The three ops spend their nonce in one of 256
+NonceStore shards (`dirb-nonce:<00..ff>`, a hash of the nonce), not the
+agency-wide `dirb-nonce` singleton: the runner asks for one upload session per
+file, and one object for every site and cell of the agency would serialize
+them. `/actuate`, `/media/backup-actuate` and the onboarding proof pick the
+same shard for a job, so a job is still single-use across the routes. Every
+other op keeps the singleton.
 
 **Cost.** Each upload session costs about 7 to 12 Worker subrequests (a token,
 up to five folder lookups, a creation only for a new folder, one Durable Object
-call, one session start). A delete costs a token, 1 to 2 access reads, the
+call, one session start; plus 2 to 4 folder reads when its own lookup found
+another copy of the request's pinned day folder). A delete costs a token, 1 to 2 access reads, the
 guard reads (about 1 to 3 per file, with the folder chain read once per op),
-and one DELETE per file, plus one more read after a `404`. The runner's bytes
+and one DELETE per file, plus one more read after a `404`; a request cleanup
+adds two Durable Object calls and one more manifest lookup when a file is not
+in the pinned folder. The runner's bytes
 go straight to Google: the Worker buffers no file content. The Durable Object
-keeps one small row per manifest session and per layout folder, for about one
-week past the session's expiry.
+keeps one small row per request and per layout folder, for about one week past
+the session's expiry.
 
 **Mandatory later removal.** `media-backup-drive-token` still hands the runner
 a full-scope Drive token of `GCP_SERVICE_ACCOUNT_KEY`. The security goal of

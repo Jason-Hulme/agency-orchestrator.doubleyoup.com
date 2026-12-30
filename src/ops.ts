@@ -497,6 +497,11 @@ import {
 export interface ActuateContext {
   /** This Worker's public origin as the platform reached it, `https://<host>`. */
   workerOrigin: string;
+  /**
+   * agency-orchestrator#274: when the Worker received the request (ms since epoch). The media backup ops count their
+   * wall-time limit from here, so the signature check and the nonce consume before the op count too.
+   */
+  receivedAtMs?: number;
 }
 
 /** A fully-typed op definition: validate/actuate agree on the params type P. */
@@ -882,15 +887,15 @@ export const DISPATCH_OP_REGISTRY: Record<DispatchOp, RegisteredOp> = {
   }),
   "media-backup-drive-read-token": defineOp<MediaBackupDriveReadTokenParams>({
     validateParams: validateMediaBackupDriveReadTokenParams,
-    actuate: (params, env) => actuateMediaBackupDriveReadToken(params, env),
+    actuate: (params, env, context) => actuateMediaBackupDriveReadToken(params, env, context),
   }),
   "media-backup-upload-session": defineOp<MediaBackupUploadSessionParams>({
     validateParams: validateMediaBackupUploadSessionParams,
-    actuate: (params, env) => actuateMediaBackupUploadSession(params, env),
+    actuate: (params, env, context) => actuateMediaBackupUploadSession(params, env, context),
   }),
   "media-backup-delete": defineOp<MediaBackupDeleteParams>({
     validateParams: validateMediaBackupDeleteParams,
-    actuate: (params, env) => actuateMediaBackupDelete(params, env),
+    actuate: (params, env, context) => actuateMediaBackupDelete(params, env, context),
   }),
   "media-backup-full-archive-read": defineOp<MediaBackupFullArchiveReadParams>({
     validateParams: validateMediaBackupFullArchiveReadParams,

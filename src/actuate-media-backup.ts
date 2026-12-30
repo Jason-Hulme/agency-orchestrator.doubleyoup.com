@@ -14,6 +14,8 @@
 // record, a log or telemetry.
 
 import type { Env } from "./env.js";
+import type { ActuateContext } from "./ops.js";
+import type { MediaBackupCleanupStart, MediaBackupFolderHold, MediaBackupSessionRecordOutcome } from "./nonce-store.js";
 import {
   type MediaBackupDeleteFolderParams,
   type MediaBackupDeleteGenerationParams,
@@ -42,6 +44,7 @@ import {
   DRIVE_PROPERTY_SITE,
   DRIVE_UPLOAD_API,
   DRIVE_UPLOAD_SESSION_HOST,
+  DEADLINE_PASSED,
   LayoutCheck,
   RequestBudget,
   backupFileStem,
@@ -84,6 +87,18 @@ export const MEDIA_BACKUP_MAX_WALL_SECONDS_DEFAULT = 25;
 const MEDIA_BACKUP_MAX_WALL_SECONDS_LIMIT = 300;
 /** The nonce consume of the signed dispatch already used one subrequest before the op ran. */
 const SUBREQUESTS_USED_BEFORE_OP = 1;
+
+/**
+ * The budget of one op. The wall time counts from when the Worker received the request, so the signature check and
+ * the nonce consume before the op are inside the limit too.
+ */
+function opBudget(limits: MediaBackupLimits, context: ActuateContext | undefined): RequestBudget {
+  let startedAtMs = Date.now();
+  if (context?.receivedAtMs !== undefined) {
+    startedAtMs = context.receivedAtMs;
+  }
+  return new RequestBudget(limits.maxSubrequests, startedAtMs + limits.maxWallMs, SUBREQUESTS_USED_BEFORE_OP);
+}
 /** Google documents that a resumable session URL expires after one week. The DO keeps the record one day longer. */
 const UPLOAD_SESSION_LIFETIME_MS = 7 * 24 * 60 * 60 * 1000;
 const UPLOAD_SESSION_RECORD_MS = 8 * 24 * 60 * 60 * 1000;
@@ -239,13 +254,22 @@ function readDeleterKey(env: Env): KeyOutcome {
   return deleter;
 }
 
-/** Mint a token. Null on any failure: mintGoogleAccessToken puts Google's body into its error, so the error is dropped. */
-async function mintToken(budget: RequestBudget | null, key: DriveKey, scope: string): Promise<string | null> {
-  if (budget !== null && !budget.take()) {
+/**
+ * Mint a token. Null on any failure: mintGoogleAccessToken puts Google's body into its error, so the error is dropped.
+ * The token request aborts at the op's deadline.
+ */
+async function mintToken(budget: RequestBudget, key: DriveKey, scope: string): Promise<string | null> {
+  if (!budget.take()) {
     return null;
   }
   try {
-    return await mintGoogleAccessToken({ clientEmail: key.clientEmail, privateKeyPem: key.privateKeyPem, tokenUri: key.tokenUri, scope });
+    return await mintGoogleAccessToken({
+      clientEmail: key.clientEmail,
+      privateKeyPem: key.privateKeyPem,
+      tokenUri: key.tokenUri,
+      scope,
+      signal: budget.callSignal(),
+    });
   } catch {
     return null;
   }
@@ -281,13 +305,19 @@ export type MediaBackupDriveReadTokenResult =
 export async function actuateMediaBackupDriveReadToken(
   _params: MediaBackupDriveReadTokenParams,
   env: Env,
+  context?: ActuateContext,
 ): Promise<MediaBackupDriveReadTokenResult> {
+  const limits = readMediaBackupLimits(env);
+  if (!limits.ok) {
+    return { ok: false, op: "media-backup-drive-read-token", detail: limits.detail };
+  }
   const writer = readWriterKey(env);
   if (!writer.ok) {
     return { ok: false, op: "media-backup-drive-read-token", detail: writer.detail };
   }
+  const budget = opBudget(limits.limits, context);
   const requestedAtMs = Date.now();
-  const accessToken = await mintToken(null, writer.key, GOOGLE_SCOPE_DRIVE_READONLY);
+  const accessToken = await mintToken(budget, writer.key, GOOGLE_SCOPE_DRIVE_READONLY);
   if (accessToken === null) {
     return { ok: false, op: "media-backup-drive-read-token", detail: MINT_FAILURE_DETAIL };
   }
@@ -328,6 +358,7 @@ export type MediaBackupUploadRefusal =
   | "layout"
   | "request-fenced"
   | "request-cleanup-busy"
+  | "request-pinned"
   | "folder-busy"
   | "session"
   | "budget";
@@ -393,6 +424,10 @@ async function resolveLayoutFolder(
   if (listed.kind !== "listed") {
     return { ok: false, code: "layout", detail: `the ${marks[DRIVE_PROPERTY_FOLDER_LEVEL]} folder lookup failed: ${listed.detail}` };
   }
+  // A partial listing could hide the folder every other run picks, so this run would start a second copy.
+  if (listed.more) {
+    return { ok: false, code: "layout", detail: `the ${marks[DRIVE_PROPERTY_FOLDER_LEVEL]} folder lookup found more than one page of folders` };
+  }
   const marked = listed.files.filter((folder) => {
     if (folder.trashed || folder.driveId !== sharedDriveId || folder.parents.length !== 1 || folder.parents[0] !== parentId) {
       return false;
@@ -446,12 +481,131 @@ function isDriveUploadSessionUrl(location: string | null): location is string {
   return url.searchParams.has("upload_id");
 }
 
+type SessionRecordStep =
+  | { outcome: "recorded" }
+  | { outcome: "pinned-elsewhere"; dayFolderId: string }
+  | { outcome: "refused"; code: MediaBackupUploadRefusal; detail: string };
+
+/** Record one session in the site's Durable Object, inside the op's budget and deadline. */
+async function recordUploadSession(
+  budget: RequestBudget,
+  env: Env,
+  params: MediaBackupUploadSessionParams,
+  folderIds: string[],
+  nowMs: number,
+): Promise<SessionRecordStep> {
+  if (!budget.take()) {
+    return { outcome: "refused", code: "budget", detail: "the op's subrequest or time budget ran out" };
+  }
+  const stem = backupFileStem(params.slug, params.captureStartedAt, params.requestId);
+  const recorded = await budget.untilDeadline<MediaBackupSessionRecordOutcome>(
+    siteStore(env, params.siteId).mediaBackupRecordSession(
+      params.requestId,
+      params.kind === "manifest",
+      folderIds,
+      stem,
+      nowMs + UPLOAD_SESSION_RECORD_MS,
+    ),
+  );
+  if (recorded === DEADLINE_PASSED) {
+    return { outcome: "refused", code: "budget", detail: "the op's wall time ran out while the session was recorded: ask for the session again" };
+  }
+  if (recorded.outcome === "recorded") {
+    return { outcome: "recorded" };
+  }
+  if (recorded.outcome === "pinned-elsewhere") {
+    return { outcome: "pinned-elsewhere", dayFolderId: recorded.dayFolderId };
+  }
+  if (recorded.outcome === "stem-mismatch") {
+    return {
+      outcome: "refused",
+      code: "request-pinned",
+      detail: "an earlier session of this request used another slug or capture start: every file of a request must share one name stem",
+    };
+  }
+  if (recorded.outcome === "request-fenced") {
+    return { outcome: "refused", code: "request-fenced", detail: "a failed-request cleanup has run for this request: it gets no new upload session" };
+  }
+  if (recorded.outcome === "request-cleanup-busy") {
+    return {
+      outcome: "refused",
+      code: "request-cleanup-busy",
+      detail: "a cleanup of this request is running: ask for the manifest session again in a minute",
+    };
+  }
+  return { outcome: "refused", code: "folder-busy", detail: "a layout folder of this file is being deleted: ask for the session again in a minute" };
+}
+
+type PinnedFolders = { ok: true; folderIds: string[] } | { ok: false; code: MediaBackupUploadRefusal; detail: string };
+
+/**
+ * The day, month and year folder ids of the request's pinned day folder, after the writer read them: the pinned
+ * folder must still be a live, marked day folder of the signed site and cell in the pinned layout, for the request's
+ * own date. Anything else is a refusal, never a second folder for the request.
+ */
+async function pinnedLayoutFolders(
+  budget: RequestBudget,
+  token: string,
+  params: MediaBackupUploadSessionParams,
+  dayFolderId: string,
+  date: { year: string; month: string; day: string },
+): Promise<PinnedFolders> {
+  const pinnedRefusal = (reason: string): PinnedFolders => ({
+    ok: false,
+    code: "request-pinned",
+    detail: `an earlier session of this request uses another day folder, and ${reason}`,
+  });
+  const lookup = await getDriveFile(budget, token, dayFolderId);
+  if (lookup.kind === "unknown") {
+    if (lookup.outOfBudget) {
+      return { ok: false, code: "budget", detail: "the op's subrequest or time budget ran out" };
+    }
+    return pinnedRefusal(`it could not be read: ${lookup.detail}`);
+  }
+  if (lookup.kind === "not-found") {
+    return pinnedRefusal("it is not visible to the writer");
+  }
+  const layout = new LayoutCheck(budget, token, {
+    sharedDriveId: params.sharedDriveId,
+    folderId: params.folderId,
+    siteId: params.siteId,
+    cellId: params.cellId,
+  });
+  const placement = await layout.placementOfFolder(lookup.file, "day");
+  if (placement.kind === "unknown" && placement.outOfBudget) {
+    return { ok: false, code: "budget", detail: "the op's subrequest or time budget ran out" };
+  }
+  if (placement.kind !== "nested") {
+    let reason = "it is not in the pinned layout";
+    if (placement.kind === "outside") {
+      reason = placement.reason;
+    }
+    if (placement.kind === "unknown") {
+      reason = placement.detail;
+    }
+    return pinnedRefusal(`it cannot be used: ${reason}`);
+  }
+  // placementOfFolder lists the folders nearest first: day, month, year, site, cell.
+  const [day, month, year] = placement.folders;
+  if (day === undefined || month === undefined || year === undefined) {
+    return pinnedRefusal("its folder chain is incomplete");
+  }
+  if (day.name !== date.day || month.name !== date.month || year.name !== date.year) {
+    return pinnedRefusal("it is not the folder of the request's capture date");
+  }
+  return { ok: true, folderIds: [day.id, month.id, year.id] };
+}
+
 /**
  * One resumable upload session for ONE NEW file. The session is a files.create (POST), never an update: Drive gives it
  * a new file id at completion, and a completed session cannot change the file (live proof o1: content, name and marks
  * unchanged after four overwrite attempts). The Worker never sends createdTime, a file id or an endpoint from the job.
  */
-export async function actuateMediaBackupUploadSession(params: MediaBackupUploadSessionParams, env: Env): Promise<MediaBackupUploadSessionResult> {
+export async function actuateMediaBackupUploadSession(
+  params: MediaBackupUploadSessionParams,
+  env: Env,
+  context?: ActuateContext,
+): Promise<MediaBackupUploadSessionResult> {
   const limits = readMediaBackupLimits(env);
   if (!limits.ok) {
     return uploadRefusal("not-configured", limits.detail);
@@ -460,7 +614,7 @@ export async function actuateMediaBackupUploadSession(params: MediaBackupUploadS
   if (!writer.ok) {
     return uploadRefusal("not-configured", writer.detail);
   }
-  const budget = new RequestBudget(limits.limits.maxSubrequests, Date.now() + limits.limits.maxWallMs, SUBREQUESTS_USED_BEFORE_OP);
+  const budget = opBudget(limits.limits, context);
   const token = await mintToken(budget, writer.key, GOOGLE_SCOPE_DRIVE_FULL);
   if (token === null) {
     return uploadRefusal("token", MINT_FAILURE_DETAIL);
@@ -491,6 +645,7 @@ export async function actuateMediaBackupUploadSession(params: MediaBackupUploadS
     { level: "day", name: date.day, extra: {} },
   ];
   let parentId = layoutTopId(params);
+  // Day first: the Durable Object pins the request to the first id (its day folder).
   const prunableFolderIds: string[] = [];
   for (const level of levels) {
     const marks = { [DRIVE_PROPERTY_KIND]: DRIVE_KIND_FOLDER, [DRIVE_PROPERTY_FOLDER_LEVEL]: level.level, ...level.extra };
@@ -500,29 +655,28 @@ export async function actuateMediaBackupUploadSession(params: MediaBackupUploadS
     }
     parentId = step.folder.id;
     if (level.level === "year" || level.level === "month" || level.level === "day") {
-      prunableFolderIds.push(step.folder.id);
+      prunableFolderIds.unshift(step.folder.id);
     }
   }
 
   // Record the session BEFORE Google issues it: a cleanup or a folder delete that runs after this sees it.
-  if (!budget.take()) {
-    return uploadRefusal("budget", "the op's subrequest or time budget ran out");
-  }
   const nowMs = Date.now();
-  const recorded = await siteStore(env, params.siteId).mediaBackupRecordSession(
-    params.requestId,
-    params.kind === "manifest",
-    prunableFolderIds,
-    nowMs + UPLOAD_SESSION_RECORD_MS,
-  );
-  if (recorded === "request-fenced") {
-    return uploadRefusal("request-fenced", "a failed-request cleanup has run for this request: it gets no new upload session");
+  let recorded = await recordUploadSession(budget, env, params, prunableFolderIds, nowMs);
+  if (recorded.outcome === "pinned-elsewhere") {
+    // An earlier session of this request uses another day folder (two first sessions raced and each created a copy
+    // of a missing folder). Every file of a request must sit in one folder, so this file joins the pinned one.
+    const pinned = await pinnedLayoutFolders(budget, token, params, recorded.dayFolderId, date);
+    if (!pinned.ok) {
+      return uploadRefusal(pinned.code, pinned.detail);
+    }
+    parentId = recorded.dayFolderId;
+    recorded = await recordUploadSession(budget, env, params, pinned.folderIds, nowMs);
   }
-  if (recorded === "request-cleanup-busy") {
-    return uploadRefusal("request-cleanup-busy", "a duplicate-copy cleanup of this request is running: ask for the manifest session again in a minute");
+  if (recorded.outcome === "pinned-elsewhere") {
+    return uploadRefusal("request-pinned", "the request's pinned day folder changed while the session was recorded: ask for the session again");
   }
-  if (recorded === "folder-busy") {
-    return uploadRefusal("folder-busy", "a layout folder of this file is being deleted: ask for the session again in a minute");
+  if (recorded.outcome === "refused") {
+    return uploadRefusal(recorded.code, recorded.detail);
   }
 
   const identity = backupFileIdentity(params);
@@ -576,6 +730,8 @@ export type MediaBackupKeptCode =
   | "retention"
   | "manifest-exists"
   | "manifest-session-live"
+  | "cleanup-busy"
+  | "incomplete-listing"
   | "no-kept-copy"
   | "session-live"
   | "not-empty"
@@ -724,7 +880,11 @@ function backupFileMarkProblem(file: DriveFileMeta, siteId: string, requestId: s
   return null;
 }
 
-export async function actuateMediaBackupDelete(params: MediaBackupDeleteParams, env: Env): Promise<MediaBackupDeleteResult> {
+export async function actuateMediaBackupDelete(
+  params: MediaBackupDeleteParams,
+  env: Env,
+  actuateContext?: ActuateContext,
+): Promise<MediaBackupDeleteResult> {
   const limits = readMediaBackupLimits(env);
   if (!limits.ok) {
     return { ok: false, op: "media-backup-delete", mode: params.mode, code: "not-configured", detail: limits.detail };
@@ -733,7 +893,7 @@ export async function actuateMediaBackupDelete(params: MediaBackupDeleteParams, 
   if (!deleter.ok) {
     return { ok: false, op: "media-backup-delete", mode: params.mode, code: "not-configured", detail: deleter.detail };
   }
-  const budget = new RequestBudget(limits.limits.maxSubrequests, Date.now() + limits.limits.maxWallMs, SUBREQUESTS_USED_BEFORE_OP);
+  const budget = opBudget(limits.limits, actuateContext);
   const token = await mintToken(budget, deleter.key, GOOGLE_SCOPE_DRIVE_FULL);
   if (token === null) {
     return { ok: false, op: "media-backup-delete", mode: params.mode, code: "token", detail: MINT_FAILURE_DETAIL };
@@ -1074,6 +1234,11 @@ async function manifestAbsent(context: DeleteContext, sharedDriveId: string, par
   if (listed.files.length > 0) {
     return { ok: false, code: "manifest-exists", reason: "the request's manifest is in the same folder: its parts may be published" };
   }
+  // An empty page with a next-page token proves nothing: the manifest can be on a later page.
+  if (listed.more) {
+    console.warn("media-backup-delete: the manifest lookup answered an incomplete listing; the request's files are kept");
+    return { ok: false, code: "incomplete-listing", reason: "the manifest lookup answered an incomplete listing, so absence is not proven" };
+  }
   return { ok: true };
 }
 
@@ -1102,11 +1267,35 @@ async function keptCopyExists(context: DeleteContext, params: MediaBackupDeleteR
   return { ok: false, code: "no-kept-copy", reason: "no other copy with the same name and marks stays in the folder" };
 }
 
+/** The pinned day folder and name stem of a request, from the site's Durable Object (null for a legacy request). */
+interface RequestPin {
+  dayFolderId: string | null;
+  stem: string | null;
+}
+
+/** The manifest check of `stem` in `parentId`, run once per call. */
+function cachedManifestCheck(
+  context: DeleteContext,
+  params: MediaBackupDeleteRequestParams,
+  manifestChecks: Map<string, CachedCheck>,
+  parentId: string,
+  stem: string,
+): CachedCheck {
+  const cacheKey = `${parentId}/${stem}`;
+  let manifestCheck = manifestChecks.get(cacheKey);
+  if (manifestCheck === undefined) {
+    manifestCheck = manifestAbsent(context, params.sharedDriveId, parentId, stem);
+    manifestChecks.set(cacheKey, manifestCheck);
+  }
+  return manifestCheck;
+}
+
 async function deleteRequestFile(
   context: DeleteContext,
   params: MediaBackupDeleteRequestParams,
   layout: LayoutCheck,
   manifestChecks: Map<string, CachedCheck>,
+  pin: RequestPin,
   id: string,
 ): Promise<MediaBackupTargetResult> {
   const lookup = await getDriveFile(context.budget, context.token, id);
@@ -1141,15 +1330,17 @@ async function deleteRequestFile(
     return kept(id, problem.code, problem.reason);
   }
   const parentId = file.parents[0] as string;
-  const cacheKey = `${parentId}/${named.stem}`;
-  let manifestCheck = manifestChecks.get(cacheKey);
-  if (manifestCheck === undefined) {
-    manifestCheck = manifestAbsent(context, params.sharedDriveId, parentId, named.stem);
-    manifestChecks.set(cacheKey, manifestCheck);
-  }
-  const manifestOutcome = await manifestCheck;
+  const manifestOutcome = await cachedManifestCheck(context, params, manifestChecks, parentId, named.stem);
   if (!manifestOutcome.ok) {
     return kept(id, manifestOutcome.code, manifestOutcome.reason);
+  }
+  // The request's sessions are pinned to one day folder and one name stem: its manifest, when published, is there.
+  // A file somewhere else (an older run, or a copy made before the pin) must not hide a manifest in the pinned folder.
+  if (pin.dayFolderId !== null && pin.stem !== null && (pin.dayFolderId !== parentId || pin.stem !== named.stem)) {
+    const pinnedOutcome = await cachedManifestCheck(context, params, manifestChecks, pin.dayFolderId, pin.stem);
+    if (!pinnedOutcome.ok) {
+      return kept(id, pinnedOutcome.code, `the request's pinned folder: ${pinnedOutcome.reason}`);
+    }
   }
   if (params.reason === "duplicate-copy") {
     const copy = await keptCopyExists(context, params, file);
@@ -1166,21 +1357,31 @@ async function deleteRequestFiles(context: DeleteContext, params: MediaBackupDel
     const all = [...results, ...overflow];
     return { ok: true, op: "media-backup-delete", mode: "request", complete: all.every(isSettled), results: all, subrequestsUsed: context.budget.subrequestsUsed };
   };
-  // The fence (failed-request) or the hold (duplicate-copy) comes before any Drive read: an upload session recorded
-  // after it is refused, and one recorded before it is seen here.
+  // The fence (failed-request) and the hold come before any Drive read: an upload session recorded after it is
+  // refused, and one recorded before it is seen here. The hold also makes request cleanups mutually exclusive.
   if (!context.budget.take()) {
     return finish(batch.map((id) => kept(id, "budget", "the op's budget ran out before the cleanup could start")));
   }
-  const start = await siteStore(context.env, params.siteId).mediaBackupBeginRequestCleanup(
-    params.requestId,
-    params.reason,
-    context.limits.maxWallMs + HOLD_MARGIN_MS,
+  const store = siteStore(context.env, params.siteId);
+  const holder = crypto.randomUUID();
+  const start = await context.budget.untilDeadline<MediaBackupCleanupStart>(
+    store.mediaBackupBeginRequestCleanup(params.requestId, params.reason, holder, context.limits.maxWallMs + HOLD_MARGIN_MS),
   );
+  if (start === DEADLINE_PASSED) {
+    return finish(batch.map((id) => kept(id, "budget", "the op's wall time ran out before the cleanup could start")));
+  }
   if (start.outcome === "manifest-session-live") {
     const until = new Date(start.manifestSessionUntilMs).toISOString();
     const reason = `a manifest upload session of this request can still complete until ${until}; its parts may become a published generation`;
     return finish(batch.map((id) => kept(id, "manifest-session-live", reason)));
   }
+  if (start.outcome === "cleanup-busy") {
+    const until = new Date(start.cleanupHoldUntilMs).toISOString();
+    console.warn("media-backup-delete: another cleanup of the request is running; this call keeps its files");
+    const reason = `another cleanup of this request is running (its hold lasts until ${until} at the latest); send the call again later`;
+    return finish(batch.map((id) => kept(id, "cleanup-busy", reason)));
+  }
+  const pin: RequestPin = { dayFolderId: start.pinnedDayFolderId, stem: start.pinnedStem };
   const layout = new LayoutCheck(context.budget, context.token, {
     sharedDriveId: params.sharedDriveId,
     folderId: params.folderId,
@@ -1190,7 +1391,11 @@ async function deleteRequestFiles(context: DeleteContext, params: MediaBackupDel
   const manifestChecks = new Map<string, CachedCheck>();
   const results: MediaBackupTargetResult[] = [];
   for (const id of batch) {
-    results.push(await deleteRequestFile(context, params, layout, manifestChecks, id));
+    results.push(await deleteRequestFile(context, params, layout, manifestChecks, pin, id));
+  }
+  // Give the hold back, so a retry need not wait. Without budget left the hold simply expires after its wall time.
+  if (context.budget.take()) {
+    await context.budget.untilDeadline(store.mediaBackupEndRequestCleanup(params.requestId, holder));
   }
   return finish(results);
 }
@@ -1228,7 +1433,12 @@ async function deleteEmptyFolder(context: DeleteContext, params: MediaBackupDele
   if (!context.budget.take()) {
     return kept(id, "budget", "the op's budget ran out before the folder hold");
   }
-  const hold = await siteStore(context.env, params.siteId).mediaBackupHoldFolderDelete(id, context.limits.maxWallMs + HOLD_MARGIN_MS);
+  const hold = await context.budget.untilDeadline<MediaBackupFolderHold>(
+    siteStore(context.env, params.siteId).mediaBackupHoldFolderDelete(id, context.limits.maxWallMs + HOLD_MARGIN_MS),
+  );
+  if (hold === DEADLINE_PASSED) {
+    return kept(id, "budget", "the op's wall time ran out while the folder was held");
+  }
   if (hold.outcome === "session-live") {
     return kept(id, "session-live", `an upload session into this folder can still complete until ${new Date(hold.sessionUntilMs).toISOString()}`);
   }
@@ -1258,4 +1468,3 @@ async function deleteEmptyFolders(context: DeleteContext, params: MediaBackupDel
   const all = [...results, ...overflow];
   return { ok: true, op: "media-backup-delete", mode: "folder", complete: all.every(isSettled), results: all, subrequestsUsed: context.budget.subrequestsUsed };
 }
-
