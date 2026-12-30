@@ -6627,28 +6627,100 @@ describe("waf-edge-sync: the agent lock (doubleyoup#926)", () => {
     expect(fresh.customDescriptions()).not.toContain(WAF_AGENT_LOCK_DESCRIPTION);
   });
 
-  it("the cap maths count the lock: a zone that fits without it refuses capExceeded with it, writing nothing", async () => {
+  it("no slot: the lock create is left out (no-slot), the run is not refused, and a ban in the same run applies", async () => {
     // Pro: 20 rules, 3 reserved => 17 usable. 1 settled foreign + 6 baseline = 7; 10 more foreign => 17.
     const fake = await settledZone();
     for (let index = 0; index < 10; index += 1) {
       fake.customRules?.unshift({ id: `f-cap-${index}`, description: `agency-rule-${index}`, expression: "true", action: "log", enabled: true });
     }
-    const fitsWithoutLock = await actuateWafEdgeSync(unlockedParams(), envWithToken(), undefined, { workerOrigin: WORKERS_DEV_ORIGIN });
-    expect(fitsWithoutLock.ok).toBe(true);
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const full = await actuateWafEdgeSync(validLockParams(), envWithToken(), undefined, { workerOrigin: WORKERS_DEV_ORIGIN });
+    if (!full.ok) throw new Error(full.detail);
+    expect(full.agentLock).toMatchObject({ ok: false, code: "no-slot" });
     expect(fake.writes).toEqual([]);
+    expect(fake.customDescriptions()).not.toContain(WAF_AGENT_LOCK_DESCRIPTION);
+    expect(warn.mock.calls.some((call) => String(call[0]).includes("agent lock no-slot"))).toBe(true);
 
-    const refused = await actuateWafEdgeSync(validLockParams(), envWithToken(), undefined, { workerOrigin: WORKERS_DEV_ORIGIN });
-    expect(refused).toMatchObject({ ok: false, code: "capExceeded" });
-    if (!refused.ok) expect(refused.detail).toContain("7 baseline");
+    // One slot less: the ban chunk takes the last usable slot, and the lock still gets none.
+    fake.customRules = (fake.customRules ?? []).filter((rule) => rule.id !== "f-cap-0");
+    const params = validLockParams({ block: [{ key: "ban1", hosts: ["a.example.com"], ips: ["192.0.2.7"], uas: [] }] });
+    const withBan = await actuateWafEdgeSync(params, envWithToken(), undefined, { workerOrigin: WORKERS_DEV_ORIGIN });
+    if (!withBan.ok) throw new Error(withBan.detail);
+    expect(withBan.agentLock).toMatchObject({ ok: false, code: "no-slot" });
+    expect(writeLog(fake)).toEqual(["POST doubleyoup-edge-block:1"]);
+    expect(fake.customDescriptions()).not.toContain(WAF_AGENT_LOCK_DESCRIPTION);
+  });
+
+  it("a slot for the lock: it is created and reported ok", async () => {
+    // 1 settled foreign + 6 baseline + 9 more foreign = 16; the lock makes 17 of 17 usable.
+    const fake = await settledZone();
+    for (let index = 0; index < 9; index += 1) {
+      fake.customRules?.unshift({ id: `f-cap-${index}`, description: `agency-rule-${index}`, expression: "true", action: "log", enabled: true });
+    }
+    const result = await actuateWafEdgeSync(validLockParams(), envWithToken(), undefined, { workerOrigin: WORKERS_DEV_ORIGIN });
+    if (!result.ok) throw new Error(result.detail);
+    expect(result.agentLock).toEqual({ ok: true, workerZone: "agency-sub.workers.dev" });
+    expect(result.created).toEqual([WAF_AGENT_LOCK_DESCRIPTION]);
+  });
+
+  it("a Free zone: the lock create is left out (plan-too-small), the run is not refused, and a ban removal applies", async () => {
+    const fake = await settledZone();
+    // On Pro, without the lock: a ban chunk is placed.
+    const withBan = unlockedParams();
+    withBan.block = [{ key: "ban1", hosts: ["a.example.com"], ips: ["192.0.2.7"], uas: [] }];
+    const placed = await actuateWafEdgeSync(withBan, envWithToken(), undefined, { workerOrigin: WORKERS_DEV_ORIGIN });
+    if (!placed.ok) throw new Error(placed.detail);
+    expect(fake.customDescriptions()).toContain("doubleyoup-edge-block:1");
+    fake.plan = "free";
+    fake.writes = [];
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    // On Free, the lock switched on and the ban expired: the removal still lands.
+    const result = await actuateWafEdgeSync(validLockParams(), envWithToken(), undefined, { workerOrigin: WORKERS_DEV_ORIGIN });
+    if (!result.ok) throw new Error(result.detail);
+    expect(result.agentLock).toMatchObject({ ok: false, code: "plan-too-small" });
+    expect(fake.customDescriptions()).not.toContain(WAF_AGENT_LOCK_DESCRIPTION);
+    expect(fake.customDescriptions()).not.toContain("doubleyoup-edge-block:1");
+    expect(writeLog(fake)).toEqual(["DELETE doubleyoup-edge-block:1"]);
+  });
+
+  it("a zone downgraded to Free keeps an existing lock exactly as it is, even when the job would change it", async () => {
+    const fake = await settledZone();
+    await actuateWafEdgeSync(validLockParams(), envWithToken(), undefined, { workerOrigin: WORKERS_DEV_ORIGIN });
+    expect(fake.customDescriptions()).toContain(WAF_AGENT_LOCK_DESCRIPTION);
+    fake.plan = "free";
+    fake.writes = [];
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+
+    // A new platform IP changes the lock's expression: on Free that is an addition, so the copy is kept.
+    const changed = validLockParams({ platformCheckIps: ["1.1.1.1", "8.8.4.4", "8.8.8.8"] });
+    const result = await actuateWafEdgeSync(changed, envWithToken(), undefined, { workerOrigin: WORKERS_DEV_ORIGIN });
+    if (!result.ok) throw new Error(result.detail);
+    expect(result.agentLock).toMatchObject({ ok: false, code: "plan-too-small" });
+    expect(fake.writes).toEqual([]);
+    expect(fake.customRules?.find((rule) => rule.description === WAF_AGENT_LOCK_DESCRIPTION)).toMatchObject({
+      enabled: true,
+      expression: LOCK_GOLDEN,
+    });
+
+    // The same lock as in force: nothing to add, so the lock is reported ok on Free too.
+    const unchanged = await actuateWafEdgeSync(validLockParams(), envWithToken(), undefined, { workerOrigin: WORKERS_DEV_ORIGIN });
+    if (!unchanged.ok) throw new Error(unchanged.detail);
+    expect(unchanged.agentLock).toEqual({ ok: true, workerZone: "agency-sub.workers.dev" });
     expect(fake.writes).toEqual([]);
   });
 
-  it("a Free zone refuses the lock as an addition (planTooSmall), writing nothing", async () => {
+  it("a refused custom part never reports the lock ok (not-applied)", async () => {
     const fake = await settledZone();
+    await actuateWafEdgeSync(validLockParams(), envWithToken(), undefined, { workerOrigin: WORKERS_DEV_ORIGIN });
     fake.plan = "free";
-    const refused = await actuateWafEdgeSync(validLockParams(), envWithToken(), undefined, { workerOrigin: WORKERS_DEV_ORIGIN });
+    fake.writes = [];
+    // The lock is in force and unchanged; the new ban is the addition that refuses the run.
+    const params = validLockParams({ block: [{ key: "ban1", hosts: ["a.example.com"], ips: ["192.0.2.7"], uas: [] }] });
+    const refused = await actuateWafEdgeSync(params, envWithToken(), undefined, { workerOrigin: WORKERS_DEV_ORIGIN });
     expect(refused).toMatchObject({ ok: false, code: "planTooSmall" });
-    if (!refused.ok) expect(refused.detail).toContain(`create ${WAF_AGENT_LOCK_DESCRIPTION}`);
+    expect(refused.agentLock).toMatchObject({ ok: false, code: "not-applied" });
+    if (refused.agentLock !== undefined && !refused.agentLock.ok) expect(refused.agentLock.detail).toContain("planTooSmall");
     expect(fake.writes).toEqual([]);
   });
 
