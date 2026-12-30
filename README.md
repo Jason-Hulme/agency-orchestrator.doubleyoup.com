@@ -391,6 +391,9 @@ is `wpAdminIpList: { name: "doubleyoup_wpadmin_allow_ips", state: "referenced" |
 
 **Rollout.** An agency gets this with GitHub **Sync fork** and a redeploy. Add the Filter Lists Read
 permission to the token first: after the redeploy, both WAF ops refuse until the token can read the lists.
+`/validate` turns `cfDns` red (`ok: false`, `cfDns.accountLists: "denied"`) when Cloudflare answers 401 or 403
+to the list read, so a Worker without the permission is caught at deploy time. An inconclusive probe
+(`"unknown"`) leaves `cfDns` green.
 
 ## Account IP lists (`waf-edge-sync` `lists`)
 
