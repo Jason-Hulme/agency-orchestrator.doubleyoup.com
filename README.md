@@ -437,9 +437,14 @@ lower(http.host) in {<agentLockHosts>} and not ip.src in {<platformCheckIps>} an
   `<name>.<subdomain>.workers.dev` the zone is `<subdomain>.workers.dev`. On the job's zone, or a host inside
   it, the zone is the job's zone. On any other host the Worker writes no lock (an existing one is left as it
   is), reports `agentLock: { ok: false, code: "worker-identity-unknown" }`, and applies the rest of the sync.
-  A good run reports `agentLock: { ok: true, workerZone }`.
+  `agentLock: { ok: true, workerZone }` means the custom part applied with the lock in force. When the custom
+  part refused or stopped, the run reports `agentLock: { ok: false, code: "not-applied" }`.
 - **Place and plan.** The rule goes after the block chunks and before `doubleyoup-country-block`. It counts as
-  a rule in the cap maths, and its creation counts as an addition, so a Free zone refuses it with `planTooSmall`.
+  a rule in the cap maths. The lock is optional and never refuses the run (doubleyoup#1466). On a zone with
+  the Free allowance, a lock write that adds enforcement (a create, or a changed copy) is left out, an existing
+  copy is kept as it is, and the run reports `agentLock: { ok: false, code: "plan-too-small" }`. On a zone with
+  no free custom-rule slot, the create is left out and the run reports `code: "no-slot"`. In both cases the
+  rest of the sync, bans included, applies.
 - **When the lock refuses this Worker.** An agent call (wp-cli, db export and import, SSH keys, branded media,
   R2 site keys, agent CLI, software inventory) that gets an HTTP 403 that is not the agent's own JSON reports
   "the Cloudflare edge lock refused the call" and writes one log line, so it is not mistaken for a bad token.

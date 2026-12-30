@@ -3309,7 +3309,8 @@ export async function actuateWafRuleUpsert(params: WafRuleUpsertParams, env: Env
 //      Free allowance — Free itself, or a plan we do not know — is `planTooSmall`. A run that only
 //      deletes, removes clauses, disables, changes the agent skip or switches a chunk back on runs on
 //      any plan (A10). The Managed Ruleset is never an addition: below Pro an enable is reported
-//      `unavailable-on-plan`;
+//      `unavailable-on-plan`. The agent lock is optional (doubleyoup#1466): when it alone would refuse
+//      the run (`planTooSmall`, or no slot for its create), it is left out and reported instead;
 //   4. count: `capExceeded` when a run that GROWS the platform's rules would leave more than
 //      cap − reservedSlots, or when the PEAK (every create lands before any delete) would not fit in
 //      the cap. A run that ends with the same number of rules or fewer needs only the peak to fit;
@@ -3475,10 +3476,23 @@ type WafEdgeSyncCustomOutcome = WafEdgeSyncApplied | WafEdgeSyncRefused | WafEdg
  * Worker zone the rule lets through. `worker-identity-unknown`: the Worker's origin is neither on
  * workers.dev nor in the job's zone, so the value of `cf.worker.upstream_zone` for this Worker is not
  * known; the lock was not written (an existing copy is left exactly as it is) and the rest of the sync ran.
+ *
+ * doubleyoup#1466: the lock is optional, so it never refuses the run.
+ *   - `plan-too-small`: the zone has the Free allowance and writing the lock would add enforcement. The
+ *     lock create is left out, or an existing copy is kept exactly as it is, and the rest of the sync ran.
+ *   - `no-slot`: the zone has no free custom-rule slot for the lock create. The create is left out and
+ *     the rest of the sync ran.
+ *   - `not-applied`: the custom part refused or stopped (the result's own code says why), so this run did
+ *     not put the lock in force. `ok: true` is reported only when the custom part applied.
  */
 export type WafEdgeSyncAgentLockReport =
   | { ok: true; workerZone: string }
-  | { ok: false; code: "worker-identity-unknown"; detail: string };
+  | { ok: false; code: "worker-identity-unknown" | "plan-too-small" | "no-slot" | "not-applied"; detail: string };
+
+/** Why the custom part left the agent lock out of its writes (doubleyoup#1466), for the report. */
+interface AgentLockSkipped {
+  skipped: { code: "plan-too-small" | "no-slot"; detail: string } | null;
+}
 
 /**
  * `rateLimit` is on every result of a run that reached the zone: the rate-limit part runs whatever
@@ -4147,7 +4161,7 @@ async function syncEdgeZone(
 
   // doubleyoup#926: the Worker zone the agent lock lets through. Unknown => no lock write, reported, and
   // the rest of the sync still runs.
-  let agentLock: WafEdgeSyncAgentLockReport | undefined;
+  let agentLockIdentityUnknown: WafEdgeSyncAgentLockReport | null = null;
   let agentLockWorkerZone: string | null = null;
   if (params.baseline.agentLockHosts !== undefined) {
     agentLockWorkerZone = workerZoneFromOrigin(workerOrigin, zoneName);
@@ -4156,15 +4170,14 @@ async function syncEdgeZone(
         `this Worker's origin (${workerOrigin ?? "unknown"}) is neither on workers.dev nor in zone ${zoneName}, so the ` +
         `zone Cloudflare reports for its subrequests is unknown; "${WAF_AGENT_LOCK_DESCRIPTION}" was not written.`;
       console.warn(`waf-edge-sync ${zoneName}: worker-identity-unknown: ${detail}`);
-      agentLock = { ok: false, code: "worker-identity-unknown", detail };
-    } else {
-      agentLock = { ok: true, workerZone: agentLockWorkerZone };
+      agentLockIdentityUnknown = { ok: false, code: "worker-identity-unknown", detail };
     }
   }
 
   // The custom part may not spend the rate-limit part's reserve, so the off switch can still run.
   budget.hold(EDGE_SYNC_RATE_LIMIT_RESERVE);
   const wpAdminIpListSeen: WpAdminIpListSeen = { referenced: null };
+  const agentLockSkipped: AgentLockSkipped = { skipped: null };
   const custom = await syncCustomRules(
     params,
     token,
@@ -4175,6 +4188,7 @@ async function syncEdgeZone(
     budget,
     wpAdminIpListSeen,
     agentLockWorkerZone,
+    agentLockSkipped,
   );
   budget.releaseHold(EDGE_SYNC_RATE_LIMIT_RESERVE);
   let customOutcome = "The custom rules were applied.";
@@ -4208,10 +4222,46 @@ async function syncEdgeZone(
     budget,
     ipListReferenced: rateLimitIpListReferenced,
   });
-  if (agentLock === undefined) {
+  if (params.baseline.agentLockHosts === undefined) {
     return { ...custom, rateLimit, zoneId: zone.id };
   }
+  const agentLock = agentLockReportOf(zoneName, custom, agentLockIdentityUnknown, agentLockSkipped, agentLockWorkerZone);
   return { ...custom, rateLimit, zoneId: zone.id, agentLock };
+}
+
+/**
+ * The `agentLock` report of a run whose job carries the key. doubleyoup#1466: `ok: true` only when the
+ * custom part applied with the lock in its plan; a refused or stopped custom part did not put it in force.
+ */
+function agentLockReportOf(
+  zoneName: string,
+  custom: WafEdgeSyncCustomOutcome,
+  identityUnknown: WafEdgeSyncAgentLockReport | null,
+  agentLockSkipped: AgentLockSkipped,
+  workerZone: string | null,
+): WafEdgeSyncAgentLockReport {
+  // The lock was never built: this stays true whatever the rest of the custom part did.
+  if (identityUnknown !== null) {
+    return identityUnknown;
+  }
+  // A refusal for another reason comes before the skip codes: their detail says the rest of the sync ran.
+  if (!custom.ok || workerZone === null) {
+    let customCode = "unknown";
+    if (!custom.ok) {
+      customCode = custom.code;
+    }
+    return {
+      ok: false,
+      code: "not-applied",
+      detail:
+        `the custom part of zone ${zoneName} did not apply (${customCode}), so this run did not put ` +
+        `"${WAF_AGENT_LOCK_DESCRIPTION}" in force; the next run that applies does.`,
+    };
+  }
+  if (agentLockSkipped.skipped !== null) {
+    return { ok: false, code: agentLockSkipped.skipped.code, detail: agentLockSkipped.skipped.detail };
+  }
+  return { ok: true, workerZone };
 }
 
 /**
@@ -4242,6 +4292,7 @@ async function syncCustomRules(
   budget: EdgeSyncRunBudget,
   wpAdminIpListSeen: WpAdminIpListSeen,
   agentLockWorkerZone: string | null,
+  agentLockSkipped: AgentLockSkipped,
 ): Promise<WafEdgeSyncCustomOutcome> {
   const zoneName = params.zone;
 
@@ -4501,7 +4552,8 @@ async function syncCustomRules(
   }
   addChunkRules("block");
   // doubleyoup#926: the agent lock, after the ban blocks and before the country block. A create or a
-  // changed enabled lock counts as an addition below, and the rule counts in the cap maths.
+  // changed enabled lock counts as an addition below, and the rule counts in the cap maths, so the
+  // lock is taken out again below (doubleyoup#1466) when it alone would refuse the run.
   const agentLockRule = desiredAgentLockRule(
     params.baseline.agentLockHosts !== undefined,
     builtAgentLock,
@@ -4531,6 +4583,55 @@ async function syncCustomRules(
       if (listIndex === 0) {
         (desiredRules[segmentStartIndex] as DesiredSyncRule).startsSegment = { afterRuleId: ownInfraSkipRule.ruleId };
       }
+    }
+  }
+
+  // The counts of the budget and peak checks of step 6, here so the agent lock can be checked first.
+  let legacyAfterRun = legacyRules.length;
+  if (params.retireLegacy) {
+    legacyAfterRun = 0;
+  }
+  const ownedNow = existingBaseline.size + existingChunks.block.size + existingChunks.challenge.size + duplicateOwnedRules.length;
+  const platformNow = ownedNow + legacyRules.length;
+  const platformRulesFit = (rules: DesiredSyncRule[]): boolean => {
+    const platformAfterRules = rules.length + legacyAfterRun;
+    const growsPlatform = platformAfterRules > platformNow;
+    if (growsPlatform && foreignCount + platformAfterRules > cap - params.reservedSlots) {
+      return false;
+    }
+    const createsOfRules = rules.filter((desired) => desired.ruleId === null).length;
+    return existingRules.length + createsOfRules <= cap;
+  };
+
+  // doubleyoup#1466: the agent lock is optional. On a zone with the Free allowance, a lock write that adds
+  // enforcement (a create, or a changed enabled copy) would turn the whole run into planTooSmall; on a zone
+  // with no free slot, its create would turn it into capExceeded. Either would freeze every ban write and
+  // removal of the zone while the switch is on. So the lock is left out instead: no create, an existing
+  // copy kept exactly as it is (dropping a lock in force would open the agent hosts), and the report says so.
+  if (builtAgentLock !== null) {
+    const existingLock = existingBaseline.get(WAF_AGENT_LOCK_DESCRIPTION);
+    const lockIndex = desiredRules.findIndex((desired) => desired.description === WAF_AGENT_LOCK_DESCRIPTION);
+    const lockAddsEnforcement = existingLock === undefined || wafRuleDrifted(existingLock, builtAgentLock);
+    if (planHasFreeAllowance(planLegacyId) && lockAddsEnforcement) {
+      if (existingLock === undefined) {
+        desiredRules.splice(lockIndex, 1);
+      } else {
+        const lockDesired = desiredRules[lockIndex] as DesiredSyncRule;
+        lockDesired.definition = ruleKeptAsItIs(WAF_AGENT_LOCK_DESCRIPTION, existingLock);
+      }
+      const detail =
+        `zone ${zoneName} is on plan "${plan}", which allows ${cap} custom rules; "${WAF_AGENT_LOCK_DESCRIPTION}" needs ` +
+        "Pro or higher, so it was not written (an existing copy is left as it is). The rest of the sync ran.";
+      console.warn(`waf-edge-sync ${zoneName}: agent lock plan-too-small: ${detail}`);
+      agentLockSkipped.skipped = { code: "plan-too-small", detail };
+    } else if (existingLock === undefined && !platformRulesFit(desiredRules)) {
+      desiredRules.splice(lockIndex, 1);
+      const detail =
+        `zone ${zoneName} (plan "${plan}") allows ${cap} custom rules with ${params.reservedSlots} kept free, and ` +
+        `it has no slot for "${WAF_AGENT_LOCK_DESCRIPTION}", so the lock was not created. The rest of the sync ran. ` +
+        "Free a custom rule slot, or upgrade the zone, and the next run creates it.";
+      console.warn(`waf-edge-sync ${zoneName}: agent lock no-slot: ${detail}`);
+      agentLockSkipped.skipped = { code: "no-slot", detail };
     }
   }
 
@@ -4586,12 +4687,6 @@ async function syncCustomRules(
 
   // 6. The budget. The reservedSlots margin applies only to a run that GROWS the platform's rules
   //    (ours plus legacy); a run that ends with the same number or fewer needs only its peak to fit.
-  let legacyAfterRun = legacyRules.length;
-  if (params.retireLegacy) {
-    legacyAfterRun = 0;
-  }
-  const ownedNow = existingBaseline.size + existingChunks.block.size + existingChunks.challenge.size + duplicateOwnedRules.length;
-  const platformNow = ownedNow + legacyRules.length;
   const platformAfter = desiredRules.length + legacyAfterRun;
   if (platformAfter > platformNow) {
     const usableSlots = cap - params.reservedSlots;
