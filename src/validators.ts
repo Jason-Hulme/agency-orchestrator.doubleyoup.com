@@ -61,7 +61,16 @@ export interface ValidationResult {
   brandedMedia?: BrandedMediaScopeReport;
   /** cfDns only: Analytics Read is advisory and never changes `ok` or blocks onboarding. */
   analytics?: AnalyticsScopeReport;
+  /**
+   * cfDns only (doubleyoup#1440): can the token read the account's IP lists? NOT advisory: "denied"
+   * turns `ok` false, because without the read every waf-rule-upsert and waf-edge-sync is refused. "unknown"
+   * (an inconclusive probe, or no account id) leaves `ok` unchanged.
+   */
+  accountLists?: AccountListsReadState;
 }
+
+/** The account IP lists read probe: the read worked, Cloudflare refused it (401/403), or the probe was inconclusive. */
+export type AccountListsReadState = "read-ok" | "denied" | "unknown";
 
 /**
  * hub#133: the branded-media scopes on CF_DNS_API_TOKEN, each as a READ probe (a read cannot prove Edit):
@@ -602,12 +611,16 @@ async function probeWafRulesScope(token: string, zoneId: string | undefined): Pr
  * needs "Account Filter Lists Read" or "Account Filter Lists Edit"
  * (https://developers.cloudflare.com/api/resources/rules/subresources/lists/methods/list/). The account is the one the zone
  * list returned. A 200 proves READ only: it does not prove Edit, which the app's ban lists need
- * (waf-edge-sync `lists`) and which is exercised on the first such sync. Returns a short status string,
- * never throws. Without the read, every waf-rule-upsert and waf-edge-sync is refused before any write.
+ * (waf-edge-sync `lists`) and which is exercised on the first such sync. Returns a short status string and
+ * the read state, never throws. Without the read, every waf-rule-upsert and waf-edge-sync is refused before
+ * any write, so validateCfDns turns red on "denied" (doubleyoup#1440).
  */
-async function probeAccountListsScope(token: string, accountId: string | undefined): Promise<string> {
+async function probeAccountListsScope(
+  token: string,
+  accountId: string | undefined,
+): Promise<{ detail: string; state: AccountListsReadState }> {
   if (!accountId) {
-    return "Account IP lists: could not probe (the zone list returned no account id).";
+    return { detail: "Account IP lists: could not probe (the zone list returned no account id).", state: "unknown" };
   }
   try {
     const response = await fetch(
@@ -615,14 +628,22 @@ async function probeAccountListsScope(token: string, accountId: string | undefin
       { headers: { authorization: `Bearer ${token}`, accept: "application/json" } },
     );
     if (response.status === 200) {
-      return 'Account IP lists: read access OK (this does not prove "Account Filter Lists Edit", which is exercised on the first ban-list sync).';
+      return {
+        detail:
+          'Account IP lists: read access OK (this does not prove "Account Filter Lists Edit", which is exercised on the first ban-list sync).',
+        state: "read-ok",
+      };
     }
     if (response.status === 401 || response.status === 403) {
-      return 'Account IP lists: NOT available — add "Account Filter Lists Read" at least (Account → Account Filter Lists → Read; Edit also grants it). Without it every WAF rule write is refused.';
+      return {
+        detail:
+          'Account IP lists: NOT available — add "Account Filter Lists Read" at least (Account → Account Filter Lists → Read; Edit also grants it). Without it every WAF rule write is refused.',
+        state: "denied",
+      };
     }
-    return `Account IP lists: check inconclusive (HTTP ${response.status}).`;
+    return { detail: `Account IP lists: check inconclusive (HTTP ${response.status}).`, state: "unknown" };
   } catch (err) {
-    return `Account IP lists: probe could not be sent (${errorMessage(err)}).`;
+    return { detail: `Account IP lists: probe could not be sent (${errorMessage(err)}).`, state: "unknown" };
   }
 }
 
@@ -968,8 +989,9 @@ export async function validateCfDns(env: Env): Promise<ValidationResult> {
         // missing WAF scope must be visible HERE, not on the first apply against a live zone.
         const wafRulesStatus = await probeWafRulesScope(env.CF_DNS_API_TOKEN, body.result[0]?.id);
         // agency-orchestrator#176: both WAF write paths read the account's IP lists (metadata only) to
-        // find the agency's wp-admin allow list. Same non-fatal pattern; read access does not prove Edit.
-        const accountListsStatus = await probeAccountListsScope(env.CF_DNS_API_TOKEN, body.result[0]?.account?.id);
+        // find the agency's wp-admin allow list. A denied read is FATAL (doubleyoup#1440): every WAF write is
+        // refused without it, so a green row would hide a stopped edge sync. A read does not prove Edit.
+        const accountLists = await probeAccountListsScope(env.CF_DNS_API_TOKEN, body.result[0]?.account?.id);
         // hub#747 tracking-parameter strip: the same token also drives tracking-param-rule-upsert, whose
         // rules live in two Transform Rules phases. Same non-fatal pattern.
         const transformRulesStatus = await probeTransformRulesScope(env.CF_DNS_API_TOKEN, body.result[0]?.id);
@@ -982,9 +1004,11 @@ export async function validateCfDns(env: Env): Promise<ValidationResult> {
         // hub#133 branded media: the SSL, Workers Routes and Workers KV scopes, one row. Same non-fatal pattern.
         const brandedMedia = await probeBrandedMediaScope(env.CF_DNS_API_TOKEN, customHostnames, workers.report.routes, env);
         const analytics = await probeAnalyticsScope(env);
+        const accountListsDenied = accountLists.state === "denied";
         return {
-          ok: true,
-          detail: `Cloudflare DNS token valid${zoneName ? ` — can read zone ${zoneName}` : ""}. DNS edit permission is exercised on the first DNS dispatch. ${tunnelStatus} ${cacheRulesStatus} ${wafRulesStatus} ${accountListsStatus} ${transformRulesStatus} ${customHostnames.detail} ${workers.detail} ${brandedMedia.detail} ${analytics.detail}`,
+          ok: !accountListsDenied,
+          detail: `Cloudflare DNS token valid${zoneName ? ` — can read zone ${zoneName}` : ""}. DNS edit permission is exercised on the first DNS dispatch. ${tunnelStatus} ${cacheRulesStatus} ${wafRulesStatus} ${accountLists.detail} ${transformRulesStatus} ${customHostnames.detail} ${workers.detail} ${brandedMedia.detail} ${analytics.detail}`,
+          accountLists: accountLists.state,
           customHostnames,
           workersScope: workers.report,
           brandedMedia: brandedMedia.report,

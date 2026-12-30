@@ -668,12 +668,33 @@ describe("validateCfDns", () => {
       });
       vi.stubGlobal("fetch", fetchMock);
       const result = await validateCfDns({ ...baseEnv, CF_DNS_API_TOKEN: "cf-dns-token" });
-      expect(result.ok).toBe(true);
+      // doubleyoup#1440: a denied read is red (every WAF write is refused), a 200 stays green.
+      expect(result.ok).toBe(status === 200);
+      expect(result.accountLists).toBe(status === 200 ? "read-ok" : "denied");
       expect(result.detail).toMatch(expected);
       // One metadata read of the account the ZONE belongs to; never a list's items, never a write.
       expect(listCalls).toEqual(["GET https://api.cloudflare.com/client/v4/accounts/acc-zone/rules/lists"]);
       vi.unstubAllGlobals();
     }
+  });
+
+  it("doubleyoup#1440: an inconclusive account IP lists probe (HTTP 500) stays green and reports unknown", async () => {
+    const fetchMock = vi.fn(async (input: unknown) => {
+      const url = String(input);
+      if (url === "https://api.cloudflare.com/client/v4/zones?per_page=1") {
+        return jsonResponse({ success: true, result: [{ id: "z1", name: "example.com", account: { id: "acc-zone" } }] });
+      }
+      if (url.startsWith("https://api.cloudflare.com/client/v4/accounts/acc-zone/rules/lists")) {
+        return new Response("", { status: 500 });
+      }
+      return new Response("", { status: 404 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+    const result = await validateCfDns({ ...baseEnv, CF_DNS_API_TOKEN: "cf-dns-token" });
+    expect(result.ok).toBe(true);
+    expect(result.accountLists).toBe("unknown");
+    expect(result.detail).toMatch(/Account IP lists: check inconclusive \(HTTP 500\)/);
+    vi.unstubAllGlobals();
   });
 
   it("planning/49 Phase 3: stays green when the Workers scopes are NOT readable, and names the scopes to add", async () => {
