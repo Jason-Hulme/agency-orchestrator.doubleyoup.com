@@ -6,7 +6,7 @@
 //                                                  [--gap-seconds <n>]
 //
 // Environment (the CONTENTS of two downloaded service-account key files, never a path in argv):
-//   GCP_SERVICE_ACCOUNT_KEY          the writer: Contributor on the backup Shared Drive.
+//   MEDIA_BACKUP_DRIVE_WRITER_KEY    the writer: Contributor on the backup Shared Drive.
 //   MEDIA_BACKUP_DRIVE_DELETER_KEY   the deleter: Manager on the same Shared Drive. A different service account.
 //
 // It is standalone (Node 22 or newer, no npm install): it mints its own tokens with node:crypto, so it can run from a
@@ -14,7 +14,8 @@
 //   (k) the writer and the deleter see the Shared Drive, with the expected capabilities;
 //   (u) the writer starts a NEW-file resumable session; chunks and status queries then work with NO Authorization;
 //       an unfinished session creates no file;
-//   (o) a completed session cannot overwrite the file (content and metadata stay the same);
+//   (o) a completed session cannot overwrite the file: bytes, size, name, marks and head revision stay the same
+//       (o0 is a control that shows whether `version` moves with no session call at all);
 //   (t) which Google timestamp (createdTime or modifiedTime) reflects the upload COMPLETION, not the session start;
 //   (m) the deleter reads the appProperties of the new file and of each --existing-file (read-only GETs);
 //   (r) a drive.readonly token reads, and is refused on DELETE, PATCH and both upload kinds;
@@ -58,7 +59,7 @@ function usage(message) {
   console.error(
     "usage: npm run proof:media-backup-drive-capability -- --shared-drive <id> [--folder <id>] [--existing-file <id>]... [--gap-seconds <n>]",
   );
-  console.error("environment: GCP_SERVICE_ACCOUNT_KEY (writer, Contributor), MEDIA_BACKUP_DRIVE_DELETER_KEY (deleter, Manager)");
+  console.error("environment: MEDIA_BACKUP_DRIVE_WRITER_KEY (writer, Contributor), MEDIA_BACKUP_DRIVE_DELETER_KEY (deleter, Manager)");
   process.exit(2);
 }
 
@@ -280,7 +281,7 @@ function describeCapabilities(capabilities) {
 
 async function main() {
   const options = parseArguments(process.argv.slice(2));
-  const writerKey = readKey("GCP_SERVICE_ACCOUNT_KEY");
+  const writerKey = readKey("MEDIA_BACKUP_DRIVE_WRITER_KEY");
   const deleterKey = readKey("MEDIA_BACKUP_DRIVE_DELETER_KEY");
   if (writerKey.clientEmail === deleterKey.clientEmail) {
     usage("the writer and the deleter must be two different service accounts");
@@ -401,7 +402,18 @@ async function runChecks(context) {
   record("u7 a status query after completion returns the same file", (statusAfter.status === 200 || statusAfter.status === 201) && statusAfter.body?.id === uploaded.id, `${describe(statusAfter)}`);
 
   // (o) the completed session cannot overwrite.
+  // o0 is a CONTROL: two reads with no session call between them, a few seconds apart, show whether Drive moves
+  // `version` on its own. Drive documents `version` as one that also changes for server-side changes a user cannot
+  // see, and the 2026-12-30 run saw it go 1 -> 2 with every other field the same. So o1 judges on what an overwrite
+  // would change (the bytes, the name, the marks and the head revision), and prints `version` as information only.
+  const controlFirst = await getFile(deleterToken, uploaded.id);
+  await sleep(5000);
   const before = await getFile(deleterToken, uploaded.id);
+  record(
+    "o0 control: two reads with no session call between them",
+    null,
+    `version ${controlFirst.body?.version} -> ${before.body?.version}, headRevisionId ${controlFirst.body?.headRevisionId === before.body?.headRevisionId ? "same" : "CHANGED"}, md5 ${controlFirst.body?.md5Checksum === before.body?.md5Checksum ? "same" : "CHANGED"}`,
+  );
   const otherContent = randomBytes(content.byteLength);
   const overwriteWhole = await putChunk(sessionUrl, otherContent, 0, content.byteLength);
   const overwriteTail = await putChunk(sessionUrl, otherContent.subarray(CHUNK_BYTES), CHUNK_BYTES, content.byteLength);
@@ -412,20 +424,25 @@ async function runChecks(context) {
     body: JSON.stringify({ name: "renamed-by-session", appProperties: { dyRequestId: "rewritten" } }),
   });
   const after = await getFile(deleterToken, uploaded.id);
+  const sameHeadRevision =
+    typeof before.body?.headRevisionId === "string" && after.body?.headRevisionId === before.body.headRevisionId;
   const unchanged =
     before.status === 200 &&
     after.status === 200 &&
     after.body.md5Checksum === expectedMd5 &&
-    after.body.version === before.body.version &&
-    after.body.headRevisionId === before.body.headRevisionId &&
+    after.body.size === before.body.size &&
+    sameHeadRevision &&
     after.body.name === name &&
     after.body.appProperties?.dyRequestId === appProperties.dyRequestId;
   record(
-    "o1 the completed session cannot change the file",
+    "o1 the completed session cannot change the file (bytes, size, name, marks, head revision)",
     unchanged,
     `whole PUT ${describe(overwriteWhole)}, tail PUT ${describe(overwriteTail)}, longer PUT ${describe(overwriteLonger)}, ` +
-      `PATCH ${describe(metadataPatch)}; version ${before.body?.version} -> ${after.body?.version}, md5 ${after.body?.md5Checksum === expectedMd5 ? "same" : "CHANGED"}, ` +
-      `name ${after.body?.name === name ? "same" : "CHANGED"}, marks ${after.body?.appProperties?.dyRequestId === appProperties.dyRequestId ? "same" : "CHANGED"}`,
+      `PATCH ${describe(metadataPatch)}; md5 ${after.body?.md5Checksum === expectedMd5 ? "same" : "CHANGED"}, ` +
+      `size ${after.body?.size === before.body?.size ? "same" : "CHANGED"}, ` +
+      `headRevisionId ${sameHeadRevision ? "same" : `CHANGED or missing (${before.body?.headRevisionId ?? "none"} -> ${after.body?.headRevisionId ?? "none"})`}, ` +
+      `name ${after.body?.name === name ? "same" : "CHANGED"}, marks ${after.body?.appProperties?.dyRequestId === appProperties.dyRequestId ? "same" : "CHANGED"}; ` +
+      `version ${before.body?.version} -> ${after.body?.version} (information only, see o0)`,
   );
 
   // (t) the completion timestamp.

@@ -43,7 +43,8 @@
 //                     replace mode, of its own bucket only, with its own rate counter.
 //   POST /media/backup-actuate
 //                   — agency-orchestrator#122: the cell backup runner redeems the app's signed
-//                     media-backup-read-credential, media-backup-drive-token,
+//                     media-backup-read-credential, media-backup-drive-token (legacy),
+//                     media-backup-drive-read-token, media-backup-upload-session, media-backup-delete,
 //                     media-backup-full-archive-read and media-restore-write-credential jobs. Same ed25519
 //                     check and single-use nonce as /actuate; every other op is refused (403). It is
 //                     under /media/ so the cell's own egress IPs reach it; /actuate stays platform-only.
@@ -325,13 +326,20 @@ const ACTUATE_BODY_MAX_BYTES = 4 * 1024 * 1024;
 const MEDIA_BACKUP_ACTUATE_ACTION = "backup-actuate";
 const MEDIA_BACKUP_ACTUATE_OPS: readonly DispatchOp[] = [
   "media-backup-read-credential",
+  // LEGACY (agency-orchestrator#90): a full-scope Drive token. It stays only for the staged rollout of #274 and MUST
+  // be removed (here, in dispatch-verify.ts, ops.ts and the app) once every cell runs the new runner.
   "media-backup-drive-token",
+  // agency-orchestrator#274 (doubleyoup#1520): read-only Drive token, one new-file upload session, guarded delete.
+  "media-backup-drive-read-token",
+  "media-backup-upload-session",
+  "media-backup-delete",
   // agency-orchestrator#133 (hub#892): the newest Tier-2 full archive of one site, copied next to its media.
   "media-backup-full-archive-read",
   // agency-orchestrator#242 (hub#896): the restore token for the runner's media restore into one site bucket.
   "media-restore-write-credential",
 ];
-// Every job carries small params (a bucket and two prefixes, a slug and a TTL, or nothing), so the body cap is small too.
+// Every job carries small params. The largest is a media-backup-delete of 100 Drive ids (about 4 KiB, JSON-escaped
+// twice), so 16 KiB still holds it.
 const MEDIA_BACKUP_ACTUATE_BODY_MAX_BYTES = 16 * 1024;
 
 // POST /actuate — Direction-B signed dispatch. Body: { job, signature }. Every allowlisted op.

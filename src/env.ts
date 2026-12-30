@@ -92,6 +92,29 @@ export interface Env {
   // Google, in an Authorization header.
   GCP_SERVICE_ACCOUNT_KEY?: string;
 
+  // ── agency-orchestrator#274 (doubleyoup#1520): the two media backup Drive identities (secrets) ──
+  // Each is the whole downloaded key JSON of its OWN service account, and the two must be different accounts.
+  // Neither key, nor any token minted from it, leaves this Worker.
+  //   WRITER:  Contributor on the backup Shared Drive. media-backup-upload-session creates the layout folders and
+  //            starts one new-file upload session with it; media-backup-drive-read-token mints drive.readonly from it.
+  //   DELETER: Manager on the backup Shared Drive (a Content manager cannot permanently delete a Shared Drive item:
+  //            Drive answers 404). Only media-backup-delete uses it, after its own guard reads.
+  // The legacy media-backup-drive-token op keeps using GCP_SERVICE_ACCOUNT_KEY until its mandatory removal.
+  MEDIA_BACKUP_DRIVE_WRITER_KEY?: string;
+  MEDIA_BACKUP_DRIVE_DELETER_KEY?: string;
+  // Optional agency limits of the same ops (whole numbers; an invalid value refuses the op). A signed job cannot change
+  // them. Set them as secrets so a redeploy keeps them.
+  //   MEDIA_BACKUP_RETENTION_FLOOR_DAYS  the least days a generation stays after a newer full generation completed
+  //                                      (default 3). A generation's own dyRetentionDays can only raise it.
+  //   MEDIA_BACKUP_DELETE_MAX_TARGETS    files or folders handled per delete call (default 10, at most 100).
+  //   MEDIA_BACKUP_MAX_SUBREQUESTS       outbound calls per op, token mint and nonce-store calls included (default 45,
+  //                                      under the Workers Free plan's 50).
+  //   MEDIA_BACKUP_MAX_WALL_SECONDS      wall time per op (default 25).
+  MEDIA_BACKUP_RETENTION_FLOOR_DAYS?: string;
+  MEDIA_BACKUP_DELETE_MAX_TARGETS?: string;
+  MEDIA_BACKUP_MAX_SUBREQUESTS?: string;
+  MEDIA_BACKUP_MAX_WALL_SECONDS?: string;
+
   // S3 (or any S3-compatible store, e.g. R2 via S3_ENDPOINT). Probed by /validate's
   // write probe, and used by the Direction-B `db-export` actuator to PRESIGN a
   // single-object PUT URL the agency's cell uploads a DB dump to — the credential

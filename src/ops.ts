@@ -84,6 +84,14 @@
 //     token from the agency's own GCP_SERVICE_ACCOUNT_KEY. Repeating it only mints another token of the same fixed
 //     scope; the old one expires on its own within the hour. Its answer carries a token by design: the backup runner
 //     uploads with it. Never store the answer in a replay record, a durable job, a log or telemetry.
+//   The three agency-orchestrator#274 ops (actuate-media-backup.ts, params in dispatch-params-media-backup.ts):
+//   `media-backup-drive-read-token` is NOT idempotent (each run mints a new drive.readonly token), but repeating it
+//     only mints another read-only token. Its answer carries the token by design.
+//   `media-backup-upload-session` is NOT idempotent: each run starts another session for another new file (the folders
+//     converge: an existing marked folder is reused). Its answer carries the session URL, a write capability for that
+//     one new file: never store it in a replay record, a durable job, a log or telemetry.
+//   `media-backup-delete` converges: a target that is already gone is "gone" after the deleter's own read, and a retry
+//     names the same or fewer targets. Its answer carries no secret.
 //   `media-backup-full-archive-read` (agency-orchestrator#133) is a read: it lists the site's Tier-2 prefix and presigns
 //     a GET of the newest full archive. Repeating it only presigns another short-lived GET of the same (or a newer) key.
 //     Its answer carries a presigned URL that reads the archive until it expires: treat it like a credential.
@@ -164,6 +172,15 @@ import { actuateAgentCliEventKeyInstall, actuateAgentCliRemove, type AgentCliOpR
 import { validateSoftwareInventoryGetParams, type SoftwareInventoryGetParams } from "./dispatch-params-software-inventory.js";
 import { actuateSoftwareInventoryGet, type SoftwareInventoryGetResult } from "./actuate-software-inventory.js";
 import type { DispatchOp } from "./dispatch-verify.js";
+import {
+  validateMediaBackupDeleteParams,
+  validateMediaBackupDriveReadTokenParams,
+  validateMediaBackupUploadSessionParams,
+  type MediaBackupDeleteParams,
+  type MediaBackupDriveReadTokenParams,
+  type MediaBackupUploadSessionParams,
+} from "./dispatch-params-media-backup.js";
+import { actuateMediaBackupDelete, actuateMediaBackupDriveReadToken, actuateMediaBackupUploadSession } from "./actuate-media-backup.js";
 import {
   type CustomHostnameDeleteParams,
   type CustomHostnameGetParams,
@@ -862,6 +879,18 @@ export const DISPATCH_OP_REGISTRY: Record<DispatchOp, RegisteredOp> = {
   "media-backup-drive-token": defineOp<MediaBackupDriveTokenParams>({
     validateParams: validateMediaBackupDriveTokenParams,
     actuate: (params, env) => actuateMediaBackupDriveToken(params, env),
+  }),
+  "media-backup-drive-read-token": defineOp<MediaBackupDriveReadTokenParams>({
+    validateParams: validateMediaBackupDriveReadTokenParams,
+    actuate: (params, env) => actuateMediaBackupDriveReadToken(params, env),
+  }),
+  "media-backup-upload-session": defineOp<MediaBackupUploadSessionParams>({
+    validateParams: validateMediaBackupUploadSessionParams,
+    actuate: (params, env) => actuateMediaBackupUploadSession(params, env),
+  }),
+  "media-backup-delete": defineOp<MediaBackupDeleteParams>({
+    validateParams: validateMediaBackupDeleteParams,
+    actuate: (params, env) => actuateMediaBackupDelete(params, env),
   }),
   "media-backup-full-archive-read": defineOp<MediaBackupFullArchiveReadParams>({
     validateParams: validateMediaBackupFullArchiveReadParams,

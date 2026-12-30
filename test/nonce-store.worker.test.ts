@@ -456,3 +456,43 @@ describe("ed25519 verification under the real workerd runtime", () => {
     expect(verdict.ok).toBe(true);
   });
 });
+
+describe("NonceStore media backup fence (agency-orchestrator#274, one instance per site) — real Durable Object", () => {
+  function siteStub(siteId: string) {
+    const ns = workerEnv.NONCE_STORE;
+    return ns.get(ns.idFromName(`media-backup-site:${siteId}`));
+  }
+
+  it("a failed-request cleanup fences the request, and waits while a manifest session can still complete", async () => {
+    const stub = siteStub("site-fence-a");
+    const later = Date.now() + 60_000;
+    expect(await stub.mediaBackupRecordSession("req-a", true, ["day-a", "month-a"], later)).toBe("recorded");
+    expect(await stub.mediaBackupBeginRequestCleanup("req-a", "failed-request", 30_000)).toEqual({
+      outcome: "manifest-session-live",
+      manifestSessionUntilMs: later,
+    });
+    // Fenced although the cleanup had to wait: no new session for the request.
+    expect(await stub.mediaBackupRecordSession("req-a", false, [], later)).toBe("request-fenced");
+    // Once the manifest session's record lapses, the cleanup proceeds.
+    await runInDurableObject(stub, (_instance: NonceStore, state) => {
+      state.storage.sql.exec("UPDATE media_backup_requests SET manifest_session_until = ? WHERE request_id = ?", Date.now() - 1, "req-a");
+    });
+    expect(await stub.mediaBackupBeginRequestCleanup("req-a", "failed-request", 30_000)).toEqual({ outcome: "proceed" });
+  });
+
+  it("a duplicate-copy cleanup holds manifest sessions off, not part sessions", async () => {
+    const stub = siteStub("site-fence-b");
+    expect(await stub.mediaBackupBeginRequestCleanup("req-b", "duplicate-copy", 30_000)).toEqual({ outcome: "proceed" });
+    expect(await stub.mediaBackupRecordSession("req-b", true, [], Date.now() + 60_000)).toBe("request-cleanup-busy");
+    expect(await stub.mediaBackupRecordSession("req-b", false, [], Date.now() + 60_000)).toBe("recorded");
+  });
+
+  it("a folder hold and a session into the folder exclude each other", async () => {
+    const stub = siteStub("site-fence-c");
+    expect(await stub.mediaBackupRecordSession("req-c", false, ["day-c"], Date.now() + 60_000)).toBe("recorded");
+    const busy = await stub.mediaBackupHoldFolderDelete("day-c", 30_000);
+    expect(busy.outcome).toBe("session-live");
+    expect(await stub.mediaBackupHoldFolderDelete("empty-day-c", 30_000)).toEqual({ outcome: "held" });
+    expect(await stub.mediaBackupRecordSession("req-c2", false, ["empty-day-c"], Date.now() + 60_000)).toBe("folder-busy");
+  });
+});

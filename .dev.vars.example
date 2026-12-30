@@ -15,6 +15,19 @@ DY_SETUP_SECRET=""
 # Google Cloud service-account key — the ENTIRE downloaded JSON on one line
 GCP_SERVICE_ACCOUNT_KEY=""
 
+# Media backup Drive identities (agency-orchestrator#274) — two DIFFERENT service
+# accounts, each the ENTIRE downloaded key JSON on one line. The writer is a
+# Contributor on the backup-only Shared Drive (new-file upload sessions, a
+# drive.readonly token); the deleter is a Manager there (guarded permanent
+# deletes only). Neither key nor any write/delete token leaves the Worker.
+MEDIA_BACKUP_DRIVE_WRITER_KEY=""
+MEDIA_BACKUP_DRIVE_DELETER_KEY=""
+# Optional limits (whole numbers; an invalid value refuses the op):
+# MEDIA_BACKUP_RETENTION_FLOOR_DAYS="3"
+# MEDIA_BACKUP_DELETE_MAX_TARGETS="10"
+# MEDIA_BACKUP_MAX_SUBREQUESTS="45"
+# MEDIA_BACKUP_MAX_WALL_SECONDS="25"
+
 # S3 (or S3-compatible: set S3_ENDPOINT for R2/MinIO/Wasabi)
 S3_ACCESS_KEY_ID=""
 S3_SECRET_ACCESS_KEY=""
