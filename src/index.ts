@@ -43,7 +43,8 @@
 //                     replace mode, of its own bucket only, with its own rate counter.
 //   POST /media/backup-actuate
 //                   — agency-orchestrator#122: the cell backup runner redeems the app's signed
-//                     media-backup-read-credential, media-backup-drive-token,
+//                     media-backup-read-credential, media-backup-drive-token (legacy),
+//                     media-backup-drive-read-token, media-backup-upload-session, media-backup-delete,
 //                     media-backup-full-archive-read and media-restore-write-credential jobs. Same ed25519
 //                     check and single-use nonce as /actuate; every other op is refused (403). It is
 //                     under /media/ so the cell's own egress IPs reach it; /actuate stays platform-only.
@@ -72,7 +73,7 @@ import { errorMessage } from "./util.js";
 import { verifyDispatch, signingPublicKey, type DispatchOp } from "./dispatch-verify.js";
 import { DISPATCH_OP_REGISTRY, parseDispatchParams } from "./ops.js";
 import { readBodyCapped } from "./actuate.js";
-import { nonceExpiresAtMs } from "./nonce-store.js";
+import { dispatchNonceInstanceName, nonceExpiresAtMs } from "./nonce-store.js";
 import { handleMediaSiteRequest, isMediaSiteAction } from "./media-site-api.js";
 import { mintSessionGateIdToken, type SessionGateMintResult } from "./session-gate/minter.js";
 import { ENROLL_HOST_PATH, handleEnrollHostPage, handleEnrollHostPost } from "./enroll-host.js";
@@ -325,13 +326,20 @@ const ACTUATE_BODY_MAX_BYTES = 4 * 1024 * 1024;
 const MEDIA_BACKUP_ACTUATE_ACTION = "backup-actuate";
 const MEDIA_BACKUP_ACTUATE_OPS: readonly DispatchOp[] = [
   "media-backup-read-credential",
+  // LEGACY (agency-orchestrator#90): a full-scope Drive token. It stays only for the staged rollout of #274 and MUST
+  // be removed (here, in dispatch-verify.ts, ops.ts and the app) once every cell runs the new runner.
   "media-backup-drive-token",
+  // agency-orchestrator#274 (doubleyoup#1520): read-only Drive token, one new-file upload session, guarded delete.
+  "media-backup-drive-read-token",
+  "media-backup-upload-session",
+  "media-backup-delete",
   // agency-orchestrator#133 (hub#892): the newest Tier-2 full archive of one site, copied next to its media.
   "media-backup-full-archive-read",
   // agency-orchestrator#242 (hub#896): the restore token for the runner's media restore into one site bucket.
   "media-restore-write-credential",
 ];
-// Every job carries small params (a bucket and two prefixes, a slug and a TTL, or nothing), so the body cap is small too.
+// Every job carries small params. The largest is a media-backup-delete of 100 Drive ids (about 4 KiB, JSON-escaped
+// twice), so 16 KiB still holds it.
 const MEDIA_BACKUP_ACTUATE_BODY_MAX_BYTES = 16 * 1024;
 
 // POST /actuate — Direction-B signed dispatch. Body: { job, signature }. Every allowlisted op.
@@ -361,6 +369,7 @@ async function runSignedDispatch(
   options: { routeLabel: string; maxBodyBytes: number; allowedOps: readonly DispatchOp[] | null },
 ): Promise<Response> {
   const { routeLabel, maxBodyBytes, allowedOps } = options;
+  const receivedAtMs = Date.now();
   // The route is public and the body is read BEFORE the signature is checked, so the caller picks the
   // size. Stream it with a cap: a huge body is cut off and never buffered whole.
   const read = await readBodyCapped(new Response(request.body), maxBodyBytes);
@@ -400,11 +409,13 @@ async function runSignedDispatch(
   // Verified: authentic + fresh + allowlisted op. Now enforce SINGLE-USE via the nonce DO,
   // BEFORE any side effect — the freshness window alone admits replay, so a captured signed
   // job must actuate at most once. Consuming happens only AFTER verification, so an unsigned
-  // or invalid request can never spend a nonce or flood the store. Every actuation routes to
-  // one singleton instance so nonces are checked against a single, strongly-consistent store
-  // (see nonce-store.ts). The freshness-window check above stays in place as defense in depth.
-  // Both routes share this store, so a job redeemed on one route is a replay on the other.
-  const nonceStore = env.NONCE_STORE.get(env.NONCE_STORE.idFromName("dirb-nonce"));
+  // or invalid request can never spend a nonce or flood the store. Each job's nonce goes to the
+  // one instance dispatchNonceInstanceName picks from the signed op and nonce: the singleton for
+  // most ops, a hash shard for the per-file media backup ops (agency-orchestrator#274), so the
+  // per-file upload sessions of every site do not queue behind one object (see nonce-store.ts).
+  // The freshness-window check above stays in place as defense in depth. Both routes pick the
+  // same instance for a job, so a job redeemed on one route is a replay on the other.
+  const nonceStore = env.NONCE_STORE.get(env.NONCE_STORE.idFromName(dispatchNonceInstanceName(verdict.job.op, verdict.job.nonce)));
   const expiresAtMs = nonceExpiresAtMs(Date.parse(verdict.job.timestamp));
   const nonceOutcome = await nonceStore.consume(verdict.job.nonce, expiresAtMs);
   if (nonceOutcome === "replay") {
@@ -437,7 +448,7 @@ async function runSignedDispatch(
   }
 
   // agency-orchestrator#129: agent-cli-event-key-install tells the gateway where to send events — this origin.
-  const actuateContext = { workerOrigin: new URL(request.url).origin };
+  const actuateContext = { workerOrigin: new URL(request.url).origin, receivedAtMs };
   const result = await registeredOp.actuate(validatedParams.params, env, actuateContext);
   // Always 200 with a structured result: a CF failure is reported in ok:false + detail,
   // not as a transport error, so the orchestrator classifies it (not the HTTP layer).

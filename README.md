@@ -195,7 +195,7 @@ npm run deploy
 | `POST /complete` | needs proof. If all green, call our app's onboarding-complete route; returns `{ok, validation, callback}`. Refuses with 409 while `ALLOWED_ADMIN_IPS` is empty |
 | `POST /actuate` | runs one signed Direction-B job (ed25519 signature and a single-use nonce). Only the platform calls it |
 | `POST /media/sign-put`, `/media/replace`, `/media/delete`, `/media/rename`, `/media/list` | hub#222: the site-facing media API. A site's mu-plugin calls it with its own credential; the backup runner calls `/media/sign-put` and `/media/replace` with a restore token (see [Media soft delete](#media-soft-delete) and [Restore write credential](#restore-write-credential-media-restore-write-credential)) |
-| `POST /media/backup-actuate` | agency-orchestrator#122: the cell's backup runner redeems a signed `media-backup-read-credential`, `media-backup-drive-token`, `media-backup-full-archive-read` or `media-restore-write-credential` job (see [Backup runner route](#backup-runner-route)) |
+| `POST /media/backup-actuate` | agency-orchestrator#122: the cell's backup runner redeems a signed `media-backup-read-credential`, `media-backup-drive-token` (legacy), `media-backup-drive-read-token`, `media-backup-upload-session`, `media-backup-delete`, `media-backup-full-archive-read` or `media-restore-write-credential` job (see [Backup runner route](#backup-runner-route)) |
 | `POST /mcp` | agency-orchestrator#203: the relay of site-scoped session MCP calls (see [Session MCP relay](#session-mcp-relay)) |
 
 > `POST /complete` re-validates and calls our app's `onboarding-complete` route
@@ -456,7 +456,10 @@ runner on it asks the app for a signed job and sends it to
   `/media/*` row of the IP lock). The runner calls from the cell's own egress
   IP, so that IP must be in the cell list (`ip-lock-cell-ips-set`).
 - **What it runs:** only `media-backup-read-credential`,
-  `media-backup-drive-token`, `media-backup-full-archive-read` and
+  `media-backup-drive-token` (legacy, see
+  [Backup Drive capabilities](#backup-drive-capabilities-agency-orchestrator274)),
+  `media-backup-drive-read-token`, `media-backup-upload-session`,
+  `media-backup-delete`, `media-backup-full-archive-read` and
   `media-restore-write-credential`. The job must carry a valid app signature, a fresh
   timestamp and an unused nonce, exactly as on `/actuate`. An unsigned or
   wrongly signed job gets `401`; any other op gets `403`, and nothing runs.
@@ -765,7 +768,10 @@ and nothing is deleted.
 | `media-restore` | `{bucket, trashKey, targetKey?}` | Copies a trash object back (default target: the key without `trash/<day>/`). A target with other bytes is refused (`code: 409`); with the same bytes it is `already-restored` |
 | `media-bulk-credential` | `{bucket, prefix, ttlSeconds}` | An R2 temporary credential (object-read-write) for one bucket and one prefix under `<prefix>/`, 60 to 43200 seconds, for a bulk offload engine. An answer that carries a credential |
 | `media-backup-read-credential` | `{bucket, prefixes, ttlSeconds}` | agency-orchestrator#67: an R2 temporary credential (**object-read-only**) for one media bucket and a subset of exactly `[<prefix>/, trash/]`, 60 to 3600 seconds, for the platform's media backup. Any other prefix, a permission field or a longer TTL is refused. An answer that carries a credential (see below) |
-| `media-backup-drive-token` | `{}` | agency-orchestrator#90: a Google Drive access token (scope `.../auth/drive`, fixed) from the agency's own `GCP_SERVICE_ACCOUNT_KEY`, for the backup uploads to the agency's Shared Drive. An answer that carries a token (see below) |
+| `media-backup-drive-token` | `{}` | **LEGACY** (agency-orchestrator#90): a Google Drive access token (scope `.../auth/drive`, fixed) from the agency's own `GCP_SERVICE_ACCOUNT_KEY`. It stays only for the staged rollout of agency-orchestrator#274, and its removal is mandatory. An answer that carries a token (see below) |
+| `media-backup-drive-read-token` | `{}` | agency-orchestrator#274: a Google Drive token with the fixed scope `.../auth/drive.readonly`, from `MEDIA_BACKUP_DRIVE_WRITER_KEY`. An answer that carries a token (see [Backup Drive capabilities](#backup-drive-capabilities-agency-orchestrator274)) |
+| `media-backup-upload-session` | see below | agency-orchestrator#274: a resumable upload session URL for ONE new file, with the name and marks the Worker builds. An answer that carries a write capability for that file |
+| `media-backup-delete` | see below | agency-orchestrator#274: a guarded permanent delete (generation, request or folder mode) with `MEDIA_BACKUP_DRIVE_DELETER_KEY`. A bounded per-target result |
 | `media-backup-full-archive-read` | `{slug, ttlSeconds}` | agency-orchestrator#133: a presigned GET, 60 to 3600 seconds, of the newest Tier-2 full archive (`<slug>/<date>[T<time>Z]-full.tar.gz`) of one site in the Worker's own `S3_BUCKET`, for the backup runner's copy to the Shared Drive. An answer that carries a read URL (see below) |
 | `media-restore-write-credential` | `{bucket, mode, ttlSeconds}` | agency-orchestrator#242 (hub#896): a restore token, 60 to 3600 seconds, for one media bucket and one mode (`add` or `replace`), for the backup runner's media restore. An answer that carries a token (see [Restore write credential](#restore-write-credential-media-restore-write-credential)) |
 
@@ -797,8 +803,10 @@ side of the platform's media backups (infra#132). It never widens
   and the caller must not write it into an error, telemetry, a durable job or
   a replay record.
 
-**Backup Drive token (v1).** `media-backup-drive-token`
-(agency-orchestrator#90) is the upload side of the media backups: the backup
+**Backup Drive token (v1, LEGACY).** `media-backup-drive-token`
+(agency-orchestrator#90) is kept only for the staged rollout of
+[agency-orchestrator#274](#backup-drive-capabilities-agency-orchestrator274),
+and its removal is mandatory. It was the upload side of the media backups: the backup
 runner uploads the ZIP files to the agency's own Google Workspace Shared
 Drive. The Worker mints the token with the agency's own service-account key
 (`GCP_SERVICE_ACCOUNT_KEY`, the same secret the `gcp-*` ops use). The platform
@@ -834,6 +842,225 @@ Agency setup for the Drive backups:
 3. Copy the Shared Drive ID from its URL (`drive.google.com/drive/folders/<id>`)
    and enter it in the app. The runner uploads with `supportsAllDrives=true`
    and that ID (or a folder in it) as the parent.
+
+### Backup Drive capabilities (agency-orchestrator#274)
+
+agency-orchestrator#274 (doubleyoup#1520) replaces `media-backup-drive-token`.
+The backup runner gets **no Drive write token**. Two service accounts of the
+agency stay inside this Worker:
+
+| Secret | Role on the backup Shared Drive | Used by |
+| --- | --- | --- |
+| `MEDIA_BACKUP_DRIVE_WRITER_KEY` | **Contributor** (adds files and folders; cannot trash or delete) | `media-backup-upload-session` (layout folders and one new-file session), `media-backup-drive-read-token` (scope `drive.readonly`) |
+| `MEDIA_BACKUP_DRIVE_DELETER_KEY` | **Manager** (a Content manager cannot permanently delete a Shared Drive item: Drive answers `404`) | `media-backup-delete` only |
+
+The two must be different service accounts, and the deleter must not be the
+account of `GCP_SERVICE_ACCOUNT_KEY` (the legacy op hands the runner a token of
+that account). The Worker refuses the op otherwise. No key, writer token or
+deleter token reaches an answer, a log line or telemetry.
+
+**Agency setup:**
+
+1. Use a Shared Drive for the backups only. Nothing else should be in it: the
+   deleter is a Manager of the whole drive.
+2. In the agency's GCP project, enable the Google Drive API and create two
+   service accounts with no project roles, for example
+   `dy-media-backup-writer` and `dy-media-backup-deleter`. Create one JSON key
+   for each.
+3. On the Shared Drive, add the writer as **Contributor** and the deleter as
+   **Manager**. Neither needs domain-wide delegation.
+4. Add both as Worker secrets (the whole JSON of each key), in the dashboard
+   or with the CLI as in [Advanced / CLI alternative](#advanced--cli-alternative-wrangler).
+   Delete the local key files.
+5. Sync your fork (see [Keeping your Worker up to date](#keeping-your-worker-up-to-date)),
+   so the Worker has the three ops. An agency that runs a fork gets nothing
+   until this sync.
+6. Run the generic permission check against that drive, with disposable files
+   only: `npm run proof:media-backup-drive-capability -- --shared-drive <id>`
+   with both keys in the environment ([PROOF-MEDIA.md](PROOF-MEDIA.md)). It
+   writes only inside a new `dy-proof-274-<run>` folder and removes it.
+
+This PR changes no live role. While the runner still uses the legacy op, the
+old account keeps its Content manager role.
+
+**Optional limits** (secrets, so a redeploy keeps them; an invalid value
+refuses the op; no signed job can change them):
+
+| Secret | Default | Meaning |
+| --- | --- | --- |
+| `MEDIA_BACKUP_RETENTION_FLOOR_DAYS` | `3` | The least days a generation stays after a newer full generation completed. A generation's own `dyRetentionDays` can only raise it |
+| `MEDIA_BACKUP_DELETE_MAX_TARGETS` | `10` | Files or folders per `media-backup-delete` call (at most 100) |
+| `MEDIA_BACKUP_MAX_SUBREQUESTS` | `45` | Outbound calls per op: the token mint, the Durable Object calls, every Drive read, listing, retry and delete, and the nonce consume of the dispatch. The default stays under the Workers Free plan's 50 |
+| `MEDIA_BACKUP_MAX_WALL_SECONDS` | `25` | Wall time per op, counted from when the Worker received the request (the signature check and the nonce consume count). The token request, every Drive call and every Durable Object wait stop at it; what is left is `kept` (`budget`) or a `token` refusal |
+
+**`media-backup-drive-read-token`.** Params `{}`. Success:
+`{ok: true, op, accessToken, tokenType: "Bearer", expiresAt, serviceAccount,
+scope: "https://www.googleapis.com/auth/drive.readonly"}`. Drive refuses this
+token on DELETE, PATCH and both upload kinds (`403 insufficientPermissions`,
+live proof r3-r6). It is for the runner's lookups, read-back checks and
+restores. Failure: `{ok: false, op, detail}` with a fixed text.
+
+**`media-backup-upload-session`.** Params (all required unless marked):
+
+```text
+{
+  "sharedDriveId": "<Drive id>", "folderId": "<Drive id>" or null,
+  "cellId": "<app cell id>", "siteId": "<app site id>",
+  "cellSlug": "<cell slug>", "slug": "<site slug>",
+  "requestId": "<request id>", "captureStartedAt": "2026-12-01T10:00:00.000Z",
+  "retentionDays": 7,
+  "kind": "part" | "manifest" | "full-archive",
+  "partIndex": 3,              part only, 1 to 99999; else omitted or null
+  "generationKind": "full",    manifest only: "full" or "incremental"
+  "archiveDate": "2026-11-30", full-archive only
+  "sizeBytes": 1048576
+}
+```
+
+- Any other field is refused: no `appProperties`, `createdTime`, file id,
+  name, parent or endpoint.
+- The Worker resolves or creates `<folder>/<cellSlug>/<slug>/<YYYY>/<MM>/<DD>/`
+  with the marks the runner uses (`dyMediaBackup=folder`, `dyFolderLevel`,
+  `dyCellId` on the cell folder, `dySiteId` on the site folder). The date is the
+  UTC date of `captureStartedAt`.
+- The name is the runner's: `media-<slug>-<start>-<requestId>-part-NNNNN.zip`,
+  `-manifest.jsonl` or `-full-<archiveDate>.tar.gz`.
+- The marks: `dyMediaBackup` (the FILE kind: `part`, `manifest` or
+  `full-archive`), `dyRequestId`, `dySiteId`, `dyRetentionDays`, plus
+  `dyPartIndex` on a part and `dyKind` (the GENERATION kind: `full` or
+  `incremental`) on a manifest.
+- It records the session in the site's Durable Object before Google issues it
+  (see the races below), then starts a resumable `files.create` with
+  `X-Upload-Content-Length: sizeBytes`.
+- Success: `{ok: true, op, uploadUrl, expiresAt, name, parentId,
+  appProperties, sizeBytes, subrequestsUsed}`. `uploadUrl` is **secret**: chunk
+  PUTs and status queries go to it with no `Authorization` header. It creates
+  one new file and cannot change it after completion (live proof u2-u7, o1).
+  It lives about one week (`expiresAt`). The runner must not write it into a
+  log, an error, telemetry or a durable record.
+- The first session of a request pins its day folder and its name stem (slug
+  and `captureStartedAt`). A later session of the request lands in the pinned
+  day folder after the writer checks it is still a marked day folder of the
+  site, cell and date, even when its own lookup found another copy of that
+  folder. A session with another stem is refused (`request-pinned`).
+- Refusal: `{ok: false, op, code, detail}` with `code` one of
+  `not-configured`, `token`, `destination`, `layout`, `request-fenced`,
+  `request-cleanup-busy`, `request-pinned`, `folder-busy`, `session`,
+  `budget`.
+
+**`media-backup-delete`.** Every mode names the destination and owner:
+`sharedDriveId`, `folderId` (or `null`), `cellId`, `siteId`, and at most 100
+ids. The Worker reads everything itself with the deleter: it does not take an
+age, a retention, a completion time or a request status from the job.
+
+```text
+{"mode": "generation", <destination>, "manifestFileId": "<id>",
+ "witnessManifestFileId": "<id>", "fileIds": ["<part or full-archive id>", ...],
+ "deleteManifest": true}
+{"mode": "request", <destination>, "requestId": "<id>",
+ "reason": "failed-request" | "duplicate-copy", "fileIds": ["<id>", ...]}
+{"mode": "folder", <destination>, "folderIds": ["<day, month or year folder id>", ...]}
+```
+
+- Before any mode: the deleter must read the Shared Drive with
+  `canDeleteChildren` (Manager) and see the configured folder. Otherwise the
+  call is `{ok: false, code: "deleter-access"}` and nothing is deleted. This is
+  what lets a later `404` mean "not in the drive" and not "not visible".
+- Every file: not trashed, in the signed Shared Drive, one parent, and either
+  flat in the configured folder (legacy) or under the marked
+  cell/site/year/month/day folders, the site folder naming `siteId` and the cell
+  folder naming `cellId` (the rules of the runner's `GenerationFileCheck`, plus
+  the cell).
+- **generation**: the target must be a manifest of `siteId`. The witness must
+  be a different manifest of the same site, of another request, in the same
+  destination (any cell folder of the site), with completed content, created
+  after the target, and a FULL generation: `dyKind=full`, or, when it has no
+  `dyKind`, a header line that shows version 1, or version 2 with
+  `kind: "full"`. Anything else is a refusal. The required days are
+  `max(MEDIA_BACKUP_RETENTION_FLOOR_DAYS, the target's dyRetentionDays)`, and
+  the generation is kept until that many days after the witness's
+  `createdTime`. Live proof t1 showed `createdTime` is the completion time of a
+  resumable upload, not the session start, and an unfinished session has no
+  file (u4, u8). Each listed file must be a `part` or `full-archive` of the
+  target's request. The manifest goes last, only when `deleteManifest` is true,
+  every listed file is deleted or gone, and a listing of its folder (trashed
+  files included) shows no other file of the generation.
+- **request**: only `part` and `full-archive` files of `requestId`, never a
+  manifest, whose names are this request's names. A part is kept while a file
+  named `<stem>-manifest.jsonl` sits in its folder or in the request's pinned
+  day folder (by parent and exact name, trashed included; not the
+  appProperties index). A listing with a next-page token or an entry without an
+  id proves nothing: the file is kept (`incomplete-listing` or `unreadable`).
+  Two request cleanups of one request never overlap: the second gets
+  `cleanup-busy` for every file and sends the call again later. `failed-request` first
+  fences the request in the site's Durable Object: no new upload session is
+  issued for it afterwards, and the call keeps everything while a manifest
+  session of the request can still complete. `duplicate-copy` deletes a copy
+  only while another live copy with the same name and marks stays in the folder
+  and is not named in the call; it holds manifest sessions of the request off
+  while it runs.
+- **folder**: only marked `day`, `month` and `year` folders of the signed
+  site's layout, never `cell` or `site` folders. A folder goes only when a
+  listing with trashed children shows it empty and no upload session into it can
+  still complete. A non-empty folder is kept, so no delete is recursive.
+- Delete: `DELETE files/<id>`, never trash. `204` is `deleted`. A `404` is
+  followed by the deleter's own read: a second `404` is `gone`, a visible file
+  is `kept` (`still-visible`). A refused or unreadable read is `kept`.
+- Success: `{ok: true, op, mode, complete, results: [{id, outcome, code,
+  reason}], subrequestsUsed}`. Generation mode adds `manifest` (one more such
+  entry) and `retention: {requiredDays, witnessCompletedAt, eligibleAt}` (or
+  `null`). `outcome` is `deleted`, `gone` or `kept`. A kept entry's `code` is
+  one of `batch-limit`, `budget`, `unreadable`, `not-in-destination`, `marks`,
+  `trashed`, `target-manifest`, `witness`, `retention`, `manifest-exists`,
+  `manifest-session-live`, `cleanup-busy`, `incomplete-listing`,
+  `no-kept-copy`, `session-live`, `not-empty`,
+  `protected-folder`, `files-remain`, `delete-refused`, `still-visible`.
+  `complete` is true only when every entry is `deleted` or `gone`. Send the
+  kept ids again to retry; a retry never widens the targets.
+- Failure before any target: `{ok: false, op, mode, code, detail}` with `code`
+  `not-configured`, `token` or `deleter-access`.
+
+**Races with publication.** An upload session lives about a week. The upload
+op records each session in the site's Durable Object
+(`media-backup-site:<siteId>`) before Google issues it: a manifest session
+under its request, every session under its day, month and year folders. The
+request cleanup and the folder delete check the same record first. Whichever
+runs second sees the first: a cleanup waits out a live manifest session (and
+reports `manifest-session-live`), and a folder with a live session is kept
+(`session-live`). A fenced request gets no new session (`request-fenced`).
+The record also pins the request to one day folder and one name stem, so two
+overlapping first sessions that each created a copy of a missing day folder
+still put every file of the request (and its manifest) in one folder. A
+request cleanup holds the request until it ends, so two cleanups cannot each
+keep the copy the other deletes.
+
+**Replay protection.** The three ops spend their nonce in one of 256
+NonceStore shards (`dirb-nonce:<00..ff>`, a hash of the nonce), not the
+agency-wide `dirb-nonce` singleton: the runner asks for one upload session per
+file, and one object for every site and cell of the agency would serialize
+them. `/actuate`, `/media/backup-actuate` and the onboarding proof pick the
+same shard for a job, so a job is still single-use across the routes. Every
+other op keeps the singleton.
+
+**Cost.** Each upload session costs about 7 to 12 Worker subrequests (a token,
+up to five folder lookups, a creation only for a new folder, one Durable Object
+call, one session start; plus 2 to 4 folder reads when its own lookup found
+another copy of the request's pinned day folder). A delete costs a token, 1 to 2 access reads, the
+guard reads (about 1 to 3 per file, with the folder chain read once per op),
+and one DELETE per file, plus one more read after a `404`; a request cleanup
+adds two Durable Object calls and one more manifest lookup when a file is not
+in the pinned folder. The runner's bytes
+go straight to Google: the Worker buffers no file content. The Durable Object
+keeps one small row per request and per layout folder, for about one week past
+the session's expiry.
+
+**Mandatory later removal.** `media-backup-drive-token` still hands the runner
+a full-scope Drive token of `GCP_SERVICE_ACCOUNT_KEY`. The security goal of
+doubleyoup#1520 is not met while it exists. After every cell runs the new
+runner, remove the op from `src/dispatch-verify.ts`, `src/ops.ts`,
+`src/index.ts` (`MEDIA_BACKUP_ACTUATE_OPS`), the app's signing twin and this
+README, and take the Content manager role off the old account on the backup
+Shared Drive.
 
 **Backup full-archive read (v1).** `media-backup-full-archive-read`
 (agency-orchestrator#133, hub#892) lets the backup runner copy a site's newest

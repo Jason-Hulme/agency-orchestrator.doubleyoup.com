@@ -1226,6 +1226,8 @@ export async function mintGoogleAccessToken(options: {
   tokenUri: string;
   /** OAuth2 scope to request. Defaults to READ-ONLY so a probe stays least-privilege. */
   scope?: string;
+  /** agency-orchestrator#274: aborts the token request, so a caller with a wall-time limit is not held by Google. */
+  signal?: AbortSignal;
 }): Promise<string> {
   const nowSeconds = Math.floor(Date.now() / 1000);
   const scope = options.scope ?? GOOGLE_SCOPE_CLOUD_PLATFORM_READ_ONLY;
@@ -1268,6 +1270,7 @@ export async function mintGoogleAccessToken(options: {
       accept: "application/json",
     },
     body: form.toString(),
+    signal: options.signal,
   });
 
   if (!response.ok) {

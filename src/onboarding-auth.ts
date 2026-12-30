@@ -13,7 +13,8 @@
 //   2. A signed control-plane job — header `X-DY-Dispatch-Proof: base64(JSON {job, signature})`, the
 //      same {job, signature} envelope POST /actuate takes. It is verified exactly like /actuate
 //      (ed25519 with DY_SIGNING_PUBLIC_KEY, freshness window, allowlisted op) and its nonce is spent in
-//      the same "dirb-nonce" store, so one signed job proves ONE request and can never also actuate.
+//      the same nonce store instance as /actuate (dispatchNonceInstanceName), so one signed job proves
+//      ONE request and can never also actuate.
 //      A header (not the body) so GET /whoami can carry it too.
 //
 // No Cloudflare Access dependency: both proofs are checked by this Worker alone.
@@ -27,7 +28,7 @@
 
 import type { Env } from "./env.js";
 import { signingPublicKey, verifyDispatch } from "./dispatch-verify.js";
-import { nonceExpiresAtMs } from "./nonce-store.js";
+import { dispatchNonceInstanceName, nonceExpiresAtMs } from "./nonce-store.js";
 
 /** DY_SETUP_SECRET must be at least this long; a shorter one is treated as not configured. */
 export const SETUP_SECRET_MIN_LENGTH = 32;
@@ -148,7 +149,7 @@ async function hasValidSignedJob(request: Request, env: Env): Promise<boolean> {
   }
   // Spend the nonce in the same store /actuate uses: the job proves this one request only, and a job
   // captured here can never be replayed at /validate or at /actuate.
-  const nonceStore = env.NONCE_STORE.get(env.NONCE_STORE.idFromName("dirb-nonce"));
+  const nonceStore = env.NONCE_STORE.get(env.NONCE_STORE.idFromName(dispatchNonceInstanceName(verdict.job.op, verdict.job.nonce)));
   const expiresAtMs = nonceExpiresAtMs(Date.parse(verdict.job.timestamp));
   const nonceOutcome = await nonceStore.consume(verdict.job.nonce, expiresAtMs);
   if (nonceOutcome === "replay") {

@@ -180,6 +180,12 @@ export const DISPATCH_OPS = [
   // agency-orchestrator#90: a short-lived Google Drive token from the agency's own service-account key, for the
   // backup runner's uploads to the agency's Shared Drive.
   "media-backup-drive-token",
+  // agency-orchestrator#274 (doubleyoup#1520): the Worker-owned replacements of media-backup-drive-token. A
+  // drive.readonly token; ONE new-file upload session (the writer key stays here); a guarded permanent delete with
+  // the separate deleter key. media-backup-drive-token stays for the staged rollout and MUST be removed afterwards.
+  "media-backup-drive-read-token",
+  "media-backup-upload-session",
+  "media-backup-delete",
   // agency-orchestrator#133 (hub#892): a presigned GET of one site's newest Tier-2 full archive in the Worker's own
   // S3_BUCKET, for the backup runner's copy to the agency's Shared Drive.
   "media-backup-full-archive-read",

@@ -15,12 +15,16 @@
 // across DO restarts/evictions so a spent nonce is never forgotten while it could still be
 // replayed.
 //
-// THROUGHPUT TRADEOFF: /actuate addresses ONE singleton instance (idFromName("dirb-nonce")),
-// so every actuation serializes through it. Actuation is low-QPS / admin-triggered, so a
-// single instance is deliberately fine here. If actuation ever becomes high-QPS, shard by
-// hashing the nonce across N named instances — each nonce still lands on exactly one
-// instance, preserving the single-use guarantee.
-//
+// THROUGHPUT: most ops address ONE singleton instance (idFromName("dirb-nonce")), so their
+// actuations serialize through it. Those ops are low-QPS / admin-triggered, so a single
+// instance is fine for them. agency-orchestrator#274: the media backup runner asks for one
+// upload session per file, so the volume of the three new media backup ops grows with the
+// number of sites. Their nonces go to one of NONCE_SHARD_COUNT instances, chosen by a hash
+// of the nonce (dispatchNonceInstanceName). The choice depends only on the signed job (its op
+// and nonce), and every route that spends a nonce uses the same function, so one job lands on
+// one instance from every route: the single-use guarantee holds across the routes. The old ops
+// stay on the singleton, so a deploy moves no nonce that is still inside its replay window.
+
 // Worker-native only: DO SQLite is native to workerd, so this needs no nodejs_compat.
 
 import { DurableObject } from "cloudflare:workers";
@@ -49,6 +53,30 @@ export function nonceExpiresAtMs(jobTimestampMs: number): number {
   return jobTimestampMs + (FRESHNESS_WINDOW_SECONDS + NONCE_RETENTION_SKEW_SECONDS) * 1000;
 }
 
+/** The number of nonce shards. Fixed: a change would move nonces between shards inside their replay window. */
+export const NONCE_SHARD_COUNT = 256;
+
+/** The ops whose nonces are sharded (agency-orchestrator#274). Only ops that never used the singleton may join. */
+const SHARDED_NONCE_OPS: readonly string[] = ["media-backup-drive-read-token", "media-backup-upload-session", "media-backup-delete"];
+
+/**
+ * The NonceStore instance that spends the nonce of a signed job with `op` and `nonce`: the singleton `dirb-nonce`, or
+ * for a sharded op `dirb-nonce:<00..ff>` from a 32-bit FNV-1a hash of the nonce. Every route that spends a
+ * signed-dispatch nonce must use this, so one job is single-use across the routes.
+ */
+export function dispatchNonceInstanceName(op: string, nonce: string): string {
+  if (!SHARDED_NONCE_OPS.includes(op)) {
+    return "dirb-nonce";
+  }
+  let hash = 0x811c9dc5;
+  for (let index = 0; index < nonce.length; index += 1) {
+    hash ^= nonce.charCodeAt(index);
+    hash = Math.imul(hash, 0x01000193) >>> 0;
+  }
+  const shard = hash % NONCE_SHARD_COUNT;
+  return `dirb-nonce:${shard.toString(16).padStart(2, "0")}`;
+}
+
 export type ConsumeOutcome = "fresh" | "replay";
 
 export type LeaseOutcome = "acquired" | "busy";
@@ -72,6 +100,31 @@ export type MediaKeyLeaseOutcome =
 
 /** hub#222: the answer of beginMediaDelete. */
 export type MediaDeleteStart = "recorded" | "lease-lost";
+
+/**
+ * agency-orchestrator#274: the answer of mediaBackupRecordSession. `pinned-elsewhere`: an earlier session of the
+ * request uses another day folder (`dayFolderId`). `stem-mismatch`: an earlier session used another file name stem.
+ * Nothing is recorded for either.
+ */
+export type MediaBackupSessionRecordOutcome =
+  | { outcome: "recorded" }
+  | { outcome: "request-fenced" }
+  | { outcome: "request-cleanup-busy" }
+  | { outcome: "folder-busy" }
+  | { outcome: "pinned-elsewhere"; dayFolderId: string }
+  | { outcome: "stem-mismatch" };
+
+/**
+ * agency-orchestrator#274: the answer of mediaBackupBeginRequestCleanup. `proceed` carries the day folder and the
+ * file name stem the request's sessions are pinned to (null when the request had no session through the Worker).
+ */
+export type MediaBackupCleanupStart =
+  | { outcome: "proceed"; pinnedDayFolderId: string | null; pinnedStem: string | null }
+  | { outcome: "manifest-session-live"; manifestSessionUntilMs: number }
+  | { outcome: "cleanup-busy"; cleanupHoldUntilMs: number };
+
+/** agency-orchestrator#274: the answer of mediaBackupHoldFolderDelete. */
+export type MediaBackupFolderHold = { outcome: "held" } | { outcome: "session-live"; sessionUntilMs: number };
 
 /** hub#222: the answer of countRequest. `retryAfterMs` is set only when the request is over the limit. */
 export type RateOutcome = { allowed: true } | { allowed: false; retryAfterMs: number };
@@ -98,6 +151,16 @@ export class NonceStore extends DurableObject {
       "CREATE TABLE IF NOT EXISTS media_pending_deletes " +
         "(object_key TEXT PRIMARY KEY, holder TEXT NOT NULL, revision TEXT NOT NULL, started_at INTEGER NOT NULL)",
     );
+    // agency-orchestrator#274: the per-site media backup state (mediaBackup* below). Same reasoning.
+    this.ctx.storage.sql.exec(
+      "CREATE TABLE IF NOT EXISTS media_backup_requests " +
+        "(request_id TEXT PRIMARY KEY, fenced_at INTEGER, manifest_session_until INTEGER, cleanup_hold_until INTEGER, " +
+        "cleanup_holder TEXT, day_folder_id TEXT, file_stem TEXT, updated_at INTEGER NOT NULL)",
+    );
+    this.ctx.storage.sql.exec(
+      "CREATE TABLE IF NOT EXISTS media_backup_folders " +
+        "(folder_id TEXT PRIMARY KEY, session_until INTEGER, delete_hold_until INTEGER, updated_at INTEGER NOT NULL)",
+    );
   }
 
   /**
@@ -112,8 +175,8 @@ export class NonceStore extends DurableObject {
    * is ONLY a fail-closed backstop, not a second graceful classification: if a duplicate
    * INSERT ever did fire (a future refactor introducing an await, say), sql.exec would THROW
    * — surfacing as a rejected consume() and, in handleActuate, a non-200 with no actuation —
-   * rather than silently letting the job through. Because /actuate routes every request to
-   * the SAME singleton instance, this single-use guarantee holds globally, not per-isolate.
+   * rather than silently letting the job through. Because every route sends one job's nonce to
+   * the SAME instance (dispatchNonceInstanceName), this single-use guarantee holds globally, not per-isolate.
    *
    * @param notAfterMs wall-clock ms after which this nonce may be pruned — pass
    *                   nonceExpiresAtMs(Date.parse(job.timestamp)).
@@ -297,5 +360,212 @@ export class NonceStore extends DurableObject {
       this.ctx.storage.sql.exec("DELETE FROM media_pending_deletes WHERE object_key = ? AND holder = ?", objectKey, clearPendingOf);
     }
     this.releaseLease(objectKey, holder);
+  }
+
+  // ── agency-orchestrator#274: media backup publication fence and folder-delete holds ─────────────────
+  // A THIRD use of this class, on one instance PER SITE (`media-backup-site:<siteId>`), so the state of one site never
+  // queues behind another site or the nonce singleton. Each method is one synchronous turn (no `await`), so a check
+  // and the write after it cannot interleave with another call on the same site.
+  //
+  // WHY: an upload session URL lives about a week. A failed-request cleanup must not delete a part while a manifest
+  // session of the same request could still publish a generation that names it, and a folder delete must not remove a
+  // folder that an issued session could still complete a file into (a Drive folder delete also deletes its children).
+  // The upload-session op records each session here BEFORE it starts it at Google, and the cleanups check and fence
+  // here BEFORE they read Drive. Whichever comes second sees the first.
+
+  /** Rows older than this are dropped on each call; every hold and session record is far shorter. */
+  private static readonly MEDIA_BACKUP_ROW_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+
+  private pruneMediaBackupRows(now: number): void {
+    const cutoff = now - NonceStore.MEDIA_BACKUP_ROW_TTL_MS;
+    const sql = this.ctx.storage.sql;
+    sql.exec(
+      "DELETE FROM media_backup_requests WHERE updated_at <= ? AND COALESCE(manifest_session_until, 0) <= ? AND COALESCE(cleanup_hold_until, 0) <= ?",
+      cutoff,
+      now,
+      now,
+    );
+    sql.exec(
+      "DELETE FROM media_backup_folders WHERE updated_at <= ? AND COALESCE(session_until, 0) <= ? AND COALESCE(delete_hold_until, 0) <= ?",
+      cutoff,
+      now,
+      now,
+    );
+  }
+
+  /**
+   * Record an upload session before it is started. Refused when the request is fenced (a failed-request cleanup ran),
+   * when a manifest session meets a request cleanup in progress, or when a layout folder of the session is being
+   * deleted. `folderIds` are the day, month and year folders the session's file lands under, day first.
+   *
+   * The first session of a request pins its day folder and its file name stem. A later session of the request into
+   * another day folder is refused with `pinned-elsewhere`, and one with another stem with `stem-mismatch`: two
+   * overlapping first sessions can each create their own copy of a missing day folder, and a request whose parts and
+   * manifest sit in different folders (or carry different stems) defeats the cleanup's manifest check by exact name.
+   */
+  mediaBackupRecordSession(
+    requestId: string,
+    isManifest: boolean,
+    folderIds: string[],
+    fileStem: string,
+    sessionUntilMs: number,
+  ): MediaBackupSessionRecordOutcome {
+    const sql = this.ctx.storage.sql;
+    const now = Date.now();
+    this.pruneMediaBackupRows(now);
+    const requestRows = sql
+      .exec<{ fenced_at: number | null; cleanup_hold_until: number | null; day_folder_id: string | null; file_stem: string | null }>(
+        "SELECT fenced_at, cleanup_hold_until, day_folder_id, file_stem FROM media_backup_requests WHERE request_id = ? LIMIT 1",
+        requestId,
+      )
+      .toArray();
+    const requestRow = requestRows[0];
+    if (requestRow !== undefined && requestRow.fenced_at !== null) {
+      return { outcome: "request-fenced" };
+    }
+    if (isManifest && requestRow !== undefined && requestRow.cleanup_hold_until !== null && requestRow.cleanup_hold_until > now) {
+      return { outcome: "request-cleanup-busy" };
+    }
+    const dayFolderId = folderIds[0] ?? null;
+    if (requestRow !== undefined && requestRow.day_folder_id !== null && requestRow.day_folder_id !== dayFolderId) {
+      return { outcome: "pinned-elsewhere", dayFolderId: requestRow.day_folder_id };
+    }
+    if (requestRow !== undefined && requestRow.file_stem !== null && requestRow.file_stem !== fileStem) {
+      return { outcome: "stem-mismatch" };
+    }
+    for (const folderId of folderIds) {
+      const folderRows = sql
+        .exec<{ delete_hold_until: number | null }>("SELECT delete_hold_until FROM media_backup_folders WHERE folder_id = ? LIMIT 1", folderId)
+        .toArray();
+      const folderRow = folderRows[0];
+      if (folderRow !== undefined && folderRow.delete_hold_until !== null && folderRow.delete_hold_until > now) {
+        return { outcome: "folder-busy" };
+      }
+    }
+    let manifestSessionUntil: number | null = null;
+    if (isManifest) {
+      manifestSessionUntil = sessionUntilMs;
+    }
+    sql.exec(
+      "INSERT INTO media_backup_requests (request_id, fenced_at, manifest_session_until, cleanup_hold_until, cleanup_holder, day_folder_id, file_stem, updated_at) " +
+        "VALUES (?, NULL, ?, NULL, NULL, ?, ?, ?) " +
+        "ON CONFLICT(request_id) DO UPDATE SET " +
+        "manifest_session_until = MAX(COALESCE(manifest_session_until, 0), COALESCE(excluded.manifest_session_until, 0)), " +
+        "day_folder_id = COALESCE(day_folder_id, excluded.day_folder_id), file_stem = COALESCE(file_stem, excluded.file_stem), " +
+        "updated_at = excluded.updated_at",
+      requestId,
+      manifestSessionUntil,
+      dayFolderId,
+      fileStem,
+      now,
+    );
+    for (const folderId of folderIds) {
+      sql.exec(
+        "INSERT INTO media_backup_folders (folder_id, session_until, delete_hold_until, updated_at) VALUES (?, ?, NULL, ?) " +
+          "ON CONFLICT(folder_id) DO UPDATE SET session_until = MAX(COALESCE(session_until, 0), excluded.session_until), updated_at = excluded.updated_at",
+        folderId,
+        sessionUntilMs,
+        now,
+      );
+    }
+    return { outcome: "recorded" };
+  }
+
+  /**
+   * Start a request-mode cleanup as `holder`. `failed-request` fences the request for good: no later session is
+   * recorded for it. Refused while a manifest session of the request can still complete (`manifestSessionUntilMs` says
+   * until when), and while another cleanup of the request holds it (`cleanup-busy`): two overlapping duplicate-copy
+   * cleanups could each keep the copy the other one deletes. The hold lasts `holdMs` or until
+   * mediaBackupEndRequestCleanup, and also keeps manifest sessions off.
+   */
+  mediaBackupBeginRequestCleanup(
+    requestId: string,
+    reason: "failed-request" | "duplicate-copy",
+    holder: string,
+    holdMs: number,
+  ): MediaBackupCleanupStart {
+    const sql = this.ctx.storage.sql;
+    const now = Date.now();
+    this.pruneMediaBackupRows(now);
+    if (reason === "failed-request") {
+      sql.exec(
+        "INSERT INTO media_backup_requests (request_id, fenced_at, manifest_session_until, cleanup_hold_until, cleanup_holder, day_folder_id, file_stem, updated_at) " +
+          "VALUES (?, ?, NULL, NULL, NULL, NULL, NULL, ?) " +
+          "ON CONFLICT(request_id) DO UPDATE SET fenced_at = COALESCE(fenced_at, excluded.fenced_at), updated_at = excluded.updated_at",
+        requestId,
+        now,
+        now,
+      );
+    }
+    const rows = sql
+      .exec<{
+        manifest_session_until: number | null;
+        cleanup_hold_until: number | null;
+        cleanup_holder: string | null;
+        day_folder_id: string | null;
+        file_stem: string | null;
+      }>(
+        "SELECT manifest_session_until, cleanup_hold_until, cleanup_holder, day_folder_id, file_stem FROM media_backup_requests WHERE request_id = ? LIMIT 1",
+        requestId,
+      )
+      .toArray();
+    const row = rows[0];
+    if (row !== undefined && row.manifest_session_until !== null && row.manifest_session_until > now) {
+      return { outcome: "manifest-session-live", manifestSessionUntilMs: row.manifest_session_until };
+    }
+    if (row !== undefined && row.cleanup_hold_until !== null && row.cleanup_hold_until > now && row.cleanup_holder !== holder) {
+      return { outcome: "cleanup-busy", cleanupHoldUntilMs: row.cleanup_hold_until };
+    }
+    sql.exec(
+      "INSERT INTO media_backup_requests (request_id, fenced_at, manifest_session_until, cleanup_hold_until, cleanup_holder, day_folder_id, file_stem, updated_at) " +
+        "VALUES (?, NULL, NULL, ?, ?, NULL, NULL, ?) " +
+        "ON CONFLICT(request_id) DO UPDATE SET cleanup_hold_until = excluded.cleanup_hold_until, cleanup_holder = excluded.cleanup_holder, updated_at = excluded.updated_at",
+      requestId,
+      now + holdMs,
+      holder,
+      now,
+    );
+    let pinnedDayFolderId: string | null = null;
+    let pinnedStem: string | null = null;
+    if (row !== undefined) {
+      pinnedDayFolderId = row.day_folder_id;
+      pinnedStem = row.file_stem;
+    }
+    return { outcome: "proceed", pinnedDayFolderId, pinnedStem };
+  }
+
+  /** End the cleanup hold of `holder`. A hold that expired and was taken by another cleanup is not touched. */
+  mediaBackupEndRequestCleanup(requestId: string, holder: string): void {
+    this.ctx.storage.sql.exec(
+      "UPDATE media_backup_requests SET cleanup_hold_until = NULL, cleanup_holder = NULL, updated_at = ? WHERE request_id = ? AND cleanup_holder = ?",
+      Date.now(),
+      requestId,
+      holder,
+    );
+  }
+
+  /**
+   * Hold a layout folder for a delete for `holdMs`: refused while an upload session into it (or below it) can still
+   * complete. While the hold lasts, no new session under the folder is recorded.
+   */
+  mediaBackupHoldFolderDelete(folderId: string, holdMs: number): MediaBackupFolderHold {
+    const sql = this.ctx.storage.sql;
+    const now = Date.now();
+    this.pruneMediaBackupRows(now);
+    const rows = sql
+      .exec<{ session_until: number | null }>("SELECT session_until FROM media_backup_folders WHERE folder_id = ? LIMIT 1", folderId)
+      .toArray();
+    const row = rows[0];
+    if (row !== undefined && row.session_until !== null && row.session_until > now) {
+      return { outcome: "session-live", sessionUntilMs: row.session_until };
+    }
+    sql.exec(
+      "INSERT INTO media_backup_folders (folder_id, session_until, delete_hold_until, updated_at) VALUES (?, NULL, ?, ?) " +
+        "ON CONFLICT(folder_id) DO UPDATE SET delete_hold_until = excluded.delete_hold_until, updated_at = excluded.updated_at",
+      folderId,
+      now + holdMs,
+      now,
+    );
+    return { outcome: "held" };
   }
 }

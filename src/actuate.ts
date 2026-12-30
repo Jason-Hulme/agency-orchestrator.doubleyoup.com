@@ -213,6 +213,11 @@ import type {
   MediaTrashListResult,
 } from "./actuate-media.js";
 import type { R2BucketRulesReadResult } from "./actuate-r2-bucket-rules.js";
+import type {
+  MediaBackupDeleteResult,
+  MediaBackupDriveReadTokenResult,
+  MediaBackupUploadSessionResult,
+} from "./actuate-media-backup.js";
 import type { BackupBucketLockResult } from "./actuate-backup-lock.js";
 
 export const CF_API = "https://api.cloudflare.com/client/v4";
@@ -1021,6 +1026,10 @@ export type ActuateResult =
   | MediaBackupReadCredentialResult
   // agency-orchestrator#90: a Drive token from the agency's own service-account key, for media backups.
   | MediaBackupDriveTokenResult
+  // agency-orchestrator#274: the Worker-owned media backup Drive ops (read token, new-file upload session, guarded delete).
+  | MediaBackupDriveReadTokenResult
+  | MediaBackupUploadSessionResult
+  | MediaBackupDeleteResult
   // agency-orchestrator#133: a presigned GET of one site's newest Tier-2 full archive.
   | MediaBackupFullArchiveReadResult
   // agency-orchestrator#242: a restore token for one media bucket and one mode.

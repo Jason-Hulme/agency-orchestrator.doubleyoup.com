@@ -50,6 +50,11 @@
 #       wrangler secret put CELL_FILE_AGENT_URL        # OPTIONAL fallback (hub#43): the FILE-node cell-agent (set-r2-target). Not needed: the signed r2-site-key-install job names the site's file-node agent, and the job's pair wins
 #       wrangler secret put CELL_FILE_AGENT_TOKEN      # OPTIONAL fallback: its bearer token (set both or neither)
 #       R2_EXPECTED_ACCOUNT_ID (a var, hub#43 L7): the account id R2_PROVISION_API_TOKEN must belong to; the media ops refuse any other
+#       MEDIA_BACKUP_DRIVE_WRITER_KEY (a secret, agency-orchestrator#274): the full JSON of the media backup WRITER service account,
+#         Contributor on the backup-only Shared Drive. New-file upload sessions and a drive.readonly token; never returned.
+#       MEDIA_BACKUP_DRIVE_DELETER_KEY (a secret, agency-orchestrator#274): the full JSON of ANOTHER service account, Manager on that
+#         Shared Drive. Only media-backup-delete uses it, after its own guard reads. Optional limit secrets: MEDIA_BACKUP_RETENTION_FLOOR_DAYS
+#         (3), MEDIA_BACKUP_DELETE_MAX_TARGETS (10), MEDIA_BACKUP_MAX_SUBREQUESTS (45), MEDIA_BACKUP_MAX_WALL_SECONDS (25). See README.md.
 #       MEDIA_SITE_SECRET (a secret, hub#222): at least 32 characters (openssl rand -hex 32). The root of every site's media credential
 #         (POST /media/*); changing it invalidates every site's credential until media-site-credential-install runs again. The /media/*
 #         routes and the media-* ops sign R2 requests with R2_PROVISION_API_TOKEN (its S3 form), so that token must be set too.

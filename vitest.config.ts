@@ -56,6 +56,7 @@ export default defineConfig({
             "test/edge-gate-deploy.test.ts",
             "test/waf-edge-sync.test.ts",
             "test/media-soft-delete.test.ts",
+            "test/media-backup-ops.test.ts",
             "test/host-ops.test.ts",
             "test/host-session-ops.test.ts",
             "test/cloudrun-pwt-ops.test.ts",

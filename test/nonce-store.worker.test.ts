@@ -456,3 +456,78 @@ describe("ed25519 verification under the real workerd runtime", () => {
     expect(verdict.ok).toBe(true);
   });
 });
+
+describe("NonceStore media backup fence (agency-orchestrator#274, one instance per site) — real Durable Object", () => {
+  function siteStub(siteId: string) {
+    const ns = workerEnv.NONCE_STORE;
+    return ns.get(ns.idFromName(`media-backup-site:${siteId}`));
+  }
+
+  it("a failed-request cleanup fences the request, and waits while a manifest session can still complete", async () => {
+    const stub = siteStub("site-fence-a");
+    const later = Date.now() + 60_000;
+    expect(await stub.mediaBackupRecordSession("req-a", true, ["day-a", "month-a"], "stem-a", later)).toEqual({ outcome: "recorded" });
+    expect(await stub.mediaBackupBeginRequestCleanup("req-a", "failed-request", "holder-a", 30_000)).toEqual({
+      outcome: "manifest-session-live",
+      manifestSessionUntilMs: later,
+    });
+    // Fenced although the cleanup had to wait: no new session for the request.
+    expect(await stub.mediaBackupRecordSession("req-a", false, ["day-a"], "stem-a", later)).toEqual({ outcome: "request-fenced" });
+    // Once the manifest session's record lapses, the cleanup proceeds, with the request's pinned folder and stem.
+    await runInDurableObject(stub, (_instance: NonceStore, state) => {
+      state.storage.sql.exec("UPDATE media_backup_requests SET manifest_session_until = ? WHERE request_id = ?", Date.now() - 1, "req-a");
+    });
+    expect(await stub.mediaBackupBeginRequestCleanup("req-a", "failed-request", "holder-a", 30_000)).toEqual({
+      outcome: "proceed",
+      pinnedDayFolderId: "day-a",
+      pinnedStem: "stem-a",
+    });
+  });
+
+  it("a request cleanup holds manifest sessions off, not part sessions, until it ends", async () => {
+    const stub = siteStub("site-fence-b");
+    expect(await stub.mediaBackupBeginRequestCleanup("req-b", "duplicate-copy", "holder-b", 30_000)).toEqual({
+      outcome: "proceed",
+      pinnedDayFolderId: null,
+      pinnedStem: null,
+    });
+    expect(await stub.mediaBackupRecordSession("req-b", true, [], "stem-b", Date.now() + 60_000)).toEqual({ outcome: "request-cleanup-busy" });
+    expect(await stub.mediaBackupRecordSession("req-b", false, [], "stem-b", Date.now() + 60_000)).toEqual({ outcome: "recorded" });
+    await stub.mediaBackupEndRequestCleanup("req-b", "holder-b");
+    expect(await stub.mediaBackupRecordSession("req-b", true, [], "stem-b", Date.now() + 60_000)).toEqual({ outcome: "recorded" });
+  });
+
+  it("two cleanups of one request exclude each other; only the holder ends its hold", async () => {
+    const stub = siteStub("site-fence-d");
+    const first = await stub.mediaBackupBeginRequestCleanup("req-d", "duplicate-copy", "holder-1", 30_000);
+    expect(first.outcome).toBe("proceed");
+    const second = await stub.mediaBackupBeginRequestCleanup("req-d", "duplicate-copy", "holder-2", 30_000);
+    expect(second.outcome).toBe("cleanup-busy");
+    // Another holder cannot end the first hold.
+    await stub.mediaBackupEndRequestCleanup("req-d", "holder-2");
+    expect((await stub.mediaBackupBeginRequestCleanup("req-d", "failed-request", "holder-3", 30_000)).outcome).toBe("cleanup-busy");
+    await stub.mediaBackupEndRequestCleanup("req-d", "holder-1");
+    expect((await stub.mediaBackupBeginRequestCleanup("req-d", "duplicate-copy", "holder-2", 30_000)).outcome).toBe("proceed");
+  });
+
+  it("the first session pins the request's day folder and stem", async () => {
+    const stub = siteStub("site-fence-e");
+    const later = Date.now() + 60_000;
+    expect(await stub.mediaBackupRecordSession("req-e", false, ["day-e1", "month-e", "year-e"], "stem-e", later)).toEqual({ outcome: "recorded" });
+    expect(await stub.mediaBackupRecordSession("req-e", false, ["day-e2", "month-e", "year-e"], "stem-e", later)).toEqual({
+      outcome: "pinned-elsewhere",
+      dayFolderId: "day-e1",
+    });
+    expect(await stub.mediaBackupRecordSession("req-e", true, ["day-e1", "month-e", "year-e"], "stem-other", later)).toEqual({ outcome: "stem-mismatch" });
+    expect(await stub.mediaBackupRecordSession("req-e", true, ["day-e1", "month-e", "year-e"], "stem-e", later)).toEqual({ outcome: "recorded" });
+  });
+
+  it("a folder hold and a session into the folder exclude each other", async () => {
+    const stub = siteStub("site-fence-c");
+    expect(await stub.mediaBackupRecordSession("req-c", false, ["day-c"], "stem-c", Date.now() + 60_000)).toEqual({ outcome: "recorded" });
+    const busy = await stub.mediaBackupHoldFolderDelete("day-c", 30_000);
+    expect(busy.outcome).toBe("session-live");
+    expect(await stub.mediaBackupHoldFolderDelete("empty-day-c", 30_000)).toEqual({ outcome: "held" });
+    expect(await stub.mediaBackupRecordSession("req-c2", false, ["empty-day-c"], "stem-c2", Date.now() + 60_000)).toEqual({ outcome: "folder-busy" });
+  });
+});

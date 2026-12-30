@@ -139,3 +139,77 @@ a token or a presigned URL. Exit code 0 means every check passed.
 read -rs R2_PROVISION_API_TOKEN && export R2_PROVISION_API_TOKEN
 npm run proof:media-restore-write-credential -- doubleyoup-media-proof242
 ```
+
+## Backup Drive capability model (agency-orchestrator#274, doubleyoup#1520)
+
+`npm run proof:media-backup-drive-capability` proves, against disposable files
+in ONE explicitly named backup destination, the Google Drive facts that the
+create-only upload and guarded delete ops (`media-backup-drive-read-token`,
+`media-backup-upload-session` and `media-backup-delete`) depend on. Run it for
+each new backup Shared Drive after the two roles are set, as the generic
+permission check of that destination.
+
+The script is standalone: Node 22 or newer, no `npm ci`, no Worker. It mints
+its own tokens with the same JWT-bearer grant as the Worker. It needs two
+DIFFERENT service accounts, given as the key JSON contents in the environment:
+
+| Variable | Identity | Role on the backup Shared Drive |
+| --- | --- | --- |
+| `MEDIA_BACKUP_DRIVE_WRITER_KEY` | writer | **Contributor** |
+| `MEDIA_BACKUP_DRIVE_DELETER_KEY` | deleter | **Manager** |
+
+| Step | Proves |
+| --- | --- |
+| k1, k2 | The deleter may permanently delete (`canDeleteChildren`); the writer may add but not trash or delete |
+| k3 | The writer creates the disposable folder `dy-proof-274-<run>` in the destination; every later write goes there |
+| u1 | The writer starts a resumable session for one NEW file (the URL is never printed) |
+| u2, u3, u5 | Chunk PUTs and a status query work with NO `Authorization` header |
+| u4, u8 | An unfinished session has created no file |
+| u6, u7 | The bytes match; a status query after completion returns the same file |
+| o0 | (INFO) A control: two reads with no session call between them show whether `version` moves on its own |
+| o1 | The completed session cannot change the file: after a second full PUT, a tail PUT, a longer PUT and a PATCH, the md5, size, name, marks and `headRevisionId` are unchanged. `version` is printed for information only: Drive documents that it also moves for server-side changes |
+| t1 | Which timestamp is the completion: the script waits `--gap-seconds` (default 30) between session start and the last chunk, then compares `createdTime` and `modifiedTime` with Google's own `Date` headers. PASS means `createdTime` is the completion time |
+| m1, m2 | The deleter reads the appProperties of the new file and of each `--existing-file` (an existing backup part or manifest; read-only GET) |
+| r1-r6 | A `drive.readonly` token reads metadata and bytes, and is refused (403) on DELETE, PATCH, a new upload session and a content upload |
+| c1-c3 | The writer's DELETE and trash are refused; the file is unchanged. c4 (INFO) records that the writer can still edit marks in place: that is why the writer key never leaves the Worker |
+| d1-d3 | The deleter's DELETE answers 204, a GET afterwards answers 404. d3 (INFO) records the status of a second DELETE |
+| d4 | The deleter removes the empty proof folder |
+
+Safety: the script deletes only ids it created in this run, after it re-reads
+that their one parent is its proof folder. The folder goes last, only when a
+listing that includes trashed children shows it empty. An `--existing-file` is
+only read. A real backup is never written, moved or deleted. It never prints a
+key, a token or an upload URL.
+
+```sh
+export MEDIA_BACKUP_DRIVE_WRITER_KEY="$(cat /path/to/writer-key.json)"
+export MEDIA_BACKUP_DRIVE_DELETER_KEY="$(cat /path/to/deleter-key.json)"
+npm run proof:media-backup-drive-capability -- --shared-drive <shared drive id> \
+  [--folder <folder id>] --existing-file <id of an existing backup part> \
+  --existing-file <id of an existing backup manifest>
+```
+
+Exit code 0 means every judged check passed. A FAIL in u2, u3, u5, o1 or t1
+means the capability model does not hold for that destination: do not point
+the new ops at it.
+
+### Result of 2026-12-30 (agency-orchestrator b0bf004)
+
+Jason ran the first version on a backup Shared Drive with two new service
+accounts (writer Contributor, deleter Manager). 28 of 29 checks passed:
+
+- u2, u3, u5: chunk PUTs and status queries work with no `Authorization`.
+  u4, u8: an unfinished session has no file.
+- t1: `createdTime` is the completion time (+33.1 s after a session start
+  that was 34.0 s before the last chunk), not the session start. The delete
+  op measures retention from the witness manifest's `createdTime`.
+- m1, m2: the deleter reads the marks of a new file and of an existing part
+  and manifest.
+- r3-r6: `drive.readonly` is refused (403 `insufficientPermissions`) on
+  DELETE, PATCH, a new upload and a content upload.
+- c1: the Contributor's DELETE answers `404 notFound`, not 403. c2: its trash
+  answers 403. c4 (INFO): it can still edit marks in place.
+- o1 failed only on `version` (1 -> 2). The md5, the name and the marks were
+  unchanged after the four overwrite attempts, which sent other random bytes.
+  That version of o1 did not print `headRevisionId`. o1 now judges on the md5,
+  size, name, marks and head revision, and o0 is the control for `version`.
