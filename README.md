@@ -577,6 +577,32 @@ This is **advisory**: a missing Analytics permission never changes `cfDns.ok`,
 blocks `/complete`, or prevents onboarding. Collection allocates temporary host
 maps and makes paged API reads per run; it adds no persistent per-site resources.
 
+## AI usage read (`ai-usage-read`)
+
+Read-only signed op (doubleyoup#1550). Params are `{}` only. The Worker reads
+the usage of its own `OPENROUTER_API_KEY` with `GET https://openrouter.ai/api/v1/key`
+(5 s timeout). The key never leaves the Worker. The answer always has three
+providers in this order:
+
+```json
+{ "ok": true, "op": "ai-usage-read", "providers": [
+  { "provider": "openrouter", "state": "ok", "usageUsd": 25.5, "limitUsd": 100 },
+  { "provider": "anthropic", "state": "usage-not-readable" },
+  { "provider": "openai", "state": "not-configured" }
+] }
+```
+
+- `openrouter`: `not-configured` (no secret), `ok` (`usageUsd` is the all-time
+  credit usage of the key in USD; `limitUsd` is the key's spending limit, or
+  `null` for none), or `read-failed` with `detail` `HTTP <status>`, `timeout`,
+  `request failed` or `unexpected answer` (usage is not a finite number of 0 or more).
+- `anthropic`, `openai`: `not-configured`, or `usage-not-readable` when a key is
+  set. These providers report usage only to an organisation admin key, which the
+  Worker does not hold.
+
+The count is what OpenRouter counts for that key. It is not doubleyoup agent
+activity. The key, its label and every other upstream field are never returned.
+
 ## Scoped analytics reads (`cf-graphql-read`)
 
 Read-only Direction-B operation for doubleyoup#903 (agency-orchestrator#131). The

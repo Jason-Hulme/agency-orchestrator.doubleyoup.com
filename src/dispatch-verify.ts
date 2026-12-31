@@ -46,6 +46,8 @@ export const DISPATCH_OPS = [
   // agency-orchestrator#131 (doubleyoup#903): read-only — one Cloudflare GraphQL Analytics query, scope-checked
   // against the zones, hosts and time window that the signed job names.
   "cf-graphql-read",
+  // doubleyoup#1550: read-only — the usage of the Worker's own AI provider keys. Params are {}.
+  "ai-usage-read",
   "cache-purge",
   "cache-rule-upsert",
   // hub#747 — the three tracking-parameter Transform Rules of an agency zone (edge-cache-rule.ts).

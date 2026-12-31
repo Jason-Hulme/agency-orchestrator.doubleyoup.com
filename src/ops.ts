@@ -136,6 +136,8 @@ import { actuateZoneCacheStats, type ZoneCacheStatsResult } from "./actuate-zone
 import { validateZoneCacheStatsParams, type ZoneCacheStatsParams } from "./dispatch-params-zone-cache-stats.js";
 import { actuateCfGraphqlRead, type CfGraphqlReadResult } from "./actuate-cf-graphql-read.js";
 import { validateCfGraphqlReadParams, type CfGraphqlReadParams } from "./dispatch-params-cf-graphql-read.js";
+import { actuateAiUsageRead, type AiUsageReadResult } from "./actuate-ai-usage.js";
+import { validateAiUsageReadParams, type AiUsageReadParams } from "./dispatch-params-ai-usage.js";
 import {
   validateIpLockCellIpsSetParams,
   validateIpLockEgressListSetParams,
@@ -485,7 +487,7 @@ export interface ActuateContext {
 /** A fully-typed op definition: validate/actuate agree on the params type P. */
 interface OpDefinition<P> {
   validateParams(raw: unknown): ParamsVerdict<P>;
-  actuate(params: P, env: Env, context?: ActuateContext): Promise<ActuateResult | HostOpResult | HostSessionOpResult | ZoneCacheStatsResult | CfGraphqlReadResult | IpLockOpResult | AgentCliOpResult | SoftwareInventoryGetResult>;
+  actuate(params: P, env: Env, context?: ActuateContext): Promise<ActuateResult | HostOpResult | HostSessionOpResult | ZoneCacheStatsResult | CfGraphqlReadResult | AiUsageReadResult | IpLockOpResult | AgentCliOpResult | SoftwareInventoryGetResult>;
 }
 
 /**
@@ -495,7 +497,7 @@ interface OpDefinition<P> {
  */
 export interface RegisteredOp {
   validateParams(raw: unknown): ParamsVerdict<unknown>;
-  actuate(params: unknown, env: Env, context?: ActuateContext): Promise<ActuateResult | HostOpResult | HostSessionOpResult | ZoneCacheStatsResult | CfGraphqlReadResult | IpLockOpResult | AgentCliOpResult | SoftwareInventoryGetResult>;
+  actuate(params: unknown, env: Env, context?: ActuateContext): Promise<ActuateResult | HostOpResult | HostSessionOpResult | ZoneCacheStatsResult | CfGraphqlReadResult | AiUsageReadResult | IpLockOpResult | AgentCliOpResult | SoftwareInventoryGetResult>;
 }
 
 function defineOp<P>(definition: OpDefinition<P>): RegisteredOp {
@@ -527,6 +529,11 @@ export const DISPATCH_OP_REGISTRY: Record<DispatchOp, RegisteredOp> = {
   "cf-graphql-read": defineOp<CfGraphqlReadParams>({
     validateParams: validateCfGraphqlReadParams,
     actuate: actuateCfGraphqlRead,
+  }),
+  // doubleyoup#1550: read-only usage of the Worker's own AI provider keys.
+  "ai-usage-read": defineOp<AiUsageReadParams>({
+    validateParams: validateAiUsageReadParams,
+    actuate: (params, env) => actuateAiUsageRead(params, env),
   }),
   "cache-purge": defineOp<CachePurgeParams>({
     validateParams: validateCachePurgeParams,
