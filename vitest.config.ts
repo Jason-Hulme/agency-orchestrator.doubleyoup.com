@@ -64,6 +64,7 @@ export default defineConfig({
             "test/ip-lock.test.ts",
             "test/caller-rate-limit.test.ts",
             "test/cf-graphql-read.test.ts",
+            "test/ai-usage.test.ts",
             "test/agent-cli-events.test.ts",
             "test/session-mcp-relay.test.ts",
             "test/r2-bucket-rules-read.test.ts",
